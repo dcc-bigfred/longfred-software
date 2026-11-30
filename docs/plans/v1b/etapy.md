@@ -181,7 +181,12 @@ Legenda: `[x]` zrobione, `[~]` w toku, `[ ]` do zrobienia. Odwołania `§n` i `D
   - [ ] Implementacja `Dongle` nad hostem USB1 (W1) i `FirmwareFiles` nad kontenerem `LFAB` w U2; obsługa wskazań (`*_IND`) i ścieżki danych (W4).
   - [x] Crate `longfred-aic8800` (no_std, bez alloc): lista VID/PID i tryb MSC, ramka komendy (`len+4`, typ `0x11`, nagłówek komunikatu), podział transferu bulk IN na komunikaty i pakiety danych, komunikaty `TASK_DBG` (odczyt/zapis/zapis blokowy/maska/start aplikacji), stałe startu DW i dzielenie wysyłki na bloki. 9 testów; w `make test` i CI.
   - [x] Parser kontenera `longfred_proto::aic_blob` (`LFAB` v1: nagłówek, tabela plików, zakresy, CRC32 każdego pliku). 3 testy + test na kontenerze wygenerowanym funkcją `buildContainer` ze strony Web Serial (fixture).
-- [ ] W4: sterownik embassy-net, sieć otwarta, DHCP, mDNS, sesje.
+- [~] W4/W5 — protokół gotowy, bez hosta USB1:
+  - [x] `link::MsgLink` — `Dongle` nad potokami bulk komunikatów (osobne EP komunikatów, jak `CONFIG_USB_MSG_OUT/IN_EP`); potwierdzenie dopasowane po identyfikatorze, pozostałe komunikaty do `IndicationSink`.
+  - [x] `sta`: `MM_START`, wzmocnienie RX, `MM_SET_COEX`, `MM_ADD_IF` (`open_sta`), `SCANU_START`, `SM_CONNECT`, `MM_KEY_ADD`, `ME_SET_CONTROL_PORT`, `SM_DISCONNECT`; parsery `SCANU_RESULT_IND` (BSSID, SSID), `SM_CONNECT_IND`, `SM_DISCONNECT_IND`, `SM_EXTERNAL_AUTH_REQUIRED_IND`. Układy z kompilatora C.
+  - [x] `data`: ramka TX (`txdesc_api` 28 B, potwierdzenie i wyrównanie dla EAPOL), nagłówek RX (`hw_rxhdr`, pola bitowe z kompilatora), 802.11 → 802.3 (QoS, HTC, nagłówek zabezpieczeń wg `decr_status`, LLC/SNAP), A-MSDU.
+  - [x] `wpa_sta::WpaStation` — WPA2-PSK: `SM_CONNECT` z RSNE, EAPOL przez ścieżkę danych, po komunikacie 4 klucze i port; test end-to-end z `Authenticator`.
+  - [ ] Bufor reorder BA (`flags_need_reord`), kredyty TX, potwierdzenia TX; `embassy_net_driver::Driver` nad tym; DHCP/mDNS/sesje na płytce.
 - [ ] W5: WPA2-PSK z cache PMK, próg baterii, przełączanie z LocoNet.
 - [ ] W6: Soft-AP WPA2.
 - [ ] W7: FT-PSK + 11k/v.

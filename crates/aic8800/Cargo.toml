@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 heapless = "0.9"
+longfred-wpa = { path = "../wpa" }
 
 [dev-dependencies]
 embassy-futures = "0.1"

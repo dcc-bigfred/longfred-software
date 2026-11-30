@@ -1392,6 +1392,7 @@ version = "0.1.0"
 dependencies = [
  "embassy-futures",
  "heapless 0.9.3",
+ "longfred-wpa",
 ]
 
 [[package]]

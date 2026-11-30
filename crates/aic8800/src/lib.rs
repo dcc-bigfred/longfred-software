@@ -15,6 +15,10 @@
 //! - [`lmac`] — `FullMAC` bring-up messages; [`msg_ids`] — all message ids;
 //! - [`tables_dc`] — configuration tables from the driver (generated);
 //! - [`userconfig`] — `aic_userconfig_*.txt`;
+//! - [`link`] — [`dongle::Dongle`] over the message endpoints;
+//! - [`sta`] — station runtime messages and indications;
+//! - [`data`] — data frames (TX descriptor, RX header, 802.11 → 802.3);
+//! - [`wpa_sta`] — WPA2-PSK association (supplicant ↔ dongle messages);
 //! - [`boot`] — files the `LFAB` container must carry.
 
 // Message ids and register constants are named after the driver; docs on
@@ -24,12 +28,16 @@
 #![allow(clippy::missing_errors_doc)]
 
 pub mod boot;
+pub mod data;
 pub mod dbg;
 pub mod dongle;
 pub mod dw;
 pub mod frame;
 pub mod ids;
+pub mod link;
 pub mod lmac;
 pub mod msg_ids;
+pub mod sta;
 pub mod tables_dc;
 pub mod userconfig;
+pub mod wpa_sta;
