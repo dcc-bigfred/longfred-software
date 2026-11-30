@@ -39,6 +39,7 @@ default = ["variant-longfred-v1b"]
 variant-longfred-v1b = []
 
 [dependencies]
+longfred-aic8800 = { path = "../aic8800" }
 longfred-app = { path = "../app" }
 longfred-proto = { path = "../proto" }
 longfred-ui = { path = "../ui" }

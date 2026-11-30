@@ -30,6 +30,22 @@ pub trait NorFlash {
     async fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Self::Error>;
 }
 
+impl<T: NorFlash> NorFlash for &mut T {
+    type Error = T::Error;
+
+    async fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), Self::Error> {
+        (**self).read(addr, buf).await
+    }
+
+    async fn erase_sector(&mut self, addr: u32) -> Result<(), Self::Error> {
+        (**self).erase_sector(addr).await
+    }
+
+    async fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Self::Error> {
+        (**self).write(addr, data).await
+    }
+}
+
 /// One [`NorFlash`] shared by several users (settings store, Wi-Fi blob
 /// writer): each operation locks the bus.
 pub struct SharedNor<'a, M: embassy_sync::blocking_mutex::raw::RawMutex, F> {

@@ -17,6 +17,8 @@ pub const BLOB_BASE: u32 = 0x0001_0000;
 pub const BLOB_SIZE: u32 = 0x0010_0000;
 
 const SECTOR_U32: u32 = 4096;
+/// Start of the stored container (after the header sector).
+pub const BLOB_DATA: u32 = BLOB_BASE + SECTOR_U32;
 const _: () = assert!(SECTOR_U32 as usize == SECTOR);
 const MAGIC: u32 = 0x4257_464C; // "LFWB"
 const HEADER_LEN: usize = 4 + 4 + 4 + 32;
@@ -53,6 +55,16 @@ impl Header {
             sha256,
         })
     }
+}
+
+/// Length of the verified container stored at `base`, `None` when the area
+/// holds no valid upload (reads only the header; the hash was checked at
+/// upload time).
+pub async fn stored_len<F: NorFlash>(flash: &mut F, base: u32, size: u32) -> Option<u32> {
+    let mut b = [0u8; HEADER_LEN];
+    flash.read(base, &mut b).await.ok()?;
+    let h = Header::decode(&b)?;
+    (h.len > 0 && h.len <= size.saturating_sub(SECTOR_U32)).then_some(h.len)
 }
 
 enum State {
@@ -308,6 +320,16 @@ mod tests {
         assert_eq!(block(w.data(0, &[1; 6])), Status::Ok);
         assert_eq!(block(w.data(6, &[1; 5])), Status::TooLarge);
         assert_eq!(block(w.commit()), Status::BlobState);
+    }
+
+    #[test]
+    fn stored_len_reads_the_header() {
+        let data = [3u8; 700];
+        let mut w = writer();
+        assert_eq!(block(stored_len(&mut w.flash, SECTOR_U32, SIZE)), None);
+        upload(&mut w, &data, 256);
+        assert_eq!(block(w.commit()), Status::Ok);
+        assert_eq!(block(stored_len(&mut w.flash, SECTOR_U32, SIZE)), Some(700));
     }
 
     #[test]

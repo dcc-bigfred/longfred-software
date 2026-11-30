@@ -2,6 +2,7 @@
 
 pub mod controls;
 pub mod display;
+pub mod dongle;
 pub mod flash;
 pub mod i2c_bus;
 pub mod inputs;

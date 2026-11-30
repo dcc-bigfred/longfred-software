@@ -4,8 +4,9 @@
 //! Inputs (B1): TCA9555 expanders (polling), encoder / encoder push / `EStop`
 //! on PINT; OLED with SPI/I²C autodetection (B2); battery, CC and SGM41511
 //! (B3); settings in U2 (B4); USB0 CDC-ACM configuration link + ROM ISP
-//! (B6). Not yet here (see `docs/plans/v1b/etapy.md`): sleep (B5), Wi-Fi
-//! (W1–W9).
+//! (B6); expansion port policy, USB1 host and AIC8800 bring-up (W1–W3).
+//! Not yet here (see `docs/plans/v1b/etapy.md`): sleep (B5), Wi-Fi runtime
+//! (W4–W9).
 
 #![no_std]
 #![no_main]
@@ -35,6 +36,7 @@ bind_interrupts!(struct Irqs {
     FLEXCOMM1 => i2c::InterruptHandler<peripherals::I2C1>;
     ADC0 => embassy_nxp::adc::InterruptHandler<peripherals::ADC0>;
     USB0 => board::usb0::InterruptHandler;
+    USB1 => board::usb1_host::InterruptHandler;
 });
 
 /// Shared I²C bus (FC1, 400 kHz): TCA9555 x2, SGM41511 (B3), OLED in I²C mode (B2).
@@ -135,6 +137,19 @@ async fn usb_task(driver: board::usb0::Driver<'static>, u2: SharedU2) {
     .await;
 }
 
+/// Expansion port + USB Wi-Fi dongle (W1–W3).
+#[embassy_executor::task]
+async fn dongle_task(host: board::usb1_host::Usb1Host, en: Output<'static>, u2: SharedU2) {
+    board::dongle::run(host, en, u2, || {
+        let wifi = !longfred_app::link::current().is_loconet();
+        let battery = longfred_app::power::wifi_gate::WIFI_POWER_OK
+            .try_get()
+            .unwrap_or(true);
+        (wifi, battery)
+    })
+    .await;
+}
+
 #[embassy_executor::task]
 async fn link_task() {
     longfred_app::link::run().await;
@@ -201,6 +216,19 @@ async fn main(spawner: Spawner) {
     system::set_isp_hook(board::usbcfg::enter_isp);
     let usb = board::usb0::Driver::new(p.USB0, p.PIO0_22, Irqs);
     spawn_or_reset!(spawner, usb_task(usb, SharedNor::new(u2)), "usb");
+    // Expansion port: `USB_A_EN` (PIO1_29, 100 k pull-down) off until the port
+    // policy wants it; `USB_A_OC` (PIO1_30) as USB1_OVERCURRENTN (function 4).
+    let usb_a_en = Output::new(p.PIO1_29, Level::Low);
+    embassy_nxp::pac::IOCON.pio1(30).modify(|w| {
+        w.set_func(embassy_nxp::pac::iocon::vals::PioFunc::Alt4);
+        w.set_digimode(embassy_nxp::pac::iocon::vals::PioDigimode::Digital);
+    });
+    let host = board::usb1_host::Usb1Host::new(p.USBHSD, Irqs);
+    spawn_or_reset!(
+        spawner,
+        dongle_task(host, usb_a_en, SharedNor::new(u2)),
+        "dongle"
+    );
     // `/MCP_INTA` (PIO1_28): open-drain INT of both TCA9555, 100 k pull-up on board.
     let mcp_int = Input::new(p.PIO1_28, Pull::Up);
     spawn_or_reset!(
