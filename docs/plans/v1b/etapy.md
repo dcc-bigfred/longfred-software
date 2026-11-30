@@ -186,7 +186,11 @@ Legenda: `[x]` zrobione, `[~]` w toku, `[ ]` do zrobienia. Odwołania `§n` i `D
   - [x] `sta`: `MM_START`, wzmocnienie RX, `MM_SET_COEX`, `MM_ADD_IF` (`open_sta`), `SCANU_START`, `SM_CONNECT`, `MM_KEY_ADD`, `ME_SET_CONTROL_PORT`, `SM_DISCONNECT`; parsery `SCANU_RESULT_IND` (BSSID, SSID), `SM_CONNECT_IND`, `SM_DISCONNECT_IND`, `SM_EXTERNAL_AUTH_REQUIRED_IND`. Układy z kompilatora C.
   - [x] `data`: ramka TX (`txdesc_api` 28 B, potwierdzenie i wyrównanie dla EAPOL), nagłówek RX (`hw_rxhdr`, pola bitowe z kompilatora), 802.11 → 802.3 (QoS, HTC, nagłówek zabezpieczeń wg `decr_status`, LLC/SNAP), A-MSDU.
   - [x] `wpa_sta::WpaStation` — WPA2-PSK: `SM_CONNECT` z RSNE, EAPOL przez ścieżkę danych, po komunikacie 4 klucze i port; test end-to-end z `Authenticator`.
-  - [ ] Bufor reorder BA (`flags_need_reord`), kredyty TX, potwierdzenia TX; `embassy_net_driver::Driver` nad tym; DHCP/mDNS/sesje na płytce.
+  - [x] `reorder::ReorderWindow` — okno BA jak w sterowniku (64, 50 ms; EAPOL bez czekania, stare ramki przekazywane, duplikaty odrzucane, przesunięcie okna przy skoku); 5 testów.
+  - [x] `rx_path::RxPath` — dyspozytor bulk IN danych: konwersja do Ethernetu, reorder per TID w puli ramek wywołującego, EAPOL → suplikant, potwierdzenia TX (typ `0x12`), komunikaty. Odstępstwa (pamięć MCU): A-MSDU i ramki większe niż slot bez reorder, fragmenty odrzucane.
+  - [x] `net::NetBridge` — `embassy_net_driver::Driver` (0.2, jak w `app`) nad kanałami ramek, stan łącza, MAC. `embassy-net-driver-channel` z przypiętej rewizji używa już `xarxa-driver`, niezgodnego z `embassy-net` 0.9.
+  - [x] Kredyty TX: przy `CONFIG_PER_STA_FC = n` sterownik ich nie egzekwuje (zmniejszanie w `#if 0`) — tylko odbierane jako komunikat.
+  - [ ] Zadanie-runner na płytce (host USB1 → `MsgLink` + `RxPath` + `NetBridge` + `WpaStation`), DHCP/mDNS/sesje.
 - [ ] W5: WPA2-PSK z cache PMK, próg baterii, przełączanie z LocoNet.
 - [ ] W6: Soft-AP WPA2.
 - [ ] W7: FT-PSK + 11k/v.

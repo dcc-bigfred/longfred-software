@@ -1390,7 +1390,10 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 name = "longfred-aic8800"
 version = "0.1.0"
 dependencies = [
+ "critical-section",
  "embassy-futures",
+ "embassy-net-driver",
+ "embassy-sync 0.8.0",
  "heapless 0.9.3",
  "longfred-wpa",
 ]

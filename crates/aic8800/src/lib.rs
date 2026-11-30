@@ -18,6 +18,8 @@
 //! - [`link`] — [`dongle::Dongle`] over the message endpoints;
 //! - [`sta`] — station runtime messages and indications;
 //! - [`data`] — data frames (TX descriptor, RX header, 802.11 → 802.3);
+//! - [`reorder`] — Block-Ack receive reordering; [`rx_path`] — data
+//!   endpoint dispatcher; [`net`] — `embassy-net` driver bridge;
 //! - [`wpa_sta`] — WPA2-PSK association (supplicant ↔ dongle messages);
 //! - [`boot`] — files the `LFAB` container must carry.
 
@@ -37,6 +39,9 @@ pub mod ids;
 pub mod link;
 pub mod lmac;
 pub mod msg_ids;
+pub mod net;
+pub mod reorder;
+pub mod rx_path;
 pub mod sta;
 pub mod tables_dc;
 pub mod userconfig;

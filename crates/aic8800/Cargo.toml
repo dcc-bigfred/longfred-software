@@ -12,6 +12,10 @@ workspace = true
 [dependencies]
 heapless = "0.9"
 longfred-wpa = { path = "../wpa" }
+embassy-net-driver = "0.2"
+embassy-sync = "0.8"
+critical-section = "1.2"
 
 [dev-dependencies]
 embassy-futures = "0.1"
+critical-section = { version = "1.2", features = ["std"] }

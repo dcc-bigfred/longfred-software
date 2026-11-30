@@ -20,6 +20,8 @@ pub const TX_HEADER: usize = 4 + TXDESC_LEN;
 pub const TXDESC_LEN: usize = 28;
 /// Frame offset in an RX data packet (`RX_HWHRD_LEN`).
 pub const RX_HEADER: usize = 60;
+/// Largest Ethernet frame handled on the data path.
+pub const MTU_FRAME: usize = 1514;
 /// `TX_ALIGNMENT` for confirmed frames.
 const TX_ALIGN: usize = 4;
 
@@ -138,6 +140,10 @@ const fn sec_header(decr_status: u8) -> usize {
 /// Decoded 802.11 data MPDU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataMpdu<'a> {
+    /// Sequence number (12 bits) and fragment number.
+    pub seq: u16,
+    pub frag: u8,
+    pub more_frag: bool,
     pub da: [u8; 6],
     pub sa: [u8; 6],
     pub tid: u8,
@@ -172,7 +178,11 @@ pub fn parse_data(frame: &[u8], decr_status: u8) -> Option<DataMpdu<'_>> {
         2 => (a(4)?, a(16)?),
         _ => return None,
     };
+    let sc = u16::from_le_bytes(frame.get(22..24)?.try_into().ok()?);
     Some(DataMpdu {
+        seq: sc >> 4,
+        frag: sc.to_le_bytes()[0] & 0x0F,
+        more_frag: fc1 & 0x04 != 0,
         da,
         sa,
         tid,
@@ -200,6 +210,13 @@ pub fn snap_to_ethernet(da: &[u8; 6], sa: &[u8; 6], llc: &[u8], out: &mut [u8]) 
     o[12..14].copy_from_slice(llc.get(6..8)?);
     o[14..].copy_from_slice(payload);
     Some(n)
+}
+
+/// TX confirmation (`USB_TYPE_CFG_DATA_CFM`, packet type `0x12`): the
+/// driver frees descriptor `data[1]` (`aicwf_usb_host_tx_cfm_handler`).
+#[must_use]
+pub fn parse_tx_cfm(body: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(body.get(4..8)?.try_into().ok()?))
 }
 
 /// One A-MSDU subframe.
