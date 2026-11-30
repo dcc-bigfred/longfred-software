@@ -1,4 +1,7 @@
 //! Main menu (Function / Locos / Server / Speed / Power / Extras).
+//!
+//! In LocoNet mode with the cable unplugged, "Switch to WiFi" is prepended as
+//! row 1 and the other rows' digit shortcuts move down by one (plan v1b D21).
 
 use longfred_proto::LocoSource;
 use longfred_proto::action::Action;
@@ -17,6 +20,7 @@ use crate::widgets::PagedList;
 
 #[derive(Clone, Copy)]
 enum MenuItem {
+    SwitchToWifi,
     Function,
     Locos,
     Server,
@@ -25,8 +29,11 @@ enum MenuItem {
     Extras,
 }
 
+/// Rows shown at most (fixed rows + "Switch to WiFi").
+const MAX_ITEMS: usize = 7;
+
 impl MenuItem {
-    const ALL: [Self; 6] = [
+    const FIXED: [Self; 6] = [
         Self::Function,
         Self::Locos,
         Self::Server,
@@ -35,8 +42,21 @@ impl MenuItem {
         Self::Extras,
     ];
 
+    /// Rows for the current link state.
+    fn visible(cx: &ScreenCtx<'_>) -> heapless::Vec<Self, MAX_ITEMS> {
+        let mut items = heapless::Vec::new();
+        if cx.net.link.offers_switch_to_wifi() {
+            let _ = items.push(Self::SwitchToWifi);
+        }
+        for item in Self::FIXED {
+            let _ = items.push(item);
+        }
+        items
+    }
+
     fn label(self, s: &Strings, source: LocoSource) -> &'static str {
         match self {
+            Self::SwitchToWifi => s.menu_switch_to_wifi,
             Self::Function => s.menu_fn,
             Self::Locos => match source {
                 LocoSource::AddressOnly => s.menu_change_addr,
@@ -51,11 +71,19 @@ impl MenuItem {
 
     fn activate(self, cx: &ScreenCtx<'_>, nav: &mut Nav<'_>) {
         match self {
+            Self::SwitchToWifi => {
+                nav.emit(Intent::SwitchToWifi);
+                nav.root(ScreenId::Throttle);
+            }
             Self::Function => nav.go(ScreenId::FunctionList),
             Self::Locos => match cx.drive.effective_loco_source {
                 LocoSource::AddressOnly => nav.go(ScreenId::AddrEdit),
                 LocoSource::ServerRoster | LocoSource::StaticRoster => nav.go(ScreenId::RosterList),
             },
+            // Server, pairing and Wi-Fi settings need the IP session (§7.6).
+            Self::Server if cx.net.link.is_loconet() => {
+                nav.overlay(cx.s.overlay_ln_not_available);
+            }
             Self::Server => nav.go(ScreenId::ServerMenu),
             Self::SpeedMult => {
                 nav.emit(Intent::Action(Action::SpeedMultiplier));
@@ -84,7 +112,7 @@ pub struct MenuScreen {
 }
 
 impl MenuScreen {
-    /// Numbered six-item main menu.
+    /// Numbered main menu (six rows, seven in LocoNet mode without cable).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -92,22 +120,25 @@ impl MenuScreen {
         }
     }
 
-    fn labels(cx: &ScreenCtx<'_>) -> [&'static str; 6] {
-        MenuItem::ALL.map(|item| item.label(cx.s, cx.drive.effective_loco_source))
+    fn labels(cx: &ScreenCtx<'_>) -> heapless::Vec<&'static str, MAX_ITEMS> {
+        MenuItem::visible(cx)
+            .iter()
+            .map(|item| item.label(cx.s, cx.drive.effective_loco_source))
+            .collect()
     }
 
     fn height(cx: &ScreenCtx<'_>) -> u16 {
         cx.env.geometry.height
     }
 
-    fn current_at(&self, labels: &[&str], h: u16) -> Option<MenuItem> {
-        MenuItem::ALL
+    fn current_at(&self, cx: &ScreenCtx<'_>, labels: &[&str], h: u16) -> Option<MenuItem> {
+        MenuItem::visible(cx)
             .get(self.list.global_index(labels, h))
             .copied()
     }
 
     fn current(&self, cx: &ScreenCtx<'_>) -> Option<MenuItem> {
-        self.current_at(&Self::labels(cx), Self::height(cx))
+        self.current_at(cx, &Self::labels(cx), Self::height(cx))
     }
 }
 
@@ -145,13 +176,13 @@ impl Screen for MenuScreen {
         }
     }
 
-    /// Digit 1–6 jumps to that row and selects it; `*` builds a longer index.
+    /// Digit 1–7 jumps to that row and selects it; `*` builds a longer index.
     fn on_digit(&mut self, c: char, cx: &mut ScreenCtx<'_>, nav: &mut Nav<'_>) {
         let Some(d) = digit_key(c) else { return };
         let labels = Self::labels(cx);
         let h = Self::height(cx);
         if list_digit(&mut self.list, d, &labels, h).is_some()
-            && let Some(item) = self.current_at(&labels, h)
+            && let Some(item) = self.current_at(cx, &labels, h)
         {
             item.activate(cx, nav);
         }
@@ -161,7 +192,7 @@ impl Screen for MenuScreen {
         let labels = Self::labels(cx);
         let h = Self::height(cx);
         if list_star_confirms(&mut self.list, &labels, h)
-            && let Some(item) = self.current_at(&labels, h)
+            && let Some(item) = self.current_at(cx, &labels, h)
         {
             item.activate(cx, nav);
         }
@@ -175,7 +206,7 @@ impl Screen for MenuScreen {
         let h = Self::height(cx);
         if self.list.select_fn_key(k, &labels, h).is_some() {
             let _ = self.list.clear_index();
-            if let Some(item) = self.current_at(&labels, h) {
+            if let Some(item) = self.current_at(cx, &labels, h) {
                 item.activate(cx, nav);
             }
         }

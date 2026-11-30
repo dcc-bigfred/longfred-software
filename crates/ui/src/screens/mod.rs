@@ -25,6 +25,7 @@ mod server_menu;
 mod server_proto;
 mod slot_count;
 mod splash;
+mod steal_confirm;
 mod throttle;
 mod wifi_connecting;
 mod wifi_failed;
@@ -64,6 +65,7 @@ pub use server_menu::ServerMenuScreen;
 pub use server_proto::ServerProtoScreen;
 pub use slot_count::SlotCountEditScreen;
 pub use splash::SplashScreen;
+pub use steal_confirm::StealConfirmScreen;
 pub use throttle::ThrottleScreen;
 pub use wifi_connecting::ConnectingScreen;
 pub use wifi_failed::WifiFailedScreen;
@@ -108,6 +110,7 @@ pub enum ScreenState {
     WifiFailed(WifiFailedScreen),
     Diagnostics(DiagnosticsScreen),
     Battery(BatteryScreen),
+    StealConfirm(StealConfirmScreen),
 }
 
 /// Construct the concrete screen object for `id` (fresh local state).
@@ -146,6 +149,7 @@ pub fn new_screen(id: ScreenId) -> ScreenState {
         ScreenId::WifiFailed => ScreenState::WifiFailed(WifiFailedScreen),
         ScreenId::Diagnostics => ScreenState::Diagnostics(DiagnosticsScreen::new()),
         ScreenId::Battery => ScreenState::Battery(BatteryScreen::new()),
+        ScreenId::StealConfirm => ScreenState::StealConfirm(StealConfirmScreen),
     }
 }
 
@@ -185,6 +189,7 @@ macro_rules! dispatch_screen {
             ScreenState::WifiFailed(s) => s.$method($($arg),*),
             ScreenState::Diagnostics(s) => s.$method($($arg),*),
             ScreenState::Battery(s) => s.$method($($arg),*),
+            ScreenState::StealConfirm(s) => s.$method($($arg),*),
         }
     };
 }

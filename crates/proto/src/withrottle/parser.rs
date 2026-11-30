@@ -1,4 +1,4 @@
-use crate::events::ServerEvent;
+use crate::events::{LABEL_CHUNK, ServerEvent};
 use crate::model::*;
 
 /// Parses one line (without CR/LF). Lists call `emit` multiple times.
@@ -169,7 +169,25 @@ fn parse_fn_labels(throttle: char, s: &str, emit: &mut impl FnMut(ServerEvent)) 
         start = end + ENTRY_SEPARATOR.len();
     }
 
-    emit(ServerEvent::RosterFunctionLabels { throttle, labels });
+    // At least one chunk so the receiver clears stale labels even when empty.
+    let mut first = 0usize;
+    loop {
+        let mut chunk = [const { ShortText::new() }; LABEL_CHUNK];
+        for (i, slot) in chunk.iter_mut().enumerate() {
+            if let Some(label) = labels.get(first + i) {
+                *slot = label.clone();
+            }
+        }
+        emit(ServerEvent::RosterFunctionLabels {
+            throttle,
+            first: first as u8,
+            labels: chunk,
+        });
+        first += LABEL_CHUNK;
+        if first >= count {
+            break;
+        }
+    }
 }
 
 fn parse_add_remove(throttle: char, s: &str, emit: &mut impl FnMut(ServerEvent)) {

@@ -29,20 +29,24 @@ historical designs in [`docs/plans/`](docs/plans/).
    `Protocol::info()`. Adapter construction in `net/session.rs` is the
    documented firmware identity boundary.
 5. **One NVS sector.** Persist is a tagged binary record (`MAGIC` +
-   version + tags) in a single flash sector. Unknown tags are skipped;
-   older versions decode with defaults.
+   version + tags) in a single flash sector. Older versions decode with
+   defaults. Since v6, tags `>= 12` are TLV (`tag, len, payload`): unknown
+   ones are skipped, so a downgrade keeps the settings it understands.
 6. **Hardware variants are compile-time features, queried as capabilities.**
    `variant-longfred-v1` (default) and `variant-markwtech-v1-1`
    (implies `variant-markwtech`) are mutually exclusive. Those feature
-   names appear only under `crates/firmware/src/board/variants/`.
-   Everywhere else asks `VariantDescriptor` (`has_keypad`, `has_oled()`)
-   or calls `board::spawn_inputs` / `variants::surface()`.
-7. **Closed protocol set, enum dispatch.** WiThrottle, Z21, and BigFred
-   are known at compile time. `Adapter` is an enum; no `dyn`, no `Box`
+   names appear only under `crates/firmware-*/src/board/variants/`.
+   The chip crate registers the board at boot
+   (`board::platform::register`); shared code in `longfred-app` asks
+   `board::platform::variant()` (`has_keypad`, `has_oled()`) and never
+   names a variant (`scripts/check-variant-cfgs.sh`).
+7. **Closed protocol set, enum dispatch.** WiThrottle, Z21, BigFred and
+   LocoNet are known at compile time. `Adapter` is an enum; no `dyn`, no `Box`
    ([CODING-GUIDELINES.md](CODING-GUIDELINES.md) §8.2).
-8. **Host-testable core.** `longfred-proto` and `longfred-ui` run unit
-   and integration tests on `x86_64-unknown-linux-gnu`. Firmware is
-   `cargo check` / clippy on `riscv32imac-unknown-none-elf`.
+8. **Host-testable core.** `longfred-proto`, `longfred-ui` and
+   `longfred-build-support` run unit and integration tests on
+   `x86_64-unknown-linux-gnu`. `longfred-app` and the chip crates are
+   `cargo check` / clippy on the MCU target.
 
 ### Reliability (connection and pairing)
 
@@ -157,7 +161,7 @@ flowchart TB
     Cmds --> Sess
 ```
 
-Boot in `crates/firmware/src/bin/main.rs` initializes HAL, optionally
+Boot in `crates/firmware-esp32c6/src/bin/main.rs` initializes HAL, optionally
 enters Soft-AP programming mode, then spawns wifi, mDNS, session,
 pairing HTTP, ping, storage, power, input, domain, and display tasks.
 
@@ -187,10 +191,21 @@ longfred/
 │   └── plans/                 # historical designs
 ├── .github/workflows/{ci,release}.yml
 └── crates/
-    ├── proto/                 # wire + persist + catalogues (no I/O)
-    ├── ui/                    # screens, router, view (no HAL)
-    └── firmware/              # embassy, HAL, sockets, flash
+    ├── proto/                 # wire + persist + catalogues, LocoNet codec (no I/O)
+    ├── ui/                    # screens, router, view, OLED framebuffer, QR (no HAL)
+    ├── app/                   # shared firmware logic: domain, sessions, storage/power state (no HAL)
+    ├── build-support/         # build.rs helpers: validated LONGFRED_* overrides
+    ├── wpa/                   # WPA2-PSK handshakes (station + Soft-AP), no_std
+    ├── firmware-esp32c6/      # ESP32-C6 boards: HAL, esp-radio Wi-Fi, NVS, drivers
+    └── firmware-lpc55/        # LongFred v1b (LPC55S69): separate workspace, embassy-nxp from git
 ```
+
+`crates/firmware-lpc55` is excluded from the root workspace: it patches every
+embassy crate to the git revision of `embassy-nxp` (only one
+`embassy-time-driver` may exist per build graph), which must not affect the
+ESP32-C6 build. Build it with `make build-v1b` / `make size-v1b`. The USB0 device
+driver lives in `crates/firmware-lpc55/src/board/usb0.rs`; still to come for v1b:
+the USB1 host controller and the dongle driver on top of `longfred-aic8800` — see [docs/plans/v1b/software.md](docs/plans/v1b/software.md).
 
 `crates/proto/src` groups protocol code by directory: `withrottle/`,
 `z21/`, `bigfred/`, `network/`. Shared types (`command`, `caps`,
@@ -202,13 +217,17 @@ longfred/
 
 | Crate | Role | I/O? |
 |---|---|---|
-| **longfred-proto** | `ClientCommand` / `ServerEvent`, `Protocol` + `ProtocolSpec`, adapters, catalogues, persist codec, mDNS PTR helpers, Soft-AP JSON DTOs, pairing HTTP DTOs. `#![no_std]`, host-testable. | none |
+| **longfred-proto** | `ClientCommand` / `ServerEvent`, `Protocol` + `ProtocolSpec`, adapters, catalogues, persist codec, mDNS PTR helpers, Soft-AP JSON DTOs, pairing HTTP DTOs, LocoNet codec/adapter, USB Web Serial frames (`webserial`). `#![no_std]`, host-testable. | none |
 | **longfred-ui** | Screens, router, `Intent` / `AppEvent`, i18n, nav profiles, OLED `UiView`. `#![no_std]`, `#![forbid(unsafe_code)]`. | none |
-| **longfred-firmware** | Embassy tasks: HAL, wifi, TCP/UDP session, mDNS, pairing HTTP, Soft-AP, NVS, input mapping, domain loop, OLED/LED. | sockets, I2C, GPIO, flash, ADC |
+| **longfred-app** | Shared firmware logic: domain loop, TCP/UDP session, mDNS, pairing HTTP, Wi-Fi state machine (`WifiControl`), storage task (`PersistBackend`), battery/sleep state, SGM41511 charger contract, LocoNet session, UI adapter, OLED renderer + SSD13xx driver over `PanelBus`, USB configuration link (`usbcfg`: settings, Wi-Fi blob store), driving lock-out after disturbances, `board::platform` registry, `system::reset`. `#![no_std]`, no HAL. | sockets (embassy-net) |
+| **longfred-firmware-esp32c6** | ESP32-C6 boards: HAL init, esp-radio Wi-Fi (`EspWifi`), NVS backend, ADC, deep sleep, GPIO/I²C drivers, Soft-AP provisioning and OTA, variants. | I2C, GPIO, flash, ADC, radio |
+| **longfred-aic8800** | AIC8800 USB dongle host protocol: VID/PID allow-list, command frames, bulk-IN split, `TASK_DBG` boot messages (findings: `docs/plans/v1b/aic8800.md`). `#![no_std]`, host-testable. | none |
+| **longfred-wpa** | WPA2-PSK key management: PMK/PTK, EAPOL-Key frames, 4-way and group handshakes for station and Soft-AP (v1b USB dongle). `#![no_std]`, host-testable. | none |
+| **longfred-build-support** | `build.rs` helpers (battery factor, pack capacity, charge rate 0.5–0.9 C). | none |
 
-**Dependency direction:** `proto` ← `ui` ← `firmware`. Proto depends on
-`heapless` and `serde`/`serde-json-core` only. Firmware is the only crate
-that talks to hardware or the network stack.
+**Dependency direction:** `proto` ← `ui` ← `app` ← `firmware-*`. Proto
+depends on `heapless` and `serde`/`serde-json-core` only. Only the chip
+crates talk to hardware.
 
 ---
 
@@ -228,7 +247,7 @@ Static embassy primitives in firmware. Depths are compile-time constants.
 | `DEVICE` | Watch | domain → session | `DeviceIdentity` |
 | `FOUND_SERVERS` | Signal | mDNS → domain/UI | `Vec<WitServer>` |
 | `MDNS_CTRL` | Channel | domain → mDNS | rescan token |
-| `WIFI_CTRL` | Channel | domain → wifi | scan / connect |
+| `WIFI_CTRL` | Channel | domain → wifi | scan / connect / disable / enable (LocoNet parks the radio) |
 | `WIFI_SCAN` | Signal | wifi → UI | `Vec<SsidInfo>` |
 | `WIFI_HOSTNAME` | Watch | boot → wifi | hostname |
 | `PAIRING_HTTP_CTRL` | Channel | domain → pairing HTTP | request |
@@ -238,6 +257,7 @@ Static embassy primitives in firmware. Depths are compile-time constants.
 | `PERSIST_LOADED` | Watch | storage → domain | `PersistRecord` |
 | `UI_VIEW` | Watch | domain → display | `UiView` |
 | `DISPLAY_ON` | Watch | domain / sleep → display | OLED panel on/off |
+| `DISTURBANCE` | Signal | drivers (I²C errors, later USB/BOD/LocoNet) → domain | time of the last disturbance; 100 ms speed/direction lock-out |
 | `BATTERY` | Watch | ADC → UI | sample |
 | `SLEEP_CTRL` | Signal | domain → sleep | reason |
 | `PING` | Watch | ping → UI | `PingStatus` |
@@ -353,7 +373,7 @@ tests can drive both layouts. Firmware picks one from `has_keypad`
 drivers that exist on only one board are declared there (their source
 files stay under `input/`) so unused embassy tasks are not linked.
 `scripts/check-variant-cfgs.sh` fails the build if a `variant-` name
-shows up anywhere else under `crates/firmware/src`.
+shows up anywhere else under `crates/firmware-esp32c6/src`.
 
 ---
 

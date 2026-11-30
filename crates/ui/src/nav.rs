@@ -71,6 +71,8 @@ pub enum ScreenId {
     Diagnostics,
     /// Battery percent chart, voltage, and estimated time-to-empty.
     Battery,
+    /// Confirm taking over a locomotive owned by another throttle (LocoNet).
+    StealConfirm,
 }
 
 /// List cursor step.

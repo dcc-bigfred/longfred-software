@@ -1,5 +1,8 @@
 # clippy.toml — longfred-ui is strict heapless (no alloc).
 
+# Protocol names used in docs without backticks ("..": keep clippy's defaults).
+doc-valid-idents = ["WiThrottle", "LocoNet", "BigFred", "WiFi", ".."]
+
 disallowed-types = [
   { path = "alloc::boxed::Box", reason = "heap allocation is forbidden in strict runtime code", allow-invalid = true },
   { path = "alloc::string::String", reason = "borrow text or use fixed-capacity storage", allow-invalid = true },

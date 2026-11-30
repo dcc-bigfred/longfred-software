@@ -1,5 +1,8 @@
 use crate::model::*;
 
+/// Function labels per [`ServerEvent::RosterFunctionLabels`] event.
+pub const LABEL_CHUNK: usize = 4;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
     HeartbeatConfig {
@@ -31,9 +34,13 @@ pub enum ServerEvent {
         func: u8,
         on: bool,
     },
+    /// Function labels of one throttle in chunks of [`LABEL_CHUNK`] (keeps the
+    /// event small: the firmware queues up to 96 events). `first` is the function
+    /// number of `labels[0]`; the chunk with `first == 0` replaces all labels.
     RosterFunctionLabels {
         throttle: char,
-        labels: [ShortText; MAX_FUNCTIONS],
+        first: u8,
+        labels: [ShortText; LABEL_CHUNK],
     },
 
     RosterEntriesCount(u16),
@@ -68,4 +75,19 @@ pub enum ServerEvent {
     PairingFailed,
 
     Unknown(LongText),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The firmware keeps `PROTO_EVENTS_DEPTH` (96) of these in RAM.
+    #[test]
+    fn server_event_stays_small() {
+        assert!(
+            core::mem::size_of::<ServerEvent>() <= 192,
+            "ServerEvent grew to {} bytes",
+            core::mem::size_of::<ServerEvent>()
+        );
+    }
 }

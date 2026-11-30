@@ -5,10 +5,11 @@
 #   make build-all                     # all variants (debug)
 #   make build-all-release             # all variants (release)
 #   make size                          # flash/RAM report for all variants
-#   make test                          # host tests for longfred-proto
+#   make test                          # host tests (proto, ui, app, wpa, build-support)
+#   make build-v1b                     # LongFred v1b (LPC55S69, separate workspace)
 
 CARGO ?= cargo
-PACKAGE := longfred-firmware
+PACKAGE := longfred-firmware-esp32c6
 BIN := longfred
 
 # Hardware variants (Cargo feature = variant-<name>).
@@ -38,10 +39,18 @@ ifdef PACK_MAH
 export LONGFRED_PACK_MAH := $(PACK_MAH)
 endif
 
+# Charge rate in C (0.5..=0.9, default 0.5). 0.9 only for packs rated >= 1C;
+# the charger still caps ICHG at 960 mA (plan v1b D18).
+#   make flash VARIANT=longfred-v1 CHARGE_C=0.9
+ifdef CHARGE_C
+export LONGFRED_CHARGE_C := $(CHARGE_C)
+endif
+
 .PHONY: all build build-release build-all build-all-release \
 	build-longfred-v1 build-markwtech-v1-1 \
 	flash flash-markwtech-v1-1 \
-	size check-size check-size-only test lint help
+	size check-size check-size-only test lint help \
+	build-v1b build-v1b-release flash-v1b size-v1b clippy-v1b
 
 all: build test
 
@@ -59,6 +68,10 @@ help:
 	@echo "  lint                    - rustfmt --check, clippy longfred-ui, variant-cfg guard"
 	@echo "  flash [VARIANT=...]     - cargo run (build + espflash) for VARIANT"
 	@echo "  flash-markwtech-v1-1    - flash v1.1 (TinyC6 USB Serial/JTAG, /dev/ttyACM0)"
+	@echo "  build-v1b / -release    - LongFred v1b (LPC55S69, crates/firmware-lpc55)"
+	@echo "  flash-v1b               - release build + probe-rs over SWD (TC2030)"
+	@echo "  size-v1b                - LPC55S69 flash/RAM budget (plan v1b §5.3)"
+	@echo "  clippy-v1b              - clippy -D warnings for the v1b workspace"
 	@echo "  all                     - build + test (default)"
 	@echo ""
 	@echo "VARIANT (default: $(VARIANT)): $(VARIANTS)"
@@ -99,18 +112,41 @@ check-size-only:
 	./scripts/check-esp32c6-size.sh --check-only
 
 test:
+	$(CARGO) test -p longfred-build-support --target x86_64-unknown-linux-gnu
 	$(CARGO) test -p longfred-proto --target x86_64-unknown-linux-gnu
+	$(CARGO) test -p longfred-app --target x86_64-unknown-linux-gnu
+	$(CARGO) test -p longfred-wpa --target x86_64-unknown-linux-gnu
+	$(CARGO) test -p longfred-aic8800 --target x86_64-unknown-linux-gnu
 	$(CARGO) test -p longfred-ui --target x86_64-unknown-linux-gnu
 	$(CARGO) test -p longfred-ui --target x86_64-unknown-linux-gnu --profile release-assertions
 
 lint:
 	$(CARGO) fmt --all -- --check
+	cd $(V1B_DIR) && $(CARGO) fmt -- --check
 	$(CARGO) clippy -p longfred-ui --all-targets --target x86_64-unknown-linux-gnu -- --no-deps -D warnings
 	./scripts/check-variant-cfgs.sh
 
 flash:
 	ESPFLASH_PORT=$(ESPFLASH_PORT) $(CARGO) run -p $(PACKAGE) \
 	  --target-dir $(TARGET_DIR) $(FEATURES)
+
+# --- LongFred v1b (LPC55S69): own workspace, embassy-nxp from git ---
+V1B_DIR := crates/firmware-lpc55
+
+build-v1b:
+	cd $(V1B_DIR) && $(CARGO) build
+
+build-v1b-release:
+	cd $(V1B_DIR) && $(CARGO) build --release
+
+flash-v1b:
+	cd $(V1B_DIR) && $(CARGO) run --release
+
+size-v1b:
+	./scripts/check-lpc55-size.sh
+
+clippy-v1b:
+	cd $(V1B_DIR) && $(CARGO) clippy -- -D warnings
 
 flash-markwtech-v1-1:
 	@$(MAKE) --no-print-directory flash VARIANT=markwtech-v1-1

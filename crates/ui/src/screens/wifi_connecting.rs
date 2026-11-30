@@ -32,7 +32,8 @@ impl Screen for ConnectingScreen {
             | AppEvent::PairingRequired
             | AppEvent::PairingStarted
             | AppEvent::PairingSucceeded
-            | AppEvent::PairingFailed => {}
+            | AppEvent::PairingFailed
+            | AppEvent::StealRequested { .. } => {}
         }
     }
 }

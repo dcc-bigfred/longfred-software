@@ -24,10 +24,12 @@ enum ExtrasItem {
     Firmware,
     Diagnostics,
     Battery,
+    /// New Soft-AP password (D23); appended last so existing digit shortcuts stay.
+    ApPassword,
 }
 
 impl ExtrasItem {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Device,
         Self::HashFunctions,
         Self::DeadManSwitch,
@@ -38,6 +40,7 @@ impl ExtrasItem {
         Self::Firmware,
         Self::Diagnostics,
         Self::Battery,
+        Self::ApPassword,
     ];
 
     fn label(self, s: &Strings, roster_mode: RosterMode) -> &'static str {
@@ -56,6 +59,7 @@ impl ExtrasItem {
             Self::Firmware => s.extras_firmware,
             Self::Diagnostics => s.extras_diag,
             Self::Battery => s.extras_battery,
+            Self::ApPassword => s.extras_ap_password,
         }
     }
 
@@ -89,6 +93,11 @@ impl ExtrasItem {
             Self::Firmware => nav.go(ScreenId::FirmwareUpdate),
             Self::Diagnostics => nav.go(ScreenId::Diagnostics),
             Self::Battery => nav.go(ScreenId::Battery),
+            Self::ApPassword => {
+                nav.emit(Intent::RegenerateApPsk);
+                nav.overlay(cx.s.overlay_ap_password_new);
+                nav.root(ScreenId::Throttle);
+            }
         }
     }
 }
@@ -107,7 +116,7 @@ impl ExtrasScreen {
         }
     }
 
-    fn labels(cx: &ScreenCtx<'_>) -> [&'static str; 10] {
+    fn labels(cx: &ScreenCtx<'_>) -> [&'static str; 11] {
         ExtrasItem::ALL.map(|item| item.label(cx.s, cx.drive.persist.roster_mode))
     }
 

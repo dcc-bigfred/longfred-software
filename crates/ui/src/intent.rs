@@ -1,6 +1,7 @@
 //! UI intents (effects) and inbound app events.
 
 use longfred_proto::action::Action;
+use longfred_proto::command::LocoId;
 use longfred_proto::persist::{DeviceIdentity, Language, RosterMode, StaticIpConfig};
 
 use crate::nav::PageDir;
@@ -57,6 +58,22 @@ pub enum Intent {
     EnterProgrammingMode,
     /// Enable or disable HTTP OTA.
     SetHttpOta(bool),
+    /// Generate and persist a new Soft-AP password (D23).
+    RegenerateApPsk,
+    /// Leave LocoNet mode and reconnect over Wi-Fi (menu, cable unplugged; D21).
+    SwitchToWifi,
+    /// Operator confirmed taking over `loco` owned by another throttle (D11).
+    Steal {
+        /// Throttle slot index.
+        throttle: u8,
+        /// Locomotive to take over.
+        loco: LocoId,
+    },
+    /// Operator declined the take-over: leave the throttle slot empty.
+    StealDecline {
+        /// Throttle slot index.
+        throttle: u8,
+    },
 }
 
 /// Events the firmware pushes into the router (boot / network lifecycle).
@@ -78,4 +95,12 @@ pub enum AppEvent {
     PairingSucceeded,
     /// Pairing timed out or the code was invalid.
     PairingFailed,
+    /// The station reports `loco` owned by another throttle and the protocol asks
+    /// the operator first (`ProtocolCaps::steal_confirm`).
+    StealRequested {
+        /// Throttle slot index.
+        throttle: u8,
+        /// Locomotive that would be taken over.
+        loco: LocoId,
+    },
 }

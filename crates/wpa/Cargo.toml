@@ -1,0 +1,18 @@
+[package]
+name = "longfred-wpa"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WPA2 4-way / group handshake (supplicant and authenticator), no_std, no alloc."
+
+[lints]
+workspace = true
+
+[dependencies]
+heapless = "0.9"
+sha1 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = { version = "0.8", default-features = false }
+aes-kw = { version = "0.2", default-features = false }

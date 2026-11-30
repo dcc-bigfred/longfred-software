@@ -36,6 +36,14 @@ jobs:
 
       - name: Run tests
         run: cargo test -p longfred-proto --target x86_64-unknown-linux-gnu
+      - name: build-support host tests
+        run: cargo test -p longfred-build-support --target x86_64-unknown-linux-gnu
+      - name: longfred-app host tests
+        run: cargo test -p longfred-app --target x86_64-unknown-linux-gnu
+      - name: longfred-wpa host tests (IEEE 802.11 / RFC vectors, STA <-> AP handshake)
+        run: cargo test -p longfred-wpa --target x86_64-unknown-linux-gnu
+      - name: longfred-aic8800 host tests (dongle frames, debug/boot messages)
+        run: cargo test -p longfred-aic8800 --target x86_64-unknown-linux-gnu
 
       - name: rustfmt check
         run: cargo fmt --all -- --check
@@ -82,9 +90,47 @@ jobs:
           # Workspace lints apply `clippy::all = deny` and `pedantic = warn`.
           # `missing_docs` is warn-by-policy (CODING-GUIDELINES §12.2); pre-existing
           # gaps are tracked separately and must not block this PR.
-          cargo clippy -p longfred-firmware --no-default-features \
+          cargo clippy -p longfred-firmware-esp32c6 --no-default-features \
             --features "${{ matrix.features }}" -- \
             -A rustdoc::missing_docs -A missing_docs
+
+      - name: Clippy shared firmware logic (longfred-app)
+        run: |
+          cargo clippy -p longfred-app -- -A rustdoc::missing_docs -A missing_docs
+
+  v1b:
+    name: LongFred v1b (LPC55S69) clippy + size
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv8m.main-none-eabihf
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/firmware-lpc55
+
+      - name: rustfmt (v1b workspace)
+        run: cd crates/firmware-lpc55 && cargo fmt -- --check
+
+      - name: Clippy (v1b workspace, embassy-nxp from git)
+        run: make clippy-v1b
+
+      - name: Release build + flash/RAM budget
+        run: make size-v1b
+
+      - name: Upload ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-longfred-v1b
+          path: crates/firmware-lpc55/target/thumbv8m.main-none-eabihf/release/longfred-v1b
 
   build:
     name: Build firmware (${{ matrix.variant }})
@@ -124,7 +170,7 @@ jobs:
           set -euo pipefail
           VARIANT="${{ matrix.variant }}"
           FEATURES="${{ matrix.features }}"
-          cargo build -p longfred-firmware --release --bin longfred \
+          cargo build -p longfred-firmware-esp32c6 --release --bin longfred \
             --no-default-features --features "${FEATURES}"
           mkdir -p dist
 

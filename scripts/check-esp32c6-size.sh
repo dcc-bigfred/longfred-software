@@ -116,7 +116,7 @@ for variant in "${VARIANTS[@]}"; do
 
     echo "==> release build variant-${variant}" >&2
     features="variant-${variant}"
-    if ! cargo build -p longfred-firmware --release --bin "$BIN" \
+    if ! cargo build -p longfred-firmware-esp32c6 --release --bin "$BIN" \
         --target-dir "$target_dir" \
         --no-default-features --features "$features" \
         >"${tmpdir}/${variant}.cargo.log" 2>&1; then

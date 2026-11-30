@@ -13,6 +13,8 @@ pub mod input;
 pub mod intent;
 pub mod nav;
 pub mod nav_profile;
+pub mod panel;
+pub mod qr;
 pub mod router;
 pub mod screen;
 pub mod screens;
@@ -22,7 +24,8 @@ pub mod widgets;
 
 pub use chart::{ChartData, ChartScale, build_chart};
 pub use context::{
-    BatteryInfo, CompiledNetwork, DriveInfo, MAX_COMPILED_NETWORKS, NetInfo, ScreenCtx, UiEnv,
+    BatteryInfo, CompiledNetwork, DriveInfo, LinkMode, LinkView, MAX_COMPILED_NETWORKS, NetInfo,
+    ScreenCtx, UiEnv,
 };
 pub use geometry::{DisplayGeometry, LAYOUT_128X32, LAYOUT_128X64};
 pub use i18n::{HintSet, Strings, strings};

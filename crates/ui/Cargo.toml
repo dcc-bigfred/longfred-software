@@ -11,3 +11,7 @@ workspace = true
 [dependencies]
 longfred-proto = { path = "../proto" }
 heapless = "0.9"
+# QR codes for the Soft-AP join page (MIT, no_std, no heap).
+qrcodegen-no-heap = "1.8"
+# DrawTarget for the 1-bpp OLED framebuffer (`panel`).
+embedded-graphics-core = "0.4"

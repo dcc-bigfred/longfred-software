@@ -8,6 +8,8 @@ pub enum Protocol {
     Z21,
     /// WiThrottle plus pairing (same TCP port / mDNS as WiThrottle until probed).
     BigFred,
+    /// Wired LocoNet bus (LongFred v1b). Never persisted as `last_server`.
+    LocoNet,
 }
 
 impl Protocol {
@@ -16,6 +18,7 @@ impl Protocol {
             Self::WiThrottle => 0,
             Self::Z21 => 1,
             Self::BigFred => 2,
+            Self::LocoNet => 3,
         }
     }
 
@@ -24,6 +27,7 @@ impl Protocol {
             0 => Some(Self::WiThrottle),
             1 => Some(Self::Z21),
             2 => Some(Self::BigFred),
+            3 => Some(Self::LocoNet),
             _ => None,
         }
     }

@@ -1,0 +1,7 @@
+[build]
+target = "thumbv8m.main-none-eabihf"
+
+[target.thumbv8m.main-none-eabihf]
+# Development flashing over SWD (TC2030). Users flash through ROM ISP on USB0.
+runner = "probe-rs run --chip LPC55S69JBD100"
+rustflags = ["-C", "link-arg=-Tlink.x"]
