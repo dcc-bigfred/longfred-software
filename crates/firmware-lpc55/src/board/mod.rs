@@ -11,6 +11,7 @@ pub mod power;
 pub mod storage;
 pub mod trng;
 pub mod usb0;
+pub mod usb1_host;
 pub mod usbcfg;
 pub mod variants;
 

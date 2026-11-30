@@ -20,6 +20,7 @@
 //! - [`data`] — data frames (TX descriptor, RX header, 802.11 → 802.3);
 //! - [`reorder`] — Block-Ack receive reordering; [`rx_path`] — data
 //!   endpoint dispatcher; [`net`] — `embassy-net` driver bridge;
+//! - [`usb_enum`] — enumeration, endpoint choice, mass-storage eject;
 //! - [`wpa_sta`] — WPA2-PSK association (supplicant ↔ dongle messages);
 //! - [`boot`] — files the `LFAB` container must carry.
 
@@ -44,5 +45,6 @@ pub mod reorder;
 pub mod rx_path;
 pub mod sta;
 pub mod tables_dc;
+pub mod usb_enum;
 pub mod userconfig;
 pub mod wpa_sta;
