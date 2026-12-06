@@ -14,6 +14,7 @@ pub enum ButtonId {
     JoyDown,
     JoyLeft,
     JoyRight,
+    /// Joystick push (centre contact): OK, and the menu from the drive HUD.
     JoyMenu,
     Direction,
     F0,

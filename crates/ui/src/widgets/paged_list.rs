@@ -174,8 +174,14 @@ impl PagedList {
         None
     }
 
-    /// `LongFred` F-key / shift layer: `0` → row 10, otherwise row `k`.
+    /// `LongFred` F-key / shift layer: the row whose shown number is `k`.
+    ///
+    /// Numbered lists count from 1 and `0` is row 10. Unnumbered lists carry
+    /// their own numbers in the labels (`"0 English"`), as for keypad digits.
     pub fn select_fn_key(&mut self, k: u8, items: &[&str], height: u16) -> Option<usize> {
+        if !self.numbered {
+            return self.select_label_digit(k, items, height);
+        }
         self.select_display_num(crate::view::fn_display_num(k), items, height)
     }
 
@@ -340,6 +346,23 @@ mod tests {
         assert_eq!(list.global_index(&items, H), 2);
         assert_eq!(list.select_label_digit(5, &items, H), Some(3));
         assert_eq!(list.global_index(&items, H), 3);
+    }
+
+    #[test]
+    fn fn_key_picks_the_number_shown_on_the_row() {
+        let own_numbers = ["0 English", "1 Polski", "2 Deutsch"];
+        let mut list = PagedList::new(false);
+        for k in 0..3u8 {
+            let row = usize::from(k);
+            assert_eq!(list.select_fn_key(k, &own_numbers, H), Some(row));
+            assert_eq!(list.global_index(&own_numbers, H), row);
+        }
+        assert_eq!(list.select_fn_key(3, &own_numbers, H), None);
+
+        let ten = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let mut list = PagedList::new(true);
+        assert_eq!(list.select_fn_key(1, &ten, H), Some(0));
+        assert_eq!(list.select_fn_key(0, &ten, H), Some(9));
     }
 
     #[test]

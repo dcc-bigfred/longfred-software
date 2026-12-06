@@ -183,8 +183,8 @@ impl LongFredSurface {
             ButtonId::JoyDown if pressed => out(InputEvent::Nav(NavDir::Down)),
             ButtonId::JoyLeft if pressed => out(InputEvent::Nav(NavDir::Left)),
             ButtonId::JoyRight if pressed => out(InputEvent::Nav(NavDir::Right)),
-            // Center of 5-way = MenuEnter (Select when already in menu).
-            ButtonId::JoyMenu if pressed => out(InputEvent::Menu),
+            // Joystick push = OK; the nav profile opens the menu on the drive HUD.
+            ButtonId::JoyMenu if pressed => out(InputEvent::Ok),
             ButtonId::Menu if pressed => out(InputEvent::Menu),
             ButtonId::Direction if pressed => out(InputEvent::DirectionToggle),
             ButtonId::F0 => self.emit_fn(0, pressed, out),
@@ -317,6 +317,30 @@ mod tests {
             map.iter().all(|m| m.chip == 0 || m.bit >= 8),
             "U6 port 0 unused"
         );
+    }
+
+    #[test]
+    fn joystick_push_is_ok_and_the_menu_button_is_menu() {
+        static BOARD: VariantDescriptor = VariantDescriptor {
+            id: "test",
+            name: "test",
+            mcu: "test",
+            display: None,
+            has_expanders: true,
+            has_encoder: true,
+            has_keypad: false,
+            has_pot: false,
+            auto_pair_when_unconfigured: false,
+            encoder_detent_steps: crate::input::quadrature::DETENT_STEPS,
+        };
+        let mut surface = LongFredSurface::new(&BOARD);
+        let mut events = std::vec::Vec::new();
+        for id in [ButtonId::JoyMenu, ButtonId::Menu] {
+            for pressed in [true, false] {
+                surface.on_button(id, pressed, &mut |ev| events.push(ev));
+            }
+        }
+        assert_eq!(events, [InputEvent::Ok, InputEvent::Menu]);
     }
 
     fn joystick(map: &[PinMap]) -> std::vec::Vec<(u8, PinFn)> {

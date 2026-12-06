@@ -67,6 +67,11 @@ impl Screen for ServerConfirmScreen {
         UiView::Grid(g)
     }
 
+    /// OK confirms and connects.
+    fn on_select(&mut self, cx: &mut ScreenCtx<'_>, nav: &mut Nav<'_>) {
+        Self::confirm(cx, nav);
+    }
+
     /// Menu confirms and connects.
     fn on_menu_key(&mut self, cx: &mut ScreenCtx<'_>, nav: &mut Nav<'_>) {
         Self::confirm(cx, nav);

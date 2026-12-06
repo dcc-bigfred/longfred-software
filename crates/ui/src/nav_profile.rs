@@ -38,7 +38,7 @@ pub trait NavProfile {
     fn map(&self, ev: InputEvent, mode: InputMode) -> NavAction;
 }
 
-/// `LongFred` standard / mini: 5-way joystick + Stop + Menu center.
+/// `LongFred`: 5-way joystick (push = OK) + Stop + Menu.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LongFredNav;
 
@@ -74,6 +74,8 @@ impl NavProfile for LongFredNav {
                     NavAction::PageNext
                 }
             }
+            // The drive HUD has no row to confirm: the push opens the menu there.
+            InputEvent::Ok if mode == InputMode::Throttle => NavAction::MenuEnter,
             InputEvent::Ok => NavAction::Select,
             InputEvent::Back => NavAction::Cancel,
             InputEvent::Menu => {

@@ -1775,3 +1775,64 @@ fn v1b_layout_128x64_with_joystick_profile_renders_menu() {
     );
     assert!(labels.iter().any(|l| l.contains("Function")), "{labels:?}");
 }
+
+#[test]
+fn joystick_push_confirms_rows_and_opens_the_menu_from_the_hud() {
+    let mut fx = Fixture::new();
+    with_loco(&mut fx);
+    let mut router = Router::new(&LONGFRED, ScreenId::Throttle);
+    let _ = handle(&mut router, &mut fx, InputEvent::Ok);
+    assert_eq!(router.screen_id(), ScreenId::Menu);
+    let _ = handle(&mut router, &mut fx, InputEvent::Nav(NavDir::Down));
+    let _ = handle(&mut router, &mut fx, InputEvent::Nav(NavDir::Down));
+    let _ = handle(&mut router, &mut fx, InputEvent::Ok);
+    assert_eq!(router.screen_id(), ScreenId::ServerMenu);
+}
+
+#[test]
+fn ok_on_server_confirm_connects() {
+    for profile in [&LONGFRED as &'static dyn NavProfile, &MARKWTECH] {
+        let mut fx = Fixture::new();
+        push_test_server(&mut fx, "BigFred #2", "bigfred", Protocol::BigFred);
+        let mut router = Router::new(profile, ScreenId::ServerList);
+        let _ = handle(&mut router, &mut fx, InputEvent::Ok);
+        assert_eq!(router.screen_id(), ScreenId::ServerConfirm);
+        let intents = handle(&mut router, &mut fx, InputEvent::Ok);
+        assert!(intents.contains(&Intent::ServerSelect(0)), "{intents:?}");
+        assert_eq!(router.screen_id(), ScreenId::Throttle);
+    }
+}
+
+#[test]
+fn language_fn_key_picks_the_number_on_the_label() {
+    for (k, lang) in [(0, Language::En), (1, Language::Pl), (2, Language::De)] {
+        let mut fx = Fixture::new();
+        fx.session.boot_language = true;
+        let mut router = Router::new(&LONGFRED, ScreenId::Language);
+        let intents = handle(&mut router, &mut fx, InputEvent::FnPress(k));
+        assert_eq!(intents.as_slice(), &[Intent::SetLanguage(lang)], "F{k}");
+    }
+}
+
+#[test]
+fn protocol_and_direct_fn_keys_pick_the_number_on_the_label() {
+    for (k, proto) in [(0, Protocol::WiThrottle), (1, Protocol::Z21)] {
+        let mut fx = Fixture::new();
+        let mut router = Router::new(&LONGFRED, ScreenId::ServerProto);
+        let _ = handle(&mut router, &mut fx, InputEvent::FnPress(k));
+        assert_eq!(router.screen_id(), ScreenId::ServerEntry, "F{k}");
+        assert_eq!(fx.session.manual_protocol, proto, "F{k}");
+    }
+    for (k, action) in [
+        (0, Action::Function(0)),
+        (5, Action::NextThrottle),
+        (6, Action::SpeedMultiplier),
+        (7, Action::DirectionReverse),
+        (8, Action::EStop),
+    ] {
+        let mut fx = Fixture::new();
+        let mut router = Router::new(&LONGFRED, ScreenId::DirectCommands);
+        let intents = handle(&mut router, &mut fx, InputEvent::FnPress(k));
+        assert_eq!(intents.as_slice(), &[Intent::Action(action)], "F{k}");
+    }
+}
