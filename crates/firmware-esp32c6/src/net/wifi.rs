@@ -39,6 +39,13 @@ impl WifiControl for EspWifi {
                 .with_password(password.into()),
         );
         self.controller.set_config(&cfg)?;
+        #[cfg(feature = "wifi-tx-limit")]
+        if let Err(e) = self
+            .controller
+            .set_max_tx_power(crate::board::pins::WIFI_MAX_TX_POWER)
+        {
+            warn!("wifi set_max_tx_power error: {:?}", e);
+        }
         if config::network::WIFI_FORCE_POWER_SAVE_NONE
             && let Err(e) = self.controller.set_power_saving(PowerSaveMode::None)
         {

@@ -30,6 +30,7 @@ const UNREGISTERED: VariantDescriptor = VariantDescriptor {
     has_keypad: false,
     has_pot: false,
     auto_pair_when_unconfigured: false,
+    encoder_detent_steps: crate::input::quadrature::DETENT_STEPS,
 };
 
 static PLATFORM: Mutex<Cell<Option<Platform>>> = Mutex::new(Cell::new(None));

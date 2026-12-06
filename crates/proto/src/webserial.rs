@@ -13,7 +13,7 @@
 //! | `0x03` `PutSettings` | JSON as `PUT /api/v1/settings` | — |
 //! | `0x04` `RegenerateApPsk` | — | — |
 //! | `0x05` `SetDisplay` | `rotate_180 u8` | — |
-//! | `0x10` `BlobBegin` | `len u32, sha256[32], chip u8` | — |
+//! | `0x10` `BlobBegin` | `len u32, sha256[32], chip u8` | — (`chip` `0x40`: driver overlay, D36) |
 //! | `0x11` `BlobData` | `offset u32, data[≤ 512]` | — |
 //! | `0x12` `BlobCommit` | — | — (SHA-256 checked on the flash copy) |
 //! | `0x13` `BlobStatus` | — | `state u8, len u32, received u32` |
@@ -185,11 +185,19 @@ pub struct Info<'a> {
     pub protocol: u8,
     pub variant: &'a str,
     pub firmware: &'a str,
+    /// Firmware image (`longfred-v1b`, `-rtl`, `-ax`; plan v1b D33).
+    pub image: &'a str,
+    /// Wi-Fi drivers in the image, comma-separated.
+    pub drivers: &'a str,
     pub device_id: u16,
     /// `"empty"`, `"receiving"` or `"valid"`.
     pub blob: &'a str,
     pub blob_len: u32,
     pub rotate_180: bool,
+    /// Driver overlay of the image (D36): `"none"` (the image has none),
+    /// `"missing"` (upload `<image>.ovl` with `BlobBegin` chip `0x40`) or
+    /// `"valid"`.
+    pub overlay: &'a str,
 }
 
 impl BlobState {

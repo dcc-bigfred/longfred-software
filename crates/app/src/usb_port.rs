@@ -43,12 +43,37 @@ pub enum UsbPortState {
     OverCurrent,
     /// Boost did not come up (no `VBUS_valid` without over-current).
     BoostFailed,
-    /// Device is not an AIC8800 Wi-Fi dongle.
+    /// Device is not a supported Wi-Fi dongle.
     Rejected,
+    /// Supported dongle whose driver is in another firmware image (D33).
+    OtherImage(V1bImage),
     /// The dongle firmware blob is missing in U2 (upload over USB0).
     NoFirmware,
     /// Too many failures; port stays off until reset.
     Disabled,
+}
+
+/// Firmware images of v1b, one per Wi-Fi driver set (plan v1b D33).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V1bImage {
+    /// `longfred-v1b`: AIC8800.
+    Base,
+    /// `longfred-v1b-rtl`: RTL8811AU / RTL8821AU.
+    Rtl,
+    /// `longfred-v1b-ax`: RTL8852BU / RTL8832BU.
+    Ax,
+}
+
+impl V1bImage {
+    /// Release file name stem.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Base => "longfred-v1b",
+            Self::Rtl => "longfred-v1b-rtl",
+            Self::Ax => "longfred-v1b-ax",
+        }
+    }
 }
 
 /// Port state for the UI.
@@ -62,6 +87,8 @@ pub enum BringUp {
     Ready,
     /// VID/PID not on the allow-list.
     Unsupported,
+    /// Known dongle, driver in another image.
+    OtherImage(V1bImage),
     /// No valid firmware container in U2.
     NoFirmware,
     /// Enumeration / firmware load failed (restart the port).
@@ -87,6 +114,7 @@ enum State {
         fault: bool,
     },
     Rejected,
+    OtherImage(V1bImage),
     NoFirmware,
     Disabled,
 }
@@ -144,6 +172,7 @@ impl PortFsm {
             State::Cooldown { .. } if self.boost_failed => UsbPortState::BoostFailed,
             State::Cooldown { .. } => UsbPortState::Starting,
             State::Rejected => UsbPortState::Rejected,
+            State::OtherImage(i) => UsbPortState::OtherImage(i),
             State::NoFirmware => UsbPortState::NoFirmware,
             State::Disabled => UsbPortState::Disabled,
         }
@@ -161,8 +190,10 @@ impl PortFsm {
             State::Off => {}
             // Rejected / NoFirmware wait for the demand to drop (user swaps
             // the dongle, uploads the blob, switches link) before retrying.
-            State::Rejected | State::NoFirmware if !target => self.state = State::Off,
-            State::Rejected | State::NoFirmware => {}
+            State::Rejected | State::OtherImage(_) | State::NoFirmware if !target => {
+                self.state = State::Off;
+            }
+            State::Rejected | State::OtherImage(_) | State::NoFirmware => {}
             _ if !target => self.state = State::Off,
             _ => {}
         }
@@ -240,6 +271,7 @@ impl PortFsm {
                 self.state = State::Ready;
             }
             BringUp::Unsupported => self.state = State::Rejected,
+            BringUp::OtherImage(i) => self.state = State::OtherImage(i),
             BringUp::NoFirmware => self.state = State::NoFirmware,
             BringUp::Failed => self.fail(now_ms, false),
         }
@@ -370,6 +402,15 @@ mod tests {
         f.on_attach(true, 20);
         f.on_bring_up(BringUp::Unsupported, 30);
         assert_eq!(f.view(30), UsbPortState::Rejected);
+        let mut g = f.clone();
+        g.set_wanted(false, 31);
+        g.set_wanted(true, 32);
+        g.on_vbus(true, 40);
+        g.on_attach(true, 50);
+        g.on_bring_up(BringUp::OtherImage(V1bImage::Rtl), 60);
+        assert_eq!(g.view(60), UsbPortState::OtherImage(V1bImage::Rtl));
+        assert!(!g.power());
+        assert_eq!(V1bImage::Rtl.name(), "longfred-v1b-rtl");
         assert!(!f.power());
         f.on_tick(60_000);
         assert_eq!(f.view(60_000), UsbPortState::Rejected);

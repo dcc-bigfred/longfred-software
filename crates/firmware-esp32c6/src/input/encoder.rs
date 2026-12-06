@@ -3,12 +3,12 @@
 
 use embassy_time::{Duration, Timer};
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Pull};
+use longfred_app::input::buttons::{BUTTON_DEBOUNCE, debounced};
 
 use crate::board::pins as board;
 use crate::board::raw::{ButtonId, RawEvent, RawSender};
 use crate::input::quadrature::QuadratureDecoder;
 
-const BTN_DEBOUNCE_MS: u64 = 50;
 const POLL_MS: u64 = 1;
 
 pub struct Pins {
@@ -24,6 +24,7 @@ pub struct Pins {
 /// Caller must guarantee these pins are not used elsewhere. Invoked exactly
 /// once from `main` before encoder tasks run, so `steal` is sound by construction.
 #[allow(unsafe_code)]
+#[must_use]
 pub fn build() -> Pins {
     let cfg = InputConfig::default().with_pull(Pull::Up);
     Pins {
@@ -38,7 +39,8 @@ pub fn build() -> Pins {
 
 #[embassy_executor::task]
 pub async fn task(a: Input<'static>, b: Input<'static>, sender: RawSender) {
-    let mut decoder = QuadratureDecoder::new(a.is_high(), b.is_high());
+    let steps = crate::board::active().encoder_detent_steps;
+    let mut decoder = QuadratureDecoder::new(a.is_high(), b.is_high(), steps);
     loop {
         Timer::after(Duration::from_millis(POLL_MS)).await;
         if let Some(delta) = decoder.update(a.is_high(), b.is_high()) {
@@ -49,16 +51,6 @@ pub async fn task(a: Input<'static>, b: Input<'static>, sender: RawSender) {
 }
 
 #[embassy_executor::task]
-pub async fn button_task(mut button: Input<'static>, sender: RawSender) {
-    loop {
-        button.wait_for_falling_edge().await;
-        Timer::after(Duration::from_millis(BTN_DEBOUNCE_MS)).await;
-        if button.is_low() {
-            log::info!("input: encoder SW press");
-            let _ = sender.try_send(RawEvent::Button(ButtonId::EncoderButton, true));
-            button.wait_for_high().await;
-            log::info!("input: encoder SW release");
-            let _ = sender.try_send(RawEvent::Button(ButtonId::EncoderButton, false));
-        }
-    }
+pub async fn button_task(button: Input<'static>) {
+    debounced(button, ButtonId::EncoderButton, BUTTON_DEBOUNCE).await;
 }

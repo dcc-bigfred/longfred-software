@@ -1,0 +1,13 @@
+> W sterowniku Linux funkcja update_ft_ies jest pusta, a komunikaty SM_FT_AUTH_* nieużywane. Firmware nie dostaje od hosta danych FT, więc szybkie przejście FT z tym donglem nie zadziała.
+
+> 802.11k/v odłożone. Sterownik ma zakomentowaną rejestrację ramek akcji, więc nie wiadomo, czy firmware je przekazuje. Sprawdzę to dopiero na sprzęcie.
+
+Bardzo mi zależy na 802.11r, 802.11k i 802.11v, potrzebuję aby były zaimplementowane nawet jeśli nie są w sterowniku na Linuksa.
+Znajdź rozwiązanie aby te 3 standardy działały z tym chipem.
+
+
+------
+
+
+
+Boost, klucz i limit OC dobrano pod AIC8800 (002 wymienia tylko jego). RTL8811AU i RTL8852BU (TX20U Nano) biorą w szczycie więcej prądu. Trzeba sprawdzić prąd i próg OC, a w obudowie wycięcie na dłuższy dongle (O9)

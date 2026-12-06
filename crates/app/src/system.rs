@@ -5,6 +5,7 @@
 //! (implemented as a hook instead of a `SYSTEM_CTRL` channel: it also works in
 //! synchronous boot code before any task runs).
 
+use crate::brief::Brief;
 use core::cell::Cell;
 
 use critical_section::Mutex;
@@ -24,6 +25,8 @@ pub enum ResetReason {
     BootFailure,
     /// Requested over the USB configuration link.
     Requested,
+    /// USB plugged in on the sleep screen: no deep sleep, back to the UI.
+    UsbPower,
 }
 
 /// Platform reset routine.
@@ -39,7 +42,7 @@ pub fn set_reset_hook(f: ResetFn) {
 /// Reset the MCU. Without a registered hook this spins until a hardware
 /// watchdog (if any) fires — never returns either way.
 pub fn reset(reason: ResetReason) -> ! {
-    log::warn!("system: reset ({reason:?})");
+    log::warn!("system: reset ({reason:?})", reason = Brief(&reason));
     if let Some(f) = critical_section::with(|cs| RESET.borrow(cs).get()) {
         f();
     }

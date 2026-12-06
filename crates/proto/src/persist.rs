@@ -152,7 +152,7 @@ impl StaticRosterEntry {
 
 /// Sort static roster entries by DCC address ascending.
 pub fn sort_static_roster_by_dcc_addr(entries: &mut [StaticRosterEntry]) {
-    entries.sort_unstable_by(|a, b| {
+    crate::model::insertion_sort_by(entries, |a, b| {
         a.dcc_addr()
             .cmp(&b.dcc_addr())
             .then_with(|| a.addr.as_str().cmp(b.addr.as_str()))

@@ -1,6 +1,6 @@
 # LongFred v1b — plan oprogramowania (firmware)
 
-Data: 2026-11-27. Dotyczy repozytorium `longfred` (firmware). Wejście sprzętowe: `longfred-hardware/context/plans/v1b/` — [000-intro], [001-usb-version], [002-changes] (MCU, piny, port rozszerzeń, §5.6 odporność, §7 polityka portu), [003-schematics], [004-pre-review-1], [005-nets], [006-loconet-optional-port] — oraz `v1a/oled.md`, `v1a/charging.md`, `v1a/b2-tca9555.md`. Zasady kodu: [ARCHITECTURE.md](../../../ARCHITECTURE.md), [CODING-GUIDELINES.md](../../../CODING-GUIDELINES.md).
+Data: 2026-11-27, zmiany 2026-11-30 (drugi chip Wi-Fi RTL8811AU, D26–D31) i 2026-12-01 (trzeci chip RTL8852BU/RTL8832BU, D32–D35). Dotyczy repozytorium `longfred` (firmware). Wejście sprzętowe: `longfred-hardware/context/plans/v1b/` — [000-intro], [001-usb-version], [002-changes] (MCU, piny, port rozszerzeń, §5.6 odporność, §7 polityka portu), [003-schematics], [004-pre-review-1], [005-nets], [006-loconet-optional-port] — oraz `v1a/oled.md`, `v1a/charging.md`, `v1a/b2-tca9555.md`. Zasady kodu: [ARCHITECTURE.md](../../../ARCHITECTURE.md), [CODING-GUIDELINES.md](../../../CODING-GUIDELINES.md).
 
 Przy konflikcie: decyzje z §1 tego pliku wygrywają z planami sprzętowymi w sprawach firmware. W sprawach elektrycznych wygrywa schemat KiCad.
 
@@ -28,7 +28,7 @@ Oznaczenia: **[DO WERYFIKACJI]** — fakt do potwierdzenia w UM11126, karcie alb
 | D14 | Aktualizacja firmware | **ROM ISP przez USB0** (bootloader NXP) **oraz OTA przez Wi-Fi** (bootloader + staging w U2) |
 | D15 | Zabezpieczenia Wi-Fi | **Wszystkie**: sieć otwarta, WPA2-PSK, FT-PSK (802.11r) + 802.11k/v, WPA3-SAE oraz tryb mieszany WPA2/WPA3 (PMF) |
 | D16 | Licencja | **Port sterownika z Linuksa, firmware na GPL** (zgodność wersji GPL — §16, O3) |
-| D17 | Wyświetlacze v1b | **J10 SSD1306 128×64 z autodetekcją SPI/I²C** oraz **moduł Waveshare SSD1315 SPI na J5**. SPI nie wchodzi do wariantów ESP |
+| D17 | Wyświetlacze v1b | **J10 SSD1306 128×64 z autodetekcją SPI/I²C** oraz **moduł Waveshare SSD1315 SPI na J5**. SPI nie wchodzi do wariantów ESP — **zmienione** planem v1a (D42): SPI2 wchodzi do ESP pod cechą `display-autodetect`. Mapa TCA9555, sonda panelu, `PanelProfile`, `debounced` i `INPUT_LIMIT_MA` są od 2026-12-04 wspólne w `app` (plan v1a D40–D48) |
 | D18 | Prąd ładowania | **0,5C domyślnie**, opcja **build-time `LONGFRED_CHARGE_C`** w zakresie **0,5…0,9** (walidacja w `build.rs`), **twardy limit ICHG 960 mA** bez zmian wobec v1a |
 | D19 | Uśpienie | **Deep power-down** jak deep sleep na ESP. **ENC_SW przenosimy na PIO0_28 (WAKEUP, pin 66)** — wymóg dla schematu (§17) |
 | D20 | Struktura kodu | **Nowy crate `longfred-app`** (logika bez HAL) oraz cienkie crate'y czipów `firmware-esp32c6` (v1, markwtech) i `firmware-lpc55` (v1b) |
@@ -37,6 +37,18 @@ Oznaczenia: **[DO WERYFIKACJI]** — fakt do potwierdzenia w UM11126, karcie alb
 | D23 | Soft-AP | **WPA2-PSK, hasło 8 znaków `[a-z0-9]`** generowane przy pierwszym starcie i zapisane w NVS. Pokazywane na ekranie razem z kodem QR. **Dotyczy wszystkich wariantów**, także ESP |
 | D24 | Narzędzie PC | **Tylko strona Web Serial** (konfiguracja, wgranie bloba AIC, wejście w ISP) |
 | D25 | Dźwignia kierunku, środek | **Stop + blokada jazdy**: wejście w środek wysyła Stop (prędkość 0). Dopóki dźwignia jest w środku, enkoder nie podnosi prędkości |
+| D26 (2026-11-30) | Drugi chip Wi-Fi | **Realtek RTL8811AU** (wzorzec: TP-Link **Archer T2U Nano**, USB `2357:011E`, 802.11ac 1T1R, 2,4 + 5 GHz) obok AIC8800DW (TX1U). **Oba obsługiwane równolegle**: rodzina wykrywana po VID/PID przy enumeracji, ten sam `WifiControl`, Soft-AP i suplikant (§9.6) |
+| D27 | Gdy oba sterowniki nie mieszczą się we flashu | **Cechy kompilacji** `wifi-aic8800` i `wifi-rtl8821a` w `firmware-lpc55` (domyślnie obie). Jeśli obraz z obiema przekroczy bramkę §5.3, wydanie dostaje dwa obrazy (`longfred-v1b-aic`, `longfred-v1b-rtl`); kod wspólny i testy nie zależą od cech |
+| D28 | Źródło sterownika RTL | **Port z `rtw88`** (mainline, `rtw88_8821au`, licencja **GPL-2.0 OR BSD-3-Clause**). Sterownik producenta `8821au` (morrownr, v5.12.5.2) tylko jako odniesienie dla 802.11r/k/v (`rtw_ft.c`, `rtw_rm.c`, `rtw_wnm.c`) |
+| D29 | Szybki roaming | Na RTL8811AU **pełny: FT-PSK/FT-SAE (802.11r over-the-air), 802.11k, 802.11v** — chip jest SoftMAC, ramki uwierzytelnienia, (re)asocjacji i akcji buduje host. Na AIC8800 (SME w firmware, `update_ft_ies` pusta) **tylko pełna reasocjacja** z PMK z cache (W7). Domena i UI nie rozróżniają chipów poza Diagnostyką |
+| D30 | Pasma | RTL8811AU: **STA na 2,4 i 5 GHz** (20/40/80 MHz, kanały DFS tylko skan pasywny, bez nadawania przed beaconem AP). **Soft-AP zawsze 2,4 GHz, kanał 1** (zgodność z telefonami, bez DFS). AIC8800DW: tylko 2,4 GHz |
+| D32 (2026-12-01) | Trzeci chip Wi-Fi | **Realtek RTL8852BU / RTL8832BU** (wzorzec: TP-Link **Archer TX20U Nano**, USB `35bc:0108`, **Wi-Fi 6 (802.11ax)**, 2T2R, 2,4 + 5 GHz), równolegle z AIC8800DW i RTL8811AU. Port z **`rtw89`** (mainline `rtw89_8852bu` od Linux 6.17, GPL-2.0 OR BSD-3-Clause). Chip SoftMAC — **szybki roaming (FT, 11k, 11v) na Wi-Fi 6**, ten sam SME hosta co RTL8811AU (§9.7) |
+| D33 | Obrazy firmware przy trzech chipach (uzupełnione 2026-12-01; **podział wykonany 2026-12-01**, cechy `image-rtl` / `image-ax`) | **Trzy obrazy:** `longfred-v1b` (AIC8800), `longfred-v1b-rtl` (RTL8811AU), `longfred-v1b-ax` (RTL8852BU) — gdy AIC + RTL8811AU przestaną mieścić się razem (najpóźniej WR3); każdy rozpoznaje pozostałe dongle i podaje, który obraz wgrać. Wcześniej: cecha `wifi-rtl8852b`. Sterownik rtw89 jest kilkakrotnie większy od rtw88: obraz z RTL8852BU będzie **osobny** (`longfred-v1b-ax`: RTL8852BU, ewentualnie + RTL8811AU, jeśli zmieści się w bramce). Do WR2 obraz podstawowy miał AIC8800 + RTL8811AU (D27); od WR3 `longfred-v1b` ma tylko AIC8800. Pilot z obrazem bez danego sterownika rozpoznaje dongle i podaje obraz do wgrania (`UsbPortState::OtherImage`) |
+| D34 | Firmware i tablice RTL8852BU | Plik `rtw8852b_fw-2.bin` / `-1.bin` (`linux-firmware`, 1,2–1,6 MB, kontener MFW z 5 obrazami) — **strona Web Serial wycina tylko obrazy `NORMAL_CE` (typ 5) dla cut 1 i 2 (~2 × 327 KB)** i zapisuje je jako osobne pliki w `LFAB`. Tablice BB/RF (~150 KB danych z `rtw8852b_table.c`, BSD-3-Clause) **zawsze w U2**: generuje je skrypt w repo (`tools/rtw89-tables`), strona dołącza je do kontenera. **Uzupełnienie 2026-12-01:** plik FW niesie nowsze tablice BB/RF/NCTL i moc per RFE jako elementy — jak rtw89 mają pierwszeństwo; strona zapisuje je jako `rtw8852b_fw_elm.bin`, tablice z kodu zostają zapasem i źródłem RFK |
+| D35 | Układ U2 | Obszar plików Wi-Fi (`LFAB`) przeniesiony z 0x010000 (1 MB) na **0x210000, 3 MB** (pliki trzech chipów naraz); stary obszar staje się rezerwą (§6.8) |
+| D36 (2026-12-02) | Flash przy obrazie AX | **Bootloader 32 → 16 KiB**, ACTIVE **0x4000…0x9D000 (612 KiB)**, budżet aplikacji 608 KiB. **Nakładka sterownika:** moduły `chip` i `tssi` RTL8852B wykonywane z SRAMX/SRAM4, przechowywane w U2 (dwa sloty, §6.8), ładowane raz na start przy pierwszym włożeniu dongla AX i sprawdzane SHA-256 wpieczętowanym w aplikację (`longfred-image seal`); OTA niesie nakładkę przed aplikacją, Web Serial ją wgrywa (`chip` 0x40). MCU bez zmian (§5.3) |
+| D37 (2026-12-03) | Nakładka dwufazowa (AX) | Nakładka sterownika w **dwóch fazach na zmianę w tym samym SRAMX + SRAM4** (bez dodatkowego RAM): „start” (probe + `chip::start`, `fwdl`, `power`, `dmac`, `rfk` startowe; adresy aliasów secure 0x1400_0000 / 0x3004_0000) i „praca” (`chip`, `tssi`, `iqk`, `channel`, `dpk`, `role`; 0x0400_0000 / 0x2004_0000). Faza „start” ładowana na początku każdego `bring_up`, „praca” po powrocie z `chip::start`. Sloty U2 64 → **128 KiB** (0x010000, 0x030000). AX 554,7 → **515,7 KiB** flash, RAM bez zmian |
+| D31 | Firmware i tablice RTL | `rtw8821a_fw.bin` (~31 KB, `linux-firmware`, licencja redystrybucji Realtek) **wgrywa użytkownik przez Web Serial do U2** w kontenerze `LFAB` (nowy wariant czipu), jak blob AIC (D13). Tablice MAC/BB/AGC/RF/limity mocy (~15 KB, z `rtw8821a_table.c`) w kodzie; do U2, jeśli zabraknie flasha |
 
 ---
 
@@ -52,6 +64,8 @@ Oznaczenia: **[DO WERYFIKACJI]** — fakt do potwierdzenia w UM11126, karcie alb
 - NVS w zewnętrznym flashu U2;
 - host USB1 HS z polityką portu;
 - sterownik AIC8800 z suplikantem (STA i AP);
+- sterownik RTL8811AU/8821AU z SME stacji na hoście, szybkim roamingiem (FT, 11k, 11v) i Soft-AP (D26–D31), równolegle z AIC8800;
+- sterownik RTL8852BU/8832BU (Wi-Fi 6) z tym samym SME hosta i szybkim roamingiem (D32–D35), w osobnym obrazie, jeśli nie zmieści się z pozostałymi;
 - urządzenie USB0 (CDC-ACM) ze stroną Web Serial;
 - sterownik i protokół LocoNet z trybami łącza Wi-Fi/LocoNet;
 - uśpienie DPD;
@@ -61,7 +75,8 @@ Oznaczenia: **[DO WERYFIKACJI]** — fakt do potwierdzenia w UM11126, karcie alb
 
 **Poza zakresem:**
 
-- 5 GHz (dongle TX1U jest 2,4 GHz);
+- 5 GHz na AIC8800 (TX1U jest 2,4 GHz) i Soft-AP na 5 GHz (D30); 5 GHz STA jest w zakresie dla RTL8811AU;
+- dongle USB inne niż rodziny AIC8800, RTL8811AU/8821AU i RTL8852BU/8832BU (np. RTL8821CU, RTL8851BU, MT7601U) — lista dozwolonych odrzuca je komunikatem;
 - hub USB (plan B Full-Speed tylko jako test);
 - e-ink na J5 i OLED 0,91″ na J5;
 - SPI dla wariantów ESP;
@@ -82,7 +97,10 @@ longfred/crates/
 ├── ui/                 longfred-ui        (bez zmian roli; + LinkView, + StealConfirm, + DirectionNeutral)
 ├── app/                longfred-app       NOWY: logika firmware bez HAL (z dzisiejszego crates/firmware)
 ├── wpa/                longfred-wpa       NOWY: suplikant/authenticator 802.11 (no_std, bez alloc, testy na hoście)
-├── aic8800/            longfred-aic8800   NOWY: sterownik dongla (port z Linux aic8800 fdrv, GPL)
+├── ieee80211/          longfred-80211     NOWY: wspólne 802.11 bez HAL (ramki zarządzania i IE, 802.11↔802.3, A-MSDU, reorder BA, NetBridge dla embassy-net, enumeracja USB, SME Soft-AP i **SME stacji dla czipów SoftMAC**: skan, auth, assoc, FT, 11k/v) — wydzielone z aic8800 (D26, D32)
+├── aic8800/            longfred-aic8800   NOWY: sterownik dongla AIC8800 (port z Linux aic8800 fdrv, GPL), cecha `wifi-aic8800`
+├── rtl8821a/           longfred-rtl8821a  NOWY: sterownik RTL8811AU/8821AU (port z rtw88, GPL-2.0 OR BSD-3-Clause), cecha `wifi-rtl8821a`
+├── rtl8852b/           longfred-rtl8852b  NOWY: sterownik RTL8852BU/8832BU (port z rtw89, GPL-2.0 OR BSD-3-Clause), cecha `wifi-rtl8852b` (D32–D35)
 ├── lpc55-usb/          longfred-lpc55-usb NOWY: host USB1 HS (PTD) + urządzenie USB0 FS (embassy-usb-driver)
 ├── build-support/      NOWY: wspólne parsowanie zmiennych LONGFRED_* w build.rs
 ├── firmware-esp32c6/   dzisiejszy crates/firmware po odchudzeniu (warianty v1, markwtech-v1-1)
@@ -90,7 +108,7 @@ longfred/crates/
 └── bootloader-lpc55/   NOWY: embassy-boot, ACTIVE w flashu wewnętrznym, DFU + STATE w U2
 ```
 
-**Zależności:** `proto ← ui ← app ← firmware-*`; `wpa`, `aic8800` i `lpc55-usb` są zależnościami tylko `firmware-lpc55`. `app` nie zależy od żadnego HAL. Używa wyłącznie embassy-sync/time/futures/net, embedded-hal(-async), embedded-storage, embedded-graphics, heapless i log.
+**Zależności:** `proto ← ui ← app ← firmware-*`; `wpa`, `ieee80211`, `aic8800`, `rtl8821a`, `rtl8852b` i `lpc55-usb` są zależnościami tylko `firmware-lpc55` (sterowniki → `ieee80211`, `wpa`). `app` nie zależy od żadnego HAL. Używa wyłącznie embassy-sync/time/futures/net, embedded-hal(-async), embedded-storage, embedded-graphics, heapless i log.
 
 **Zasady przenoszenia** (ARCHITECTURE §1.6, §1.8):
 
@@ -239,10 +257,12 @@ DIR: tylko P16 niski → przód; tylko P15 niski → tył; oba wysokie → **śr
 
 | Pozycja | Szacunek flash | Szacunek RAM | Działanie |
 |---|---|---|---|
-| bootloader (embassy-boot) | 32 KB (strefa 0x0000–0x7FFF) | — | §10.2 |
+| bootloader (embassy-boot) | 16 KB (strefa 0x0000–0x3FFF; do 2026-12-02 32 KB) | — | §10.2 |
 | proto + ui + app (Thumb-2 ~15–25 % gęściej) | 220–260 KB | — | — |
 | embassy-net + smoltcp | 40–60 KB | 30–40 KB (gniazda, bufory) | `NET_SOCKETS` 8 → 6 |
-| host USB1 + AIC8800 | 40–60 KB | 20–30 KB + USB RAM (PTD, bufory) | — |
+| host USB1 + AIC8800 | 40–60 KB | 20–30 KB + USB RAM (PTD, bufory) | cecha `wifi-aic8800` |
+| RTL8811AU: sterownik + SME stacji + FT/11k/v | 60–90 KB kodu + ~15 KB tablic | 15–25 KB (kolejki TX/RX, stan SME) | cecha `wifi-rtl8821a`; tablice do U2 przy braku miejsca; firmware chipu (~31 KB) zawsze w U2 (D31) |
+| RTL8852BU: sterownik (MAC AX, H2C, kalibracje RFK, kanały, 2T2R) | 120–200 KB kodu (SME wspólny) | 30–50 KB (agregacja RX USB, kolejki, H2C) | cecha `wifi-rtl8852b`, **osobny obraz** (D33); tablice BB/RF (~150 KB) i firmware (~2 × 327 KB) w U2 (D34) |
 | suplikant (PSK, FT, SAE P-256, AP) | 40–60 KB | 6–10 KB | CASPER/Hashcrypt zamiast programowych, jeśli zabraknie miejsca |
 | USB0 CDC + embassy-usb | 15–20 KB | 3 KB | — |
 | LocoNet, ładowarka, TCA9555, SPI flash | 15–20 KB | 2 KB | — |
@@ -251,7 +271,23 @@ DIR: tylko P16 niski → przód; tylko P15 niski → tył; oba wysokie → **śr
 | areny zadań (`domain` 26 KB, 2× `http_server` po 20 KB) | — | ~80 KB | na v1b jeden serwer HTTP naraz (AP **albo** STA) |
 | sterta | — | **0** | embassy-net nie potrzebuje alloc. `esp_alloc` zostaje tylko w ESP |
 
-**Bramki:** aplikacja ≤ **560 KB** (ACTIVE = 596 KB minus margines), RAM ≤ **280 KB**. Pilnuje ich `scripts/check-lpc55-size.sh` w CI. Jeśli zabraknie miejsca, kolejno: `opt-level = "z"` dla wybranych crate'ów, zasoby do U2, sprzętowe krypto.
+**Bramki:** aplikacja ≤ **608 KB** (ACTIVE = 612 KB minus margines; do 2026-12-02: 560 z 596 KB), RAM ≤ **280 KB**. Pilnuje ich `scripts/check-lpc55-size.sh` w CI **dla każdego obrazu** (D33), razem z nakładką AX (≤ slot U2) i kontrolą odwołań do niej. Jeśli zabraknie miejsca, kolejno: `opt-level = "z"` dla wybranych crate'ów (zrobione 2026-11-30), zasoby do U2 (tablice RTL, `index.html`, splash), sprzętowe krypto, trzy obrazy (D33, zrobione), nakładka sterownika z U2 (D36, zrobione dla AX).
+
+Stan 2026-11-30 (AIC8800 z W4–W7, bez RTL): 518,8 KB flash, 202,3 KB RAM. 2026-12-01, po WR1 (start MAC RTL8811AU) i `opt-level = "z"` także dla crate'a firmware: obraz domyślny (AIC + RTL8811AU) 514,8 KB, obraz AX bez sterownika 410,9 KB. Po WR0: obraz bez sterownika AIC ma 426,6 KB / 152,1 KB, czyli **sterownik AIC z runtime'em i Soft-AP zajmuje ~96 KB flash i ~50 KB RAM**. Sterownik RTL podobnej wielkości nie zmieści się razem z nim w 560 KB bez dalszych oszczędności — wtedy D27 (dwa obrazy).
+
+**Nakładka sterownika (D36, 2026-12-02).** Obraz AX po WX3 przekroczył budżet o ~80 KiB. Bez zmiany MCU: bootloader zmniejszony do 16 KiB (budżet 608 KiB) i kod startu / kalibracji RTL8852B (`chip`, `tssi`) przeniesiony do nakładki:
+- `memory.x`: sekcje `.ovl_x` (SRAMX 0x0400_0000, 32 KiB, magistrala kodu) i `.ovl_4` (SRAM4 0x2004_0000, 16 KiB), adres ładowania w nieistniejącym regionie `OVLSTORE` (0x7000_0000) — nie trafiają do żadnego obrazu flasha; przypisanie po nazwach v0 funkcji; wywołania przez thunki lld. SRAMX i SRAM4 nie są używane do niczego innego (**CASPER w embassy-nxp używa SRAMX — w obrazie AX niedostępny**).
+- Plik `.ovl` w slocie U2 (§6.8), `board::overlay::ensure_loaded` kopiuje go do RAM przy pierwszym `bring_up` dongla AX i sprawdza SHA-256 wpieczętowany w symbol `LF_OVERLAY_DIGEST` (`longfred-image seal` po linkowaniu). Nakładka zostaje do resetu.
+- Zasada: do nakładki odwołuje się tylko kod sterownika i sesji dongla (`board::ax_dongle` / `board::dongle`), które ładują ją przed pierwszym wywołaniem. Sprawdza to `longfred-image overlay-refs` na relokacjach (`--emit-relocs`) w `check-lpc55-size.sh`.
+- `__pre_init` włącza zegary SRAM1–4 przed inicjalizacją RAM (jak `SystemInit` w SDK).
+- Stan: AX 603,9 KiB + nakładka 46,4 KiB, AIC 502,1, RTL 563,5, bootloader 5,4 KiB. Zapas AX ~4 KiB; WX4+ wymaga większej nakładki (np. górna część SRAM3 kosztem RAM).
+
+**Nakładka dwufazowa (D37, 2026-12-03).** Większy region RAM odrzucony (rezerwa RAM na dalszy rozwój), więc ten sam SRAMX + SRAM4 (48 KiB) dzielą na zmianę dwie fazy (szczegóły i pomiary: etapy.md, D37):
+- `memory.x`: `.ovl_start_x` / `.ovl_start_4` (faza „start”, aliasy secure 0x1400_0000 / 0x3004_0000 tego samego RAM — rdzeń działa jako secure, SAU wyłączony) i `.ovl_run_x` / `.ovl_run_4` (faza „praca”, 0x0400_0000 / 0x2004_0000). Różne adresy fazy: lld nie użyje thunka jednej fazy w drugiej, a narzędzia adresowe (`stack-depth`, `overlay-refs`) widzą jednoznaczny obraz. `.text_keep` (flash, przed `.text`): `Debug` typów sterownika i funkcje wspólne obu faz z modułów nakładki.
+- `probe::probe` wołane przez `outlined` (własna funkcja, nie wklejona w rezydentną sesję → faza „start”; przy okazji własna ramka stosu), `chip::start` jak dotąd; `board::overlay::ensure_phase(Start)` na początku `ax_dongle::bring_up`, `ensure_phase(Run)` po powrocie z `chip::start` (żadna przyszłość fazy „start” już nie istnieje), przed kanałem 1.
+- Plik `.ovl` = faza „start” | faza „praca”; `LF_OVERLAY_DIGEST` = SHA-256 całego pliku (slot, OTA, Web Serial — format bez zmian), `LF_OVERLAY_PHASES` = SHA-256 każdej fazy, sprawdzany przy każdym kopiowaniu do RAM.
+- Zasada (`overlay-refs`): żadna faza nie odwołuje się do drugiej — wprost, przez skok / thunk ani przez kod rezydentny dowolnej głębokości; dane (vtable, wskaźnik funkcji) do nakładki są błędem.
+- Stan: AX 515,7 KiB + nakładka 87,9 KiB (start 43,6, praca 44,3 KiB / 48 KiB), RAM statyczny bez zmian, stos AX 29,7 → 28,4 KiB.
 
 ---
 
@@ -356,9 +392,14 @@ Wymagania:
 | 0x000000 | 4 KB | persist A |
 | 0x001000 | 4 KB | persist B (A/B z licznikiem sekwencji — odporność na zanik zasilania przy zapisie) |
 | 0x002000 | 4 KB | embassy-boot STATE |
-| 0x010000 | 1 MB | **magazyn bloba AIC8800** (§9.3) |
+| 0x010000 | 128 KB | **nakładka sterownika, slot 0** (D36, D37): sektor nagłówka jak w obszarze plików (`chip` 0x40, długość, SHA-256) + plik `.ovl` (obie fazy) |
+| 0x030000 | 128 KB | **nakładka sterownika, slot 1** — nowa nakładka (OTA / Web Serial) idzie zawsze do slotu, którego nie używa działający obraz (powrót po nieudanej aktualizacji); do 2026-12-03 sloty po 64 KB pod 0x010000 / 0x020000 |
+| 0x050000 | 768 KB | rezerwa (do 2026-12-01 obszar plików Wi-Fi; zasoby: splash, `index.html`) |
 | 0x110000 | 1 MB | embassy-boot **DFU** (OTA, ≥ ACTIVE + 1 strona) |
-| 0x210000 | reszta | rezerwa (zasoby: splash, `index.html`, ewentualnie log zdarzeń) |
+| 0x210000 | 3 MB | **pliki modułów Wi-Fi `LFAB`** (D35): AIC8800, `rtw8821a_fw.bin`, obrazy CE i tablice RTL8852B |
+| 0x510000 | reszta | rezerwa (log zdarzeń) |
+
+Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wymaga sprzętowego HS_SPI (B4): programowe SPI byłoby za wolne [DO WERYFIKACJI: czas startu].
 
 ### 6.9 Persist (wspólny, `longfred-proto`)
 
@@ -552,7 +593,8 @@ Zachowanie adaptera:
 - Domena trzyma flagę `lever_neutral`. Kasuje ją `DirectionSet`.
 - Dopóki flaga jest ustawiona, `SpeedUp` i `SpeedAbsolute > 0` są **ignorowane** (`SpeedDown` też nic nie robi przy 0). Zmiana kierunku zawsze przechodzi więc przez 0.
 - Stan początkowy dźwigni z pierwszego odczytu U6 jest wysyłany przy starcie.
-- Dotyczy tylko wariantów, które wysyłają `DirectionNeutral` (v1b). Na ESP nic się nie zmienia.
+- Dotyczy wariantów z dźwignią 3-pozycyjną (v1a i v1b). Pierwsze zdarzenie z dźwigni ustawia w domenie `lever_present`: od tej chwili kierunek ustawia tylko dźwignia. Wciśnięcie enkodera tylko zatrzymuje, `DirectionToggle` (np. `*`) jest ignorowany, a przestawienie na przeciwny kierunek przy prędkości > 0 (środek przeskoczony szybciej niż debounce) najpierw wysyła prędkość 0.
+- Domena śledzi pozycję dźwigni także na splashu i przy wygaszonym ekranie. Ruch dźwigni budzi ekran i od razu działa na loka.
 
 ### 8.5 Odporność jazdy (002 §5.6)
 
@@ -577,7 +619,8 @@ VID/PID spoza listy → Rejected: EN=0, komunikat „Nieobsługiwane urządzenie
 
 - Bit PP w PORTSC zawsze zgodny z `USB_A_EN` (004 §3.5). Zasilanie portu dopiero po wstaniu hosta.
 - „Boost nie wstał” (brak VBUS_valid bez OC) odróżniamy od „dongle przeciążył port” (OC) — komunikaty i18n.
-- Lista dozwolonych: rodzina AIC8800 (DC/DW/D80; VID/PID trybu MSC i trybu WLAN z sterownika Linux [DO WERYFIKACJI]).
+- Lista dozwolonych: rodzina AIC8800 (DC/DW/D80; VID/PID trybu MSC i trybu WLAN z sterownika Linux [DO WERYFIKACJI]) oraz **RTL8811AU/8821AU** (tabela `rtw8821au.c` z rtw88, m.in. `2357:011E` Archer T2U Nano, `0BDA:0811`, `0BDA:0820`). Rodzina wybiera sterownik; obraz zbudowany bez danej cechy (D27) zgłasza `Rejected` z komunikatem „Ten moduł Wi-Fi nie jest obsługiwany przez ten firmware”.
+- RTL8811AU nie ma trybu MSC (start od razu jako WLAN) [DO WERYFIKACJI z T2U Nano: `lsusb -v`].
 
 ### 9.2 Host USB1 HS (crate `lpc55-usb`, moduł `host`)
 
@@ -632,18 +675,51 @@ wysyłana komunikatami zapisu pamięci (DBG_MEM_BLOCK_WRITE), zakończona starte
 | Sieć otwarta | bez EAPOL |
 | WPA2-PSK (AKM 2), PSK-SHA256 (AKM 6) | 4-way + group handshake, PBKDF2-SHA1 (4096 iteracji) z **cache PMK w NVS** (`TAG_PMK_CACHE`), PRF-SHA1 / KDF-SHA256, AES key unwrap, MIC HMAC-SHA1 / AES-CMAC. Klucze do dongla przez `MM_KEY_ADD` |
 | PMF (802.11w) | MFPC = 1 (capable) dla WPA2. Wymagane przy SAE i trybie mieszanym (IGTK) |
-| FT-PSK (AKM 4), 802.11r | PMK-R0/R1, MDIE/FTIE w Association, FT over-the-air przy roamingu. **Działa tylko, jeśli fmacfw obsługuje FT** (001 §4, O2). Inaczej szybka pełna reasocjacja + utrzymanie sesji (keepalive) |
-| 802.11k | Neighbor Report Request po asocjacji i gdy RSSI < −70 dBm. Lista kandydatów w RAM |
-| 802.11v | obsługa BTM Request: wybór kandydata, roam (FT, jeśli ten sam MD). Odpowiedź BTM Response |
-| WPA3-SAE (AKM 8), FT-SAE (AKM 9), tryb mieszany | SAE commit/confirm na P-256 (H2E i hunting-and-pecking), wymaga trybu zewnętrznego uwierzytelnienia w fmacfw [DO WERYFIKACJI]. W trybie mieszanym wybór SAE, jeśli AP i dongle je wspierają, inaczej PSK |
-| **Authenticator (Soft-AP WPA2-PSK, D23)** | 4-way po stronie AP, GTK, 1–2 klienci. Tylko LPC55 — na ESP authenticator ma esp-radio |
+| FT-PSK (AKM 4), 802.11r | PMK-R0/R1 (KDF-SHA256), MDIE/FTIE w Association, FT over-the-air przy roamingu (FTIE MIC AES-CMAC). **Tylko RTL8811AU** (SME na hoście, D29). AIC8800: fmacfw nie dostaje FTIE (`update_ft_ies` pusta, [aic8800.md](aic8800.md) §5) → szybka pełna reasocjacja z PMK z cache, łącze IP bez przerwy (zrobione w W7) |
+| 802.11k | Neighbor Report Request po asocjacji i gdy RSSI < −70 dBm. Lista kandydatów w RAM. RTL: tak; AIC: jeśli fmacfw przekaże ramki akcji [DO WERYFIKACJI] |
+| 802.11v | obsługa BTM Request: wybór kandydata, roam (FT, jeśli ten sam MD). Odpowiedź BTM Response. RTL: tak; AIC: jak 11k |
+| WPA3-SAE (AKM 8), FT-SAE (AKM 9), tryb mieszany | SAE commit/confirm na P-256 (H2E i hunting-and-pecking). AIC: przez zewnętrzne uwierzytelnienie fmacfw (`SM_EXTERNAL_AUTH_*`); RTL: ramki uwierzytelnienia SAE buduje SME hosta. FT-SAE tylko RTL. W trybie mieszanym wybór SAE, jeśli AP i dongle je wspierają, inaczej PSK |
+| **Authenticator (Soft-AP WPA2-PSK, D23)** | 4-way po stronie AP, GTK, 1–2 klienci. Tylko LPC55 — na ESP authenticator ma esp-radio. Wspólny dla AIC i RTL |
 
 **Testy:** wektory RFC 6070 (PBKDF2), IEEE 802.11 Annex J (PRF, KDF, FT), wektory hostapd (licencja BSD) dla 4-way i SAE. Pełny 4-way na hoście: STA z crate'u przeciw authenticatorowi z crate'u.
+
+### 9.6 Sterownik RTL8811AU/8821AU (crate `rtl8821a`, D26–D31)
+
+Szczegóły ze źródeł: [rtl8821a.md](rtl8821a.md). Wzorzec sprzętu: TP-Link Archer T2U Nano (`2357:011E`, RTL8811AU, 1T1R, bez Bluetooth).
+
+**Model:** chip jest **SoftMAC**. Firmware chipu (8051, `rtw8821a_fw.bin`) robi rate adaptation (`HAS_RATE_CONTROL`, sterowanie H2C), oszczędzanie energii i część kalibracji; **skan, uwierzytelnianie, asocjacja, roaming, ramki akcji, Soft-AP (beacon) robi host**. Na Linuksie robi to mac80211; u nas `rtl8821a::sme` i wspólne `longfred-80211`.
+
+**Warstwy portu (z rtw88, kolejność bring-upu):**
+1. USB: endpointy bulk OUT (mapowanie kolejek BK/BE/VI/VO/MGMT/BCN/H2C na potoki jak `rtw_usb` z liczby EP), bulk IN z agregacją RX, odczyt/zapis rejestrów przez control transfer (`0x05` vendor request, jak `rtw_usb_read/write`).
+2. Włączenie zasilania (`card_enable_flow_8821a`), odczyt efuse (MAC, kalibracja mocy TX, typ PA/LNA, wersja RFE).
+3. Ładowanie firmware (strony 4 KB przez rejestry `REG_MCUFWDL`, sprawdzenie sumy i gotowości), H2C/C2H.
+4. Inicjalizacja MAC (`rtw8821a_mac`), BB (`rtw8821a_bb`, `agc`, `bb_pg`), RF (`rtw8821a_rf_a`), kolejki/strony TRX (`rtw88xxa`), tryb RX (filtry beacon/probe/mgmt).
+5. Przełączanie kanału 2,4/5 GHz i szerokości 20/40/80 MHz, moc TX z efuse + `txpwr_lmt` (domena regulacyjna z ustawień kraju), IQK i LCK (`rtw88xxa.c`), śledzenie mocy wg temperatury.
+6. TX: deskryptor 40 B (kolejka, rate/retry z firmware, szyfrowanie sprzętowe, sekwencja), RX: deskryptor 24 B + phy status (RSSI), dekodowanie 802.11 → 802.3 przez `longfred-80211`.
+7. Bezpieczeństwo: CAM kluczy CCMP (parzysty, grupowy), BIP (PMF) programowo na hoście dla ramek broadcast.
+8. H2C: `MEDIA_STATUS`, `RA_INFO` (maska szybkości, BW, SGI), strony zarezerwowane (null, PS-Poll, probe response, beacon dla Soft-AP).
+9. Agregacja: BA (ADDBA/DELBA) jako ramki akcji z SME, reorder RX we wspólnym `longfred-80211`.
+
+**SME stacji (`longfred-80211::sme`, wspólny z RTL8852BU, D32):** skan aktywny/pasywny po kanałach (pasywny na DFS, D30), auth Open/FT/SAE, (Re)Association z RSNE, MDIE, FTIE, RM Enabled Capabilities, Extended Capabilities (BTM), HT/VHT caps; wykrywanie utraty beaconów (np. 10 × interwał) → rozłączenie; deauth/disassoc; keep-alive (null). **Roaming (D29):** wyzwalacz RSSI z phy status (średnia) i/lub BTM Request; kandydaci z Neighbor Report (11k) lub skanu; FT over-the-air do AP z tym samym MDID, inaczej pełna reasocjacja.
+
+**Wspólne z AIC8800:** `WifiControl`, `NetBridge`/embassy-net, Soft-AP (`SoftAp` po wydzieleniu do `longfred-80211`: dla RTL beacon w stronie zarezerwowanej zamiast `APM_START`), suplikant/authenticator, cache PMK, polityka portu, kontener `LFAB` (nowy `Chip::Rtl8821a = 3`, plik `rtw8821a_fw.bin`), Diagnostyka (chip, wersja firmware, pasmo, szerokość, AKM, FT tak/nie, licznik roamingów).
+
+**Weryfikacja bez sprzętu:** jak dla AIC — testy na hoście z symulowanym chipem (rejestry jako mapa, sprawdzenie kolejności zapisów wobec sekwencji rtw88), symulowanym AP (FT/11k/v) i wspólnymi wektorami 802.11 (Annex J dla FT). Zrzuty usbmon z PC Linux z T2U Nano i `rtw88_8821au` jako wzorzec sekwencji startu.
+
+### 9.7 Sterownik RTL8852BU/8832BU (crate `rtl8852b`, D32–D35)
+
+Szczegóły ze źródeł: [rtl8852b.md](rtl8852b.md). Wzorzec: TP-Link Archer TX20U Nano (`35bc:0108`, RTL8832BU, Wi-Fi 6, 2T2R, USB 2.0 HS).
+
+- **Model jak RTL8811AU (SoftMAC):** `rtw89` to sterownik mac80211 (`HAS_RATE_CONTROL`, `MFP_CAPABLE`, `SUPPORTS_PS`, `AMPDU_AGGREGATION`). Firmware chipu robi rate adaptation i część kalibracji; skan, auth/assoc, FT, 11k/v, beacon Soft-AP robi host. **SME stacji jest wspólny dla obu czipów Realtek** (`longfred-80211::sme`), sterowniki dostarczają tylko „radio” (kanał, TX/RX, klucze, stan łącza).
+- **Różnice wobec rtw88:** MAC generacji AX (inne rejestry, „DMAC/CMAC”, HCI FC), wszystkie polecenia do firmware przez **H2C na USB bulk (kanał CH12)**, także ładowanie firmware; kontener MFW z obrazami dla cut; kalibracje RFK (IQK, DPK, TSSI, DACK, RCK) w dużej części w kodzie hosta; tablice BB/RF ~150 KB; 2 tory RF (2T2R); HE (802.11ax) w ramkach assoc i w `RA_INFO`.
+- **Ładowanie:** strona Web Serial rozpakowuje MFW i zapisuje `rtw8852b_fw_ce_cv1.bin`, `rtw8852b_fw_ce_cv2.bin` + `rtw8852b_tables.bin`; sterownik wybiera obraz „cv ≤ wersja czipu, najbliższy” jak `rtw89_mfw_recognize`.
+- **Etapy (tor WX):** po WR3 (wspólny SME gotowy na RTL8811AU), bo WX korzysta z tego samego SME i ścieżki danych.
+- **Weryfikacja bez sprzętu:** jak WR — symulowany czip (rejestry + kolejka H2C/C2H), zrzuty usbmon z PC z `rtw89_8852bu`.
 
 ### 9.5 Wi-Fi w UI
 
 - Brak dongla albo `UsbPortState ∉ {Ready}` w trybie Wi-Fi: ekran łączenia pokazuje przyczynę („Włóż moduł Wi-Fi”, „Wgraj firmware modułu Wi-Fi przez USB”, „Przeciążenie portu USB”, „Bateria za słaba na Wi-Fi”).
-- Diagnostyka v1b: stan portu USB1, VID/PID, wersja fmacfw, RSSI, BSSID, kanał, AKM, licznik roamingów.
+- Diagnostyka v1b: stan portu USB1, VID/PID, **chip (AIC8800DW / RTL8811AU / RTL8852BU)**, wersja firmware chipu, RSSI, BSSID, kanał i pasmo, AKM, FT tak/nie, licznik roamingów.
 
 ---
 
@@ -659,13 +735,13 @@ wysyłana komunikatami zapisu pamięci (DBG_MEM_BLOCK_WRITE), zakończona starte
 ### 10.2 OTA przez Wi-Fi (embassy-boot)
 
 - **`bootloader-lpc55`** (embassy-boot):
-  - ACTIVE w flashu wewnętrznym 0x0000_8000…0x0009_D000 (596 KB), sterownik ROM IAP z `NorFlash`, strona 512 B;
+  - bootloader 0x0000…0x3FFF (16 KB), ACTIVE w flashu wewnętrznym 0x0000_4000…0x0009_D000 (612 KB; do 2026-12-02 0x8000…, 596 KB — D36), sterownik ROM IAP z `NorFlash`, strona 512 B;
   - DFU i STATE w U2 (§6.8), wspólna strona 4 KB;
   - swap z możliwością powrotu do poprzedniej wersji.
 
   Bootloader ma własny minimalny sterownik HS_SPI i GD25Q64.
-- **Aplikacja:** dzisiejszy `POST /api/v1/firmware` (`http_server.rs`) w trybie STA zapisuje przez `FirmwareUpdater` do DFU, a po walidacji obrazu oznacza aktualizację. `mark_booted` dopiero po udanym starcie: domena w `Done` i (Wi-Fi Ready albo LocoNet Connected albo 60 s pracy). W przeciwnym razie przy następnym resecie bootloader wraca do poprzedniej wersji.
-- **Obraz OTA** `longfred-v1b.app.bin` ze stopką: magic, długość, CRC32, SHA-256, chip `LPC55S69`, wariant, wersja. Walidator `validate_lpc55_app_image` w `proto/src/image.rs` (obok `validate_esp32c6_app_image`, testy na hoście). Strona OTA przyjmuje plik właściwy dla wariantu (`firmware.kind` w `SettingsGet`).
+- **Aplikacja:** dzisiejszy `POST /api/v1/firmware` (`app::net::provisioning::http`, `FirmwareSink`) w trybie STA zapisuje przez `FirmwareUpdater` do DFU, a po walidacji obrazu oznacza aktualizację. `mark_booted` dopiero po udanym starcie: domena w `Done` i (Wi-Fi Ready albo LocoNet Connected albo 60 s pracy). W przeciwnym razie przy następnym resecie bootloader wraca do poprzedniej wersji.
+- **Obraz OTA** `longfred-v1b.app.bin` ze stopką: magic, długość, CRC32, SHA-256, chip `LPC55S69`, wariant, wersja, SHA-256 nakładki (zera: bez nakładki). Obraz z nakładką (AX, D36) zaczyna się prefiksem `LFOV` (długość, SHA-256) i nakładką; aplikacja zapisuje ją najpierw do wolnego slotu U2, a `finish` sprawdza zgodność slotu ze stopką przed oznaczeniem aktualizacji. Walidator `validate_lpc55_app_image` w `proto/src/image.rs` (obok `validate_esp32c6_app_image`, testy na hoście). Strona OTA przyjmuje plik właściwy dla wariantu (`firmware.kind` w `SettingsGet`).
 - Podpis obrazu (CRA): O4.
 
 ---
@@ -778,6 +854,28 @@ Każdy etap kończy się zielonym `make lint test` i buildem wszystkich wariant�
 - **W8.** WPA3-SAE, tryb mieszany, PMF (opcjonalnie CASPER).
 - **W9.** Bootloader + OTA przez Wi-Fi + powrót do poprzedniej wersji.
 
+### Tor WR — Wi-Fi USB, drugi chip RTL8811AU (D26–D31; po W7, równolegle z W8/W9)
+
+- **WR0.** Wydzielenie `longfred-80211` z `aic8800` (ramki i IE, konwersje danych, A-MSDU, reorder, `NetBridge`, SME Soft-AP); AIC bez zmian zachowania (te same testy). Cechy `wifi-aic8800` / `wifi-rtl8821a` w `firmware-lpc55`, wybór sterownika po rodzinie VID/PID, `Chip::Rtl8821a` w `LFAB` i w stronie Web Serial, bramka rozmiaru dla trzech konfiguracji.
+- **WR1.** USB (endpointy, odczyt/zapis rejestrów), włączenie zasilania, efuse (MAC), ładowanie `rtw8821a_fw.bin` z U2, H2C/C2H.
+- **WR2.** Inicjalizacja MAC/BB/RF z tablic, kanał/szerokość/moc, IQK/LCK, odbiór beaconów → skan (2,4 i 5 GHz, pasywny na DFS).
+- **WR3.** TX/RX deskryptory, SME: auth/assoc do sieci otwartej, `RA_INFO`, embassy-net, DHCP, sesja.
+- **WR4.** WPA2-PSK / PSK-SHA256 + PMF (CAM, BIP programowo), rekey, cache PMK.
+- **WR5.** **Szybki roaming:** FT-PSK (crate `wpa`: PMK-R0/R1, FT-PTK, FTIE MIC; Annex J), FT over-the-air, 802.11k Neighbor Report, 802.11v BTM, wyzwalacze RSSI; test: dwa AP z FT, ping co 10 ms.
+- **WR6.** Soft-AP na RTL (beacon w stronie zarezerwowanej, wspólne SME AP i authenticator) — tryb programowania niezależny od chipu.
+- **WR7.** VHT 80 MHz, BA/agregacja, oszczędzanie energii (LPS) zgodnie z wymaganiem opóźnień (001 §4: PS off w jeździe).
+- **WR8.** WPA3-SAE i FT-SAE na RTL (wspólne z W8).
+
+### Tor WX — trzeci chip RTL8852BU/8832BU, Wi-Fi 6 (D32–D35; po WR3)
+
+- **WX0.** Crate `longfred-rtl8852b` (lista ID z `rtw8852bu.c`, parser MFW z wyborem obrazu), cecha `wifi-rtl8852b`, `Chip::Rtl8852b` w `LFAB`, U2: obszar Wi-Fi 3 MB od 0x210000 (D35), strona Web Serial wycina obrazy CE, rozpoznanie dongla w obrazach bez sterownika.
+- **WX1.** USB (endpointy, rejestry), zasilanie, efuse, H2C/C2H, ładowanie firmware przez CH12.
+- **WX2.** Generator `tools/rtw89-tables` + tablice w U2, inicjalizacja MAC AX/BB/RF, kanał/BW (do 80 MHz), RFK (IQK, DPK, TSSI, DACK, RCK), skan.
+- **WX3.** TX/RX (deskryptory AX, agregacja RX USB), radio pod wspólnym SME, `RA_INFO` z HE, embassy-net.
+- **WX4.** WPA2/WPA3 + PMF (CAM), cache PMK.
+- **WX5.** FT/11k/v (wspólne z WR5) — **szybki roaming na Wi-Fi 6**.
+- **WX6.** Soft-AP; **WX7.** PS, BA, 2T2R/MIMO w praktyce; **WX8.** obraz `longfred-v1b-ax`, bramka rozmiaru, wydanie.
+
 ### Etap Z — zamknięcie
 
 CI dla v1b, skrypt rozmiaru, wydanie (`release.yml`), dokumentacja (§14.4), pomiary czasu pracy (8 h z Wi-Fi, ~30 h z LocoNet; 001 §5, 006 §2).
@@ -822,7 +920,13 @@ CI dla v1b, skrypt rozmiaru, wydanie (`release.yml`), dokumentacja (§14.4), pom
 
 Uruchamiane z `embassy-time` z cechą `std` i `generic-queue`.
 
-**`longfred-wpa`:** RFC 6070, Annex J, wektory hostapd, 4-way STA ↔ AP, SAE.
+**`longfred-wpa`:** RFC 6070, Annex J, wektory hostapd, 4-way STA ↔ AP, SAE, FT (PMK-R0/R1, FT-PTK, MIC FTIE).
+
+**`longfred-80211`:** ramki zarządzania i IE (wspólne dla obu chipów), konwersje danych, reorder, SME Soft-AP.
+
+**`longfred-rtl8852b`:** parser MFW (wybór obrazu wg cut), sekwencje rejestrów/H2C na symulowanym czipie, deskryptory AX.
+
+**`longfred-rtl8821a`:** kolejność zapisów rejestrów (zasilanie, firmware, tablice) wobec sekwencji rtw88 na symulowanym chipie; deskryptory TX/RX; SME stacji przeciw symulowanemu AP (open, WPA2, PMF, FT over-the-air między dwoma AP, Neighbor Report, BTM).
 
 ### 14.2 CI (`.github/workflows/ci.yml`, `release.yml`)
 
@@ -832,8 +936,8 @@ Uruchamiane z `embassy-time` z cechą `std` i `generic-queue`.
   - `longfred-v1b.bin` (bootloader + aplikacja, do ISP);
   - `longfred-v1b.app.bin` (OTA);
   - SHA256SUMS.
-- `scripts/check-lpc55-size.sh` z bramkami §5.3. `check-variant-cfgs.sh` dla obu crate'ów czipów i zakaz `variant-` w `app`.
-- Clippy `-D warnings` dla `app`, `wpa`, `aic8800` i `lpc55-usb`.
+- `scripts/check-lpc55-size.sh` z bramkami §5.3 dla konfiguracji cech Wi-Fi: obie, `wifi-aic8800`, `wifi-rtl8821a` (D27). `check-variant-cfgs.sh` dla obu crate'ów czipów i zakaz `variant-` w `app`.
+- Clippy `-D warnings` dla `app`, `wpa`, `ieee80211`, `aic8800`, `rtl8821a` i `lpc55-usb`.
 
 ### 14.3 Regresja ESP
 
@@ -860,6 +964,14 @@ Po etapie R obraz i zachowanie v1 i markwtech jak przed refaktorem: ten sam wygl
    - roaming między dwoma AP (ping co 10 ms);
    - Soft-AP WPA2 + QR z telefonu;
    - OTA i powrót do poprzedniej wersji.
+
+   Dongle Archer T2U Nano (RTL8811AU), dodatkowo:
+   - pobór prądu przy TX 2,4 i 5 GHz (O9), start z obu donglem na zmianę bez restartu pilota;
+   - sieć 5 GHz 80 MHz, kanał DFS (tylko skan pasywny), WPA2 + PMF, WPA3-SAE;
+   - **FT-PSK między dwoma AP z 802.11r (ping co 10 ms, przerwa < 50 ms)**, Neighbor Report, BTM od AP;
+   - Soft-AP na RTL (kanał 1) + QR.
+
+   Dongle Archer TX20U Nano (RTL8832BU), dodatkowo: pobór prądu (O11), czas startu (odczyt ~0,8 MB z U2), sieć Wi-Fi 6 (HE) 2,4/5 GHz, WPA3, **FT między dwoma AP Wi-Fi 6 (ping co 10 ms)**, BTM/Neighbor Report.
 7. Przełączanie: jazda Wi-Fi 40 → wpięcie kabla → lok staje → LocoNet od 0. Odpięcie → „Przejdź na WiFi” na pozycji 1 → Wi-Fi z ostatnią prędkością.
 8. DPD: pobór na J12, wybudzenie enkoderem, start według kabla.
 9. USB0: Web Serial (ustawienia, blob, ISP), `blhost` przez ROM ISP.
@@ -889,8 +1001,13 @@ Po etapie R obraz i zachowanie v1 i markwtech jak przed refaktorem: ten sam wygl
 | Ryzyko | Skutek | Środek |
 |---|---|---|
 | **Brak płytki deweloperskiej (D2)** — host USB, PTD i AIC debugowane tylko na prototypie | długi tor W, trudna diagnoza | RTT i SWO, szczegółowe logi stanów portu; zrzuty referencyjne usbmon/Wireshark z PC Linux z TX1U (001 §6.3) jako wzorzec sekwencji; zalecany tani analizator USB HS albo druga płytka v1b do eksperymentów |
-| Możliwości fmacfw (AP, FT, SAE z zewnętrznym uwierzytelnieniem, ramki akcji 11k/v, PS off) | W6–W8 mogą być niewykonalne | weryfikacja w źródłach Linux przed W3 (O2); zapasy: Soft-AP → USB0; FT → pełna reasocjacja; SAE → tylko PSK |
-| Budżet flash 596 KB / RAM 320 KB | brak miejsca na SAE albo AP | bramki CI od B0, sprzętowe krypto, zasoby w U2, `opt-level = "z"` |
+| Możliwości fmacfw (AP, FT, SAE z zewnętrznym uwierzytelnieniem, ramki akcji 11k/v, PS off) | W6–W8 mogą być niewykonalne | weryfikacja w źródłach Linux przed W3 (O2); zapasy: Soft-AP → USB0; FT → pełna reasocjacja (zrobione) **albo dongle RTL8811AU z pełnym FT (D29)**; SAE → tylko PSK |
+| **RTL8811AU: zakres portu** (SoftMAC: kalibracje IQK/LCK, śledzenie mocy, SME na hoście) | dużo kodu, trudne do sprawdzenia bez sprzętu i analizatora | port 1:1 z rtw88 (dojrzały, mainline), testy kolejności zapisów rejestrów, zrzuty usbmon z PC; etapy WR1–WR3 przed jakąkolwiek funkcją roamingu |
+| **Pobór prądu T2U Nano** (802.11ac, 5 GHz; większy niż TX1U) | przekroczenie budżetu boosta/klucza portu, krótszy czas pracy | pomiar na J12 przy TX ciągłym (O9); limit portu i próg baterii §6.6 bez zmian; w razie potrzeby PS w czasie postoju |
+| **Flash dla dwóch sterowników** | obraz > 560 KB | D27: tablice do U2, potem dwa obrazy z cechami |
+| **RTL8852BU: rozmiar portu rtw89** (MAC AX, H2C, RFK ~4 tys. linii, tablice 150 KB, rdzeń rtw89 ~90 tys. linii C) | najdłuższy tor, obraz osobny, RAM na agregację RX | SME i ścieżka danych wspólne z WR, tablice i firmware w U2, port tylko ścieżki 8852B/USB; jeśli WX2 (RFK) okaże się nieosiągalne — dongle tylko jako opcja eksperymentalna |
+| **Czas odczytu ~0,8 MB z U2** przy każdym włożeniu RTL8852BU | wolny start Wi-Fi | sprzętowy HS_SPI (B4) przed WX1; cache niepotrzebny (firmware ładowany do dongla) |
+| Budżet flash 612 KB (ACTIVE) / RAM 320 KB | brak miejsca na SAE albo AP | bramki CI od B0, sprzętowe krypto, zasoby w U2, `opt-level = "z"` |
 | Luki embassy-nxp (USB0, USB1, IAP, USART polarity, DPD, DC-DC) | dodatkowa praca HAL | `hal_ext` lokalnie; `libpower` (O5) |
 | Licencje (O3), licencja bloba | sprzedaż kitu | decyzja przed wydaniem; blob dostarcza użytkownik przez Web Serial |
 | Czas PBKDF2 na MCU | wolne pierwsze łączenie | cache PMK w NVS, Hashcrypt |
@@ -902,7 +1019,7 @@ Po etapie R obraz i zachowanie v1 i markwtech jak przed refaktorem: ten sam wygl
 
 - **O1 [OTWARTE, użytkownik]:** pojazdy w trybie LocoNet. Lista (dziś z WiThrottle), więcej niż jeden pojazd, przełączanie throttle slotów. Do decyzji obowiązuje minimum z §7.6.
 - **O2:** możliwości fmacfw AIC8800 (§15) — **przegląd zrobiony 2026-11-30: [aic8800.md](aic8800.md)**. Do potwierdzenia na PC: tryb MSC TX1U, ramki akcji WNM/RRM do hosta, FT na dwóch AP.
-- **O3:** licencja. **Uzupełnienie 2026-11-30 ([aic8800.md](aic8800.md) §6):** źródła sterownika bez SPDX, `MODULE_LICENSE("GPL")` (v2+), ale `debian/copyright` mówi „GPL-2”; ~5,6 KB tablic konfiguracji radia DC/DW jest w kodzie sterownika — trzy warianty decyzji w aic8800.md §6.
+- **O3:** licencja. **Uzupełnienie 2026-11-30 ([aic8800.md](aic8800.md) §6):** źródła sterownika bez SPDX, `MODULE_LICENSE("GPL")` (v2+), ale `debian/copyright` mówi „GPL-2”; ~5,6 KB tablic konfiguracji radia DC/DW jest w kodzie sterownika — trzy warianty decyzji w aic8800.md §6. **RTL8811AU (D28):** rtw88 ma SPDX `GPL-2.0 OR BSD-3-Clause` (także tablice `rtw8821a_table.c`) — port można objąć BSD-3-Clause; firmware `rtw8821a_fw.bin` z `linux-firmware` (licencja redystrybucji Realtek), dostarcza go użytkownik jak blob AIC.
   - Stan: `LICENSE` = GPL-3.0, `Cargo.toml` = Apache-2.0 (niespójne).
   - Port z Linux aic8800 (D16): sprawdzić nagłówki SPDX źródeł. Jeśli GPL-2.0-only, to GPL-3.0 jest z nią niezgodna. Propozycja: własny kod na **GPL-2.0-or-later**, binarka v1b na GPL-2.0.
   - Poprawić pola `license` w `Cargo.toml`. Zależności MIT/Apache wybierać w wersji MIT.
@@ -911,6 +1028,9 @@ Po etapie R obraz i zachowanie v1 i markwtech jak przed refaktorem: ten sam wygl
 - **O6:** hosting strony Web Serial (GitHub Pages) i działanie z `file://`.
 - **O7:** limit ICHG 960 mA przy 0,9C (D18) — do ponownej oceny po pomiarach temperatury U3 (J2 to dziś 2 A).
 - **O8:** domyślny `LONGFRED_PACK_MAH` dla kitu v1b (1100 mAh wg 001 §5, dziś 1200).
+- **O9:** budżet prądu portu USB-A dla RTL8811AU (Archer T2U Nano) — pomiar przy TX 5 GHz; czy boost i klucz z 002 §4 wystarczają (§17 p. 7).
+- **O11:** pobór prądu Archer TX20U Nano (2T2R, Wi-Fi 6) na porcie USB-A — razem z O9 (§17 p. 7).
+- **O10:** domena regulacyjna 5 GHz (lista kanałów i limity mocy z `txpwr_lmt`): kraj z ustawień (Web Serial) czy stała „EU”. Do decyzji przed WR2; domyślnie EU (ETSI).
 
 ---
 
@@ -922,3 +1042,4 @@ Po etapie R obraz i zachowanie v1 i markwtech jak przed refaktorem: ten sam wygl
 4. `/EPD_BUSY` bez rezystora — firmware włącza wewnętrzny pull-down. Opisy J5 (`Description`/`Wiring`) w `oled.kicad_sch` są nieaktualne.
 5. `.kicad_pcb` nie ma jeszcze sieci LocoNet (piny 74/76/77) — zsynchronizować przed bramką 006 §7.
 6. R80 (pin 76) może zostać DNP — firmware go nie wymaga (detekcja kabla przez odczyt pinu 74).
+7. **Port USB-A a RTL8811AU (D26) i RTL8852BU (D32, Archer TX20U Nano — 2T2R, największy pobór z trzech):** sprawdzić z 002 §4.1, czy boost, klucz i limit OC wytrzymują szczytowy pobór Archer T2U Nano przy TX na 5 GHz (O9). Mechanicznie: T2U Nano jest dłuższy od TX1U — sprawdzić wycięcie w obudowie.

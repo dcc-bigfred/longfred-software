@@ -9,9 +9,19 @@ pub mod pins;
 mod pins_v1_1;
 
 pub use pins::{
-    BATTERY_ADC, BATTERY_CONVERSION_FACTOR, ENCODER_A, ENCODER_B, ENCODER_BUTTON,
-    EXTRA_BUTTON_PINS, I2C_SCL, I2C_SDA, KEYPAD_COL_PINS, KEYPAD_ROW_PINS, WAKE_PIN,
+    BATTERY_CONVERSION_FACTOR, BatteryAdcPin, ENCODER_A, ENCODER_B, ENCODER_BUTTON,
+    EXTRA_BUTTON_PINS, I2C_SCL, I2C_SDA, KEYPAD_COL_PINS, KEYPAD_ROW_PINS, PANEL_PROFILE, VBUS_PIN,
+    WAKE_PIN, WIFI_MAX_TX_POWER,
 };
+
+/// Control surface of this board.
+pub type Surface = MarkwtechSurface;
+
+/// Control surface of this board.
+#[must_use]
+pub const fn surface() -> Surface {
+    MarkwtechSurface::new()
+}
 
 use embassy_time::Instant;
 
@@ -71,6 +81,7 @@ pub const DESCRIPTOR: VariantDescriptor = VariantDescriptor {
     has_keypad: true,
     has_pot: false,
     auto_pair_when_unconfigured: false,
+    encoder_detent_steps: longfred_app::input::quadrature::DETENT_STEPS,
 };
 
 /// Maps MarkWTech raw events to domain `InputEvent`s.

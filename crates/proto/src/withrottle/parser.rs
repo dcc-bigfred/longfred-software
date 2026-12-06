@@ -60,10 +60,14 @@ fn parse_heartbeat(s: &str, emit: &mut impl FnMut(ServerEvent)) {
     if s.is_empty() || s == "+" || s == "-" {
         return;
     }
-    let seconds = s
-        .parse::<u32>()
-        .ok()
-        .or_else(|| s.parse::<f32>().ok().map(|v| v as u32));
+    // "10" or "10.5" (fraction truncated); no float parser (its tables
+    // cost ~14 KiB of flash).
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    let seconds = if frac.bytes().all(|b| b.is_ascii_digit()) {
+        int.parse::<u32>().ok()
+    } else {
+        None
+    };
     if let Some(seconds) = seconds {
         if seconds > 0 {
             emit(ServerEvent::HeartbeatConfig { seconds });

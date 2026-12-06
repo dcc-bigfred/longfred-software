@@ -1,0 +1,6 @@
+[build]
+target = "thumbv8m.main-none-eabihf"
+
+[target.thumbv8m.main-none-eabihf]
+runner = "probe-rs run --chip LPC55S69JBD100"
+rustflags = ["-C", "link-arg=-Tlink.x"]

@@ -47,14 +47,22 @@ impl<const N: usize> Default for RxPath<N> {
 }
 
 impl<const N: usize> RxPath<N> {
+    /// `const`: a static can hold it without building ~12 KiB on the
+    /// stack first (`mem-optimizations.md` S3).
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            windows: core::array::from_fn(|_| ReorderWindow::new()),
+            windows: [const { ReorderWindow::new() }; 8],
             pool: [[0; MTU_FRAME]; N],
             lens: [0; N],
             used: [false; N],
         }
+    }
+
+    /// Forget buffered frames and window state (new dongle session).
+    pub fn reset(&mut self) {
+        self.windows = core::array::from_fn(|_| ReorderWindow::new());
+        self.used = [false; N];
     }
 
     fn deliver_slot<S: RxSink>(

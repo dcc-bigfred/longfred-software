@@ -13,4 +13,6 @@ pub const DESCRIPTOR: VariantDescriptor = VariantDescriptor {
     has_keypad: false,
     has_pot: false,
     auto_pair_when_unconfigured: false,
+    // EC11 with detents = pulses assumed; [DO WERYFIKACJI] plan v1a O-A10.
+    encoder_detent_steps: longfred_app::input::quadrature::DETENT_STEPS,
 };

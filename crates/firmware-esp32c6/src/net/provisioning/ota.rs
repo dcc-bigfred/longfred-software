@@ -29,13 +29,7 @@ pub fn mark_running_slot_valid(flash: &mut FlashStorage<'_>) {
 }
 
 fn image_err_msg(e: ImageError) -> &'static str {
-    match e {
-        ImageError::Truncated => "image header truncated",
-        ImageError::BadMagic => "not an ESP app image (use .app.bin, not merged)",
-        ImageError::WrongChip => "image is not for ESP32-C6",
-        ImageError::TooSmall => "image too small",
-        ImageError::TooLarge => "image larger than OTA slot",
-    }
+    e.message()
 }
 
 fn write_sector(

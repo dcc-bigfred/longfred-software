@@ -3,6 +3,9 @@
 //! The chip crate supplies a [`PersistBackend`] (ESP: NVS partition; LPC55: U2
 //! flash, plan v1b §6.8) and an entropy source; everything else lives here.
 
+use core::cell::RefCell;
+
+use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -11,8 +14,8 @@ use heapless::String;
 use log::{info, warn};
 use longfred_proto::persist::{
     AP_PSK_LEN, DeviceIdentity, Language, MAX_SAVED_LOCOS, MAX_WIFI_HOSTNAME_LEN, PersistRecord,
-    RosterMode, SavedLoco, SavedServer, StaticIpConfig, ap_psk_from_entropy, id_from_entropy,
-    is_valid_ap_psk, wifi_hostname_from_entropy,
+    PmkCacheEntry, RosterMode, SavedLoco, SavedServer, StaticIpConfig, ap_psk_from_entropy,
+    id_from_entropy, is_valid_ap_psk, wifi_hostname_from_entropy,
 };
 
 /// Latest NVS snapshot. `Watch` (not `Signal`) so domain **and** HTTP provisioning
@@ -45,12 +48,42 @@ pub enum StorageCmd {
     SaveRosterMode(RosterMode),
     SavePairingCode(String<6>),
     SaveServer(SavedServer),
+    /// PMK of the network just joined (saves PBKDF2 at the next start).
+    SavePmkCache(PmkCacheEntry),
     SetProgrammingMode(bool),
-    ReplaceRecord(PersistRecord),
+    /// Replace the whole record with the one queued by
+    /// [`try_replace_record`] (not in the command: a 1.8 KiB variant made
+    /// every channel slot that large, `mem-optimizations.md` R2).
+    ReplaceRecord,
     Clear,
 }
 
 pub static STORAGE_CTRL: Channel<CriticalSectionRawMutex, StorageCmd, 4> = Channel::new();
+
+/// The record of a pending [`StorageCmd::ReplaceRecord`] (one at a time).
+/// A `Vec` of capacity 1 rather than an `Option`: its empty state is all
+/// zeros, so the static stays in `.bss` (an `Option` puts 1.8 KiB in `.data`
+/// and the same in flash).
+static REPLACEMENT: Mutex<CriticalSectionRawMutex, RefCell<heapless::Vec<PersistRecord, 1>>> =
+    Mutex::new(RefCell::new(heapless::Vec::new()));
+
+/// Queue `rec` to replace the stored record; the storage task signals
+/// [`STORAGE_ACK`] after writing it. `false`: another replacement is pending
+/// or the command channel is full (busy).
+pub fn try_replace_record(rec: PersistRecord) -> bool {
+    let placed = REPLACEMENT.lock(|c| {
+        let mut c = c.borrow_mut();
+        c.push(rec).is_ok()
+    });
+    if !placed {
+        return false;
+    }
+    if STORAGE_CTRL.try_send(StorageCmd::ReplaceRecord).is_err() {
+        REPLACEMENT.lock(|c| c.borrow_mut().pop());
+        return false;
+    }
+    true
+}
 
 /// Boot-time NVS snapshot used to choose STA vs programming path.
 #[derive(Clone)]
@@ -152,13 +185,16 @@ pub fn apply_cmd(rec: &mut PersistRecord, cmd: StorageCmd, rng: &mut impl Entrop
         StorageCmd::SaveRosterMode(mode) => rec.roster_mode = mode,
         StorageCmd::SavePairingCode(code) => rec.bigfred_pairing_code = code,
         StorageCmd::SaveServer(server) => rec.last_server = Some(server),
+        StorageCmd::SavePmkCache(entry) => rec.pmk_cache = Some(entry),
         StorageCmd::SetProgrammingMode(on) => {
             rec.programming_mode = on;
             return true;
         }
-        StorageCmd::ReplaceRecord(new_rec) => {
-            *rec = new_rec;
-            let _ = ensure_identity(rec, rng);
+        StorageCmd::ReplaceRecord => {
+            if let Some(new_rec) = REPLACEMENT.lock(|c| c.borrow_mut().pop()) {
+                *rec = new_rec;
+                let _ = ensure_identity(rec, rng);
+            }
             return true;
         }
         StorageCmd::Clear => {
@@ -188,5 +224,31 @@ pub async fn run(mut backend: impl PersistBackend, mut rng: impl Entropy) -> ! {
         if wants_ack {
             STORAGE_ACK.signal(ok);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_record_goes_through_the_slot_one_at_a_time() {
+        let mut new = PersistRecord::default();
+        new.programming_mode = true;
+        assert!(try_replace_record(new.clone()));
+        // A second one while the first is pending: busy.
+        assert!(!try_replace_record(PersistRecord::default()));
+        let cmd = core::iter::from_fn(|| STORAGE_CTRL.try_receive().ok())
+            .find(|c| matches!(c, StorageCmd::ReplaceRecord));
+        assert!(cmd.is_some());
+        let mut rec = PersistRecord::default();
+        let mut rng = || 7u32;
+        assert!(apply_cmd(&mut rec, StorageCmd::ReplaceRecord, &mut rng));
+        assert!(rec.programming_mode);
+        // Slot free again.
+        assert!(try_replace_record(PersistRecord::default()));
+        let _ = STORAGE_CTRL.try_receive();
+        assert!(apply_cmd(&mut rec, StorageCmd::ReplaceRecord, &mut rng));
+        assert!(!rec.programming_mode);
     }
 }

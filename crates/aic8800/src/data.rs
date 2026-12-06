@@ -20,8 +20,7 @@ pub const TX_HEADER: usize = 4 + TXDESC_LEN;
 pub const TXDESC_LEN: usize = 28;
 /// Frame offset in an RX data packet (`RX_HWHRD_LEN`).
 pub const RX_HEADER: usize = 60;
-/// Largest Ethernet frame handled on the data path.
-pub const MTU_FRAME: usize = 1514;
+pub use longfred_80211::data::{Amsdu, DataMpdu, MTU_FRAME, Subframe, snap_to_ethernet};
 /// `TX_ALIGNMENT` for confirmed frames.
 const TX_ALIGN: usize = 4;
 
@@ -83,6 +82,49 @@ pub fn encode_tx(eth: &[u8], meta: &TxMeta, out: &mut [u8]) -> Option<usize> {
     Some(total)
 }
 
+/// `TXU_CNTRL_MGMT`: the payload is a whole 802.11 management frame.
+pub const TXU_CNTRL_MGMT: u16 = 1 << 3;
+/// Hardware queue of management frames (`RWNX_HWQ_VO`, `TID_MGT` queue).
+pub const HWQ_VO: u8 = 3;
+
+/// Encode an 802.11 management frame as `rwnx_start_mgmt_xmit` does: no
+/// Ethernet addresses, TID 0xFF, VO queue, `TXU_CNTRL_MGMT`; `sta_idx` 0xFF
+/// for an unknown station. `cfm` (index) for frames the driver confirms
+/// (association responses, action frames).
+#[must_use]
+pub fn encode_mgmt_tx(
+    frame: &[u8],
+    vif_idx: u8,
+    sta_idx: u8,
+    cfm: Option<u8>,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut total = TX_HEADER + frame.len();
+    if cfm.is_some() {
+        total = total.div_ceil(TX_ALIGN) * TX_ALIGN;
+    }
+    if total > 0x0FFF {
+        return None;
+    }
+    let o = out.get_mut(..total)?;
+    o.fill(0);
+    let len = u16::try_from(total).ok()?;
+    o[0] = len.to_le_bytes()[0];
+    o[1] = len.to_le_bytes()[1] & 0x0F;
+    o[2] = 0x01;
+    let d = &mut o[4..4 + TXDESC_LEN];
+    d[0..2].copy_from_slice(&u16::try_from(frame.len()).ok()?.to_le_bytes());
+    let status = cfm.map_or(0, |i| (1u32 << 31) | u32::from(i));
+    d[4..8].copy_from_slice(&status.to_le_bytes());
+    d[22] = HWQ_VO;
+    d[23] = 0xFF;
+    d[24] = vif_idx;
+    d[25] = sta_idx;
+    d[26..28].copy_from_slice(&TXU_CNTRL_MGMT.to_le_bytes());
+    o[TX_HEADER..TX_HEADER + frame.len()].copy_from_slice(frame);
+    Some(total)
+}
+
 /// Fields of `hw_rxhdr` the host uses (bit positions from the C compiler).
 // Mirrors the `flags_*` bits of the C struct.
 #[allow(clippy::struct_excessive_bools)]
@@ -137,79 +179,10 @@ const fn sec_header(decr_status: u8) -> usize {
     }
 }
 
-/// Decoded 802.11 data MPDU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DataMpdu<'a> {
-    /// Sequence number (12 bits) and fragment number.
-    pub seq: u16,
-    pub frag: u8,
-    pub more_frag: bool,
-    pub da: [u8; 6],
-    pub sa: [u8; 6],
-    pub tid: u8,
-    pub amsdu: bool,
-    /// Body after the MAC and security headers (LLC/SNAP or A-MSDU subframes).
-    pub body: &'a [u8],
-}
-
-/// Parse a 3-address data frame (STA or AP side; 4-address frames are
-/// refused like the driver without `CONFIG_SUPPORT_4ADDR`).
+/// Data MPDU with the security header length of `decr_status`.
 #[must_use]
 pub fn parse_data(frame: &[u8], decr_status: u8) -> Option<DataMpdu<'_>> {
-    let (fc0, fc1) = (*frame.first()?, *frame.get(1)?);
-    if fc0 & 0x0C != 0x08 {
-        return None;
-    }
-    let mut hdr = 24;
-    let (mut tid, mut amsdu) = (0, false);
-    if fc0 & 0x80 != 0 {
-        let qos = *frame.get(24)?;
-        tid = qos & 0x0F;
-        amsdu = qos & 0x80 != 0;
-        hdr += 2;
-    }
-    if fc1 & 0x80 != 0 {
-        hdr += 4;
-    }
-    let a = |i: usize| -> Option<[u8; 6]> { frame.get(i..i + 6)?.try_into().ok() };
-    let (da, sa) = match fc1 & 0x03 {
-        0 => (a(4)?, a(10)?),
-        1 => (a(16)?, a(10)?),
-        2 => (a(4)?, a(16)?),
-        _ => return None,
-    };
-    let sc = u16::from_le_bytes(frame.get(22..24)?.try_into().ok()?);
-    Some(DataMpdu {
-        seq: sc >> 4,
-        frag: sc.to_le_bytes()[0] & 0x0F,
-        more_frag: fc1 & 0x04 != 0,
-        da,
-        sa,
-        tid,
-        amsdu,
-        body: frame.get(hdr + sec_header(decr_status)..)?,
-    })
-}
-
-const RFC1042: [u8; 6] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00];
-const BRIDGE_TUNNEL: [u8; 6] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0xF8];
-
-/// Write `DA | SA | ethertype | payload` from an LLC/SNAP body. Non-SNAP
-/// bodies are refused (TCP/IP only needs SNAP).
-#[must_use]
-pub fn snap_to_ethernet(da: &[u8; 6], sa: &[u8; 6], llc: &[u8], out: &mut [u8]) -> Option<usize> {
-    let snap = llc.get(..6)?;
-    if snap != RFC1042 && snap != BRIDGE_TUNNEL {
-        return None;
-    }
-    let payload = llc.get(8..)?;
-    let n = 14 + payload.len();
-    let o = out.get_mut(..n)?;
-    o[0..6].copy_from_slice(da);
-    o[6..12].copy_from_slice(sa);
-    o[12..14].copy_from_slice(llc.get(6..8)?);
-    o[14..].copy_from_slice(payload);
-    Some(n)
+    longfred_80211::data::parse_data(frame, sec_header(decr_status))
 }
 
 /// TX confirmation (`USB_TYPE_CFG_DATA_CFM`, packet type `0x12`): the
@@ -219,48 +192,10 @@ pub fn parse_tx_cfm(body: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(body.get(4..8)?.try_into().ok()?))
 }
 
-/// One A-MSDU subframe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Subframe<'a> {
-    pub da: [u8; 6],
-    pub sa: [u8; 6],
-    /// LLC/SNAP + payload.
-    pub llc: &'a [u8],
-}
-
-/// Iterator over A-MSDU subframes (`DA SA length(BE) body`, padded to 4).
-pub struct Amsdu<'a> {
-    rest: &'a [u8],
-}
-
-impl<'a> Amsdu<'a> {
-    #[must_use]
-    pub const fn new(body: &'a [u8]) -> Self {
-        Self { rest: body }
-    }
-}
-
-impl<'a> Iterator for Amsdu<'a> {
-    type Item = Subframe<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let b = self.rest;
-        let len = usize::from(u16::from_be_bytes(b.get(12..14)?.try_into().ok()?));
-        let llc = b.get(14..14 + len)?;
-        let item = Subframe {
-            da: b.get(0..6)?.try_into().ok()?,
-            sa: b.get(6..12)?.try_into().ok()?,
-            llc,
-        };
-        let used = (14 + len).div_ceil(4) * 4;
-        self.rest = b.get(used..).unwrap_or(&[]);
-        Some(item)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use longfred_80211::data::RFC1042;
 
     const AP: [u8; 6] = [0x02, 0, 0, 0, 0, 0xAA];
     const ME: [u8; 6] = [0x88, 0, 0xDD, 1, 2, 3];

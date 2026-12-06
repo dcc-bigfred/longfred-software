@@ -6,9 +6,10 @@
 //! [`WIFI_LINK`]. [`WifiCmd::Disable`] parks the radio for LocoNet mode (D5):
 //! no auto-rejoin until [`WifiCmd::Enable`].
 
+use crate::brief::Brief;
 use core::pin::pin;
 
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::select::{Either, select};
 use embassy_net::{ConfigV4, DhcpConfig, Ipv4Address, Ipv4Cidr, Stack, StaticConfigV4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Receiver;
@@ -45,6 +46,17 @@ pub trait WifiControl {
     /// Resolve when the association drops.
     async fn wait_for_disconnect(&mut self);
 
+    /// Keep the association for up to `period`; `true` when it dropped.
+    /// Drivers that roam (AIC8800) do it here and finish a roam in progress
+    /// before returning, so the caller's periodic link refresh never cancels
+    /// a handshake halfway.
+    async fn serve_link(&mut self, period: Duration) -> bool {
+        matches!(
+            select(self.wait_for_disconnect(), Timer::after(period)).await,
+            Either::First(())
+        )
+    }
+
     /// Scan for networks (empty SSIDs are filtered by the caller).
     async fn scan(&mut self, out: &mut ScanList) -> Result<(), Self::Error>;
 
@@ -56,6 +68,39 @@ pub trait WifiControl {
 
     /// Power the radio back up after [`Self::power_down`].
     async fn power_up(&mut self) {}
+}
+
+/// A driver kept in a `static` (its scan table and station state stay out
+/// of the task future).
+impl<T: WifiControl> WifiControl for &mut T {
+    type Error = T::Error;
+    fn configure_station(&mut self, ssid: &str, password: &str) -> Result<(), Self::Error> {
+        (**self).configure_station(ssid, password)
+    }
+    async fn connect(&mut self) -> Result<(), Self::Error> {
+        (**self).connect().await
+    }
+    async fn disconnect(&mut self) {
+        (**self).disconnect().await;
+    }
+    async fn wait_for_disconnect(&mut self) {
+        (**self).wait_for_disconnect().await;
+    }
+    async fn serve_link(&mut self, period: Duration) -> bool {
+        (**self).serve_link(period).await
+    }
+    async fn scan(&mut self, out: &mut ScanList) -> Result<(), Self::Error> {
+        (**self).scan(out).await
+    }
+    fn link_info(&mut self) -> Option<WifiLink> {
+        (**self).link_info()
+    }
+    async fn power_down(&mut self) {
+        (**self).power_down().await;
+    }
+    async fn power_up(&mut self) {
+        (**self).power_up().await;
+    }
 }
 
 type CtrlRx = Receiver<'static, CriticalSectionRawMutex, WifiCmd, WIFI_CTRL_DEPTH>;
@@ -149,7 +194,7 @@ async fn stay_connected(
     loop {
         state_tx.send(NetStatus::Connecting);
         if let Err(e) = wifi.configure_station(ssid.as_str(), password.as_str()) {
-            warn!("wifi configure error: {:?}", e);
+            warn!("wifi configure error: {:?}", Brief(&e));
             state_tx.send(NetStatus::Disconnected);
             if let Some(next) = backoff_or_cmd(ctrl_rx, rejoin_fails).await {
                 return Some(next);
@@ -195,23 +240,17 @@ async fn stay_connected(
         state_tx.send(NetStatus::WifiConnected);
         publish_link(wifi);
         loop {
-            match select3(
-                wifi.wait_for_disconnect(),
-                Timer::after(Duration::from_secs(1)),
-                ctrl_rx.receive(),
-            )
-            .await
-            {
-                Either3::First(()) => {
+            match select(wifi.serve_link(Duration::from_secs(1)), ctrl_rx.receive()).await {
+                Either::First(true) => {
                     WIFI_LINK.sender().send(None);
                     warn!("wifi disconnected");
                     state_tx.send(NetStatus::Disconnected);
                     break;
                 }
-                Either3::Second(()) => publish_link(wifi),
-                Either3::Third(WifiCmd::Scan) => publish_scan(wifi).await,
-                Either3::Third(WifiCmd::Enable) => {}
-                Either3::Third(next @ (WifiCmd::Connect { .. } | WifiCmd::Disable)) => {
+                Either::First(false) => publish_link(wifi),
+                Either::Second(WifiCmd::Scan) => publish_scan(wifi).await,
+                Either::Second(WifiCmd::Enable) => {}
+                Either::Second(next @ (WifiCmd::Connect { .. } | WifiCmd::Disable)) => {
                     info!("wifi: leaving network");
                     wifi.disconnect().await;
                     WIFI_LINK.sender().send(None);
@@ -238,7 +277,7 @@ async fn connect_with_settle(wifi: &mut impl WifiControl, timeout: Duration) -> 
     match select(&mut connect, Timer::after(timeout)).await {
         Either::First(Ok(())) => true,
         Either::First(Err(e)) => {
-            warn!("wifi connect error: {:?}", e);
+            warn!("wifi connect error: {:?}", Brief(&e));
             false
         }
         Either::Second(()) => {
@@ -246,7 +285,7 @@ async fn connect_with_settle(wifi: &mut impl WifiControl, timeout: Duration) -> 
             match select(&mut connect, Timer::after(settle)).await {
                 Either::First(Ok(())) => true,
                 Either::First(Err(e)) => {
-                    warn!("wifi connect error after timeout: {:?}", e);
+                    warn!("wifi connect error after timeout: {:?}", Brief(&e));
                     false
                 }
                 Either::Second(()) => {
@@ -279,7 +318,7 @@ async fn publish_scan(wifi: &mut impl WifiControl) {
     info!("wifi scan requested");
     let mut found = ScanList::new();
     if let Err(e) = wifi.scan(&mut found).await {
-        warn!("wifi scan error: {:?}", e);
+        warn!("wifi scan error: {:?}", Brief(&e));
     }
     found.retain(|s| !s.ssid.is_empty());
     for s in &found {

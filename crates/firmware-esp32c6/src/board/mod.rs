@@ -5,4 +5,4 @@ pub use longfred_app::board::*;
 pub mod pins;
 pub mod variants;
 
-pub use variants::{active, active_variant, spawn_inputs};
+pub use variants::{active, active_variant};

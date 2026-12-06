@@ -9,6 +9,10 @@ description = "LongFred firmware logic shared by all boards: domain, sessions, U
 [lints]
 workspace = true
 
+[features]
+# Release images of v1b: `brief::Brief` prints only the variant of an error.
+brief-log = []
+
 [dependencies]
 longfred-proto = { path = "../proto" }
 longfred-ui = { path = "../ui" }
@@ -23,11 +27,23 @@ critical-section = "1.2"
 heapless = "0.9"
 log = "0.4"
 static_cell = "2.1"
+embedded-hal = "1.0"
 embedded-hal-async = "1.0"
 embedded-graphics = "0.8"
 sha2 = { version = "0.10", default-features = false }
+# LPC55 firmware update (W9): DFU / STATE partitions of the embassy-boot bootloader.
+embassy-boot = "0.7"
+embedded-storage-async = "0.4"
+# HAL-independent despite the name (edge-dhcp + embassy-net): Soft-AP DHCP on all boards.
+# Without its `log` feature: its warnings format whole DHCP packets with `Debug`
+# (~2 KiB of flash for logs of stray requests).
+esp-hal-dhcp-server = { version = "0.4.0", default-features = false }
 
 [dev-dependencies]
 # Host tests: std time driver and critical section (dev only, not unified into firmware builds).
 critical-section = { version = "1.2", features = ["std"] }
 embassy-time = { version = "0.5.0", features = ["std", "generic-queue-8"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+[build-dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

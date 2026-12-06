@@ -2,8 +2,9 @@
 //!
 //! Firmware draws with embedded-graphics into [`Framebuffer`] and sends the
 //! dirty window with the bytes from [`ssd13xx`] over I²C or SPI (plan v1b §6.5).
-//! The init sequence matches the `ssd1306` crate 0.10 byte for byte so the
-//! ESP32-C6 boards look the same after the switch.
+//! [`ssd13xx::PanelProfile::Classic`] matches the `ssd1306` crate 0.10 byte for
+//! byte (MarkWTech); [`ssd13xx::PanelProfile::InternalPump`] is the setting for
+//! the bare J10 glass of LongFred v1a / v1b (`v1a/oled.md` §5).
 
 use embedded_graphics_core::Pixel;
 use embedded_graphics_core::draw_target::DrawTarget;
@@ -184,11 +185,32 @@ pub mod ssd13xx {
     /// Command bytes of one init sequence.
     pub type Commands = heapless::Vec<u8, 32>;
 
+    /// Pre-charge and contrast of the panel glass.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PanelProfile {
+        /// Modules with their own settings tuned for the `ssd1306` crate
+        /// (pre-charge `0x21`, contrast `0x5F`).
+        Classic,
+        /// Bare glass on the internal charge pump (pre-charge `0xF1`,
+        /// contrast `0xCF`, `v1a/oled.md` §5).
+        InternalPump,
+    }
+
+    impl PanelProfile {
+        const fn precharge_contrast(self) -> (u8, u8) {
+            match self {
+                Self::Classic => (0x21, 0x5F),
+                Self::InternalPump => (0xF1, 0xCF),
+            }
+        }
+    }
+
     /// Init sequence for a 128×`height` panel with internal charge pump,
     /// horizontal addressing, panel on at the end. `rotate_180` flips segment
     /// and COM direction (Waveshare module mounted the other way, §6.5).
     #[must_use]
-    pub fn init_sequence(height: u8, rotate_180: bool) -> Commands {
+    pub fn init_sequence(height: u8, rotate_180: bool, profile: PanelProfile) -> Commands {
+        let (precharge, contrast) = profile.precharge_contrast();
         let mut c = Commands::new();
         let com_pins = if height > 32 { 0x12 } else { 0x02 };
         let (seg, com) = if rotate_180 {
@@ -214,9 +236,9 @@ pub mod ssd13xx {
             seg,
             com, // rotation
             0xD9,
-            0x21, // pre-charge (phase 1 = 1, phase 2 = 2)
+            precharge,
             0x81,
-            0x5F, // contrast
+            contrast,
             0xDB,
             0x40, // VCOMH deselect: auto
             0xA4, // resume RAM content
@@ -247,7 +269,8 @@ mod tests {
 
     #[test]
     fn init_matches_ssd1306_crate() {
-        let s = ssd13xx::init_sequence(64, false);
+        use ssd13xx::PanelProfile::{Classic, InternalPump};
+        let s = ssd13xx::init_sequence(64, false, Classic);
         assert_eq!(
             &s[..],
             &[
@@ -255,11 +278,14 @@ mod tests {
                 0xA1, 0xC8, 0xD9, 0x21, 0x81, 0x5F, 0xDB, 0x40, 0xA4, 0xA6, 0x2E, 0xAF
             ]
         );
-        let s32 = ssd13xx::init_sequence(32, false);
+        let s32 = ssd13xx::init_sequence(32, false, Classic);
         assert_eq!(s32[4], 0x1F);
         assert_eq!(s32[13], 0x02);
-        let r = ssd13xx::init_sequence(64, true);
+        let r = ssd13xx::init_sequence(64, true, Classic);
         assert_eq!((r[14], r[15]), (0xA0, 0xC0));
+        let p = ssd13xx::init_sequence(64, false, InternalPump);
+        assert_eq!(&p[16..20], &[0xD9, 0xF1, 0x81, 0xCF]);
+        assert_eq!(p.len(), s.len());
     }
 
     #[test]

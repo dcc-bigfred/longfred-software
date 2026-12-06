@@ -33,13 +33,23 @@ historical designs in [`docs/plans/`](docs/plans/).
    defaults. Since v6, tags `>= 12` are TLV (`tag, len, payload`): unknown
    ones are skipped, so a downgrade keeps the settings it understands.
 6. **Hardware variants are compile-time features, queried as capabilities.**
-   `variant-longfred-v1` (default) and `variant-markwtech-v1-1`
-   (implies `variant-markwtech`) are mutually exclusive. Those feature
-   names appear only under `crates/firmware-*/src/board/variants/`.
+   `variant-longfred-v1a-rev1` (default) / `variant-longfred-v1a-rev2`
+   (each implies the family feature `variant-longfred-v1a`) and
+   `variant-markwtech-v1-1` (implies `variant-markwtech`) are mutually
+   exclusive. A board revision only names itself and gives what differs
+   (`board/variants/longfred_v1a/rev*.rs`); everything else is the family's. Those feature
+   names appear only under `crates/firmware-*/src/board/variants/`. A
+   board feature enables capability features (`expander-tca9555`,
+   `display-autodetect`, `estop-pin`, `power-lipo`, …) and drivers are
+   gated by those, never by a board name; build options such as
+   `power-aaa` or `wifi-tx-limit` are capability features too.
    The chip crate registers the board at boot
    (`board::platform::register`); shared code in `longfred-app` asks
-   `board::platform::variant()` (`has_keypad`, `has_oled()`) and never
-   names a variant (`scripts/check-variant-cfgs.sh`).
+   `board::platform::variant()` (`has_keypad`, `has_oled()`,
+   `encoder_detent_steps`) and never names a variant or a feature
+   (`scripts/check-variant-cfgs.sh`). Drivers shared by several boards
+   (TCA9555, SGM41511, panel transports, debounced buttons) live in
+   `longfred-app`, generic over embedded-hal.
 7. **Closed protocol set, enum dispatch.** WiThrottle, Z21, BigFred and
    LocoNet are known at compile time. `Adapter` is an enum; no `dyn`, no `Box`
    ([CODING-GUIDELINES.md](CODING-GUIDELINES.md) §8.2).
@@ -118,7 +128,7 @@ flowchart TB
     subgraph Inputs["board input tasks"]
         Keypad["keypad / GPIO nav"]
         Enc["encoder"]
-        Exp["MCP23017 expander"]
+        Exp["TCA9555 expanders"]
         Extra["extra buttons"]
         Keypad --> Raw["RAW_CHANNEL"]
         Enc --> Raw
@@ -362,18 +372,36 @@ workflow.
 
 | Feature | Display | Input |
 |---|---|---|
-| `variant-longfred-v1` (default) | OLED 0.91" 128×32 | MCP23017×2 (004 map) + encoder |
+| `variant-longfred-v1a-rev1` (default) | J10 / J9 OLED 128×64, SPI or I²C (autodetected) | TCA9555×2 + encoder + EStop pin + 3-position lever; J6 joystick mirrored (common on U6.P11, read as a switch common) |
+| `variant-longfred-v1a-rev2` | as rev1 | as rev1, corrected J6 footprint |
 | `variant-markwtech-v1-1` | 2.42" OLED | 3×4 keypad + extra tact cluster + encoder (TinyC6; implies `variant-markwtech`) |
+
+Capability features of `firmware-esp32c6` (enabled by the board feature):
+
+| Feature | Driver | Boards |
+|---|---|---|
+| `expander-tca9555` | `input/expanders.rs` → `longfred_app::input::tca9555` | v1a |
+| `estop-pin` | `input/estop.rs` → `longfred_app::input::buttons` | v1a |
+| `display-autodetect` | SPI2 / I²C probe in `ui/display.rs` → `longfred_app::ui::panel::AutoPanel` | v1a |
+| `keypad-matrix`, `gpio-buttons` | `input/keypad.rs`, `input/extra_buttons.rs` | MarkWTech |
+| `power-lipo` | `power/lipo.rs`: SGM41511 + USB-C CC | v1a |
+| `power-vbus-pin` | `power/vbus_pin.rs`: USB presence on a GPIO | MarkWTech |
+| `power-aaa` (build option) | `power/aaa.rs`: replaces the board's source | v1a (`POWER=aaa`) |
+| `wifi-tx-limit` (build option) | TX power cap in `net/wifi.rs` | any (`WIFI_TX_LIMIT=1`) |
+
+The power source is a `longfred_app::power::source::PowerSource`
+(curve + USB flag); each image links one. The board constants the drivers
+need (GPIO numbers, ADC pin types, maps, panel profile) are re-exported by
+`board::pins` from the active variant module.
 
 Nav profiles (`LONGFRED` / `MARKWTECH`) live in `longfred-ui` so host
 tests can drive both layouts. Firmware picks one from `has_keypad`
 (`HintSet`), not from the Cargo feature name.
 
-`cfg(feature = "variant-…")` is confined to `board/variants/`. Input
-drivers that exist on only one board are declared there (their source
-files stay under `input/`) so unused embassy tasks are not linked.
+`cfg(feature = "variant-…")` is confined to `board/variants/`.
 `scripts/check-variant-cfgs.sh` fails the build if a `variant-` name
-shows up anywhere else under `crates/firmware-esp32c6/src`.
+shows up anywhere else under `crates/firmware-*/src`, or if
+`crates/app` uses a Cargo feature other than `brief-log`.
 
 ---
 
@@ -390,8 +418,10 @@ make build VARIANT=markwtech-v1-1
 CI (`.github/workflows/ci.yml`): host tests for proto, rustfmt, clippy
 proto, a check that `variant-` feature names stay inside
 `board/variants/` (`scripts/check-variant-cfgs.sh`), then clippy +
-release build per variant, then ESP32-C6 flash/RAM budget
-(`scripts/check-esp32c6-size.sh`).
+release build per image (`longfred-v1a-rev1`, `longfred-v1a-rev1-aaa`,
+`longfred-v1a-rev2`, `longfred-v1a-rev2-aaa`, `markwtech-v1-1`; clippy
+also `longfred-v1a-rev1` with `wifi-tx-limit`), then
+ESP32-C6 flash/RAM budget (`scripts/check-esp32c6-size.sh`).
 
 ---
 

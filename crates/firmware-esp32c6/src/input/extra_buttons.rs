@@ -1,12 +1,12 @@
 //! Extra GPIO tact switches for MarkWTech (active-low, internal pull-up).
 //!
-//! Pin numbers come from [`crate::board::variants::markwtech`].
+//! Pin numbers come from [`crate::board::pins`].
 
 use embassy_time::{Duration, Timer};
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Pull};
 
+use crate::board::pins::{EXTRA_BUTTON_MAP, EXTRA_BUTTON_NAMES, EXTRA_BUTTON_PINS};
 use crate::board::raw::{RawEvent, RawSender};
-use crate::board::variants::markwtech::{EXTRA_BUTTON_MAP, EXTRA_BUTTON_NAMES, EXTRA_BUTTON_PINS};
 
 const POLL_MS: u64 = 20;
 const DEBOUNCE_TICKS: u8 = 2;

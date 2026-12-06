@@ -1,20 +1,24 @@
 //! Wi-Fi module firmware store in external NOR flash (plan v1b §6.8, §9.3,
-//! D13). The Web Serial page uploads the `LFAB` container; this module only
-//! stores bytes and checks SHA-256 — the AIC8800 driver parses the container
-//! (W3).
+//! D13, D35). The Web Serial page uploads the `LFAB` container; this module
+//! only stores bytes and checks SHA-256 — the Wi-Fi drivers parse the
+//! container.
 //!
 //! Area layout: sector 0 = header (written last, after the hash check), data
 //! from the next sector. An interrupted upload leaves an erased header, so a
 //! half-written blob is never taken as valid.
 
+use crate::brief::Brief;
 use longfred_proto::webserial::{BlobState, Status};
 use sha2::{Digest, Sha256};
 
 use crate::storage::ab::{NorFlash, SECTOR};
 
-/// Area in U2: 0x010000, 1 MiB (plan §6.8).
-pub const BLOB_BASE: u32 = 0x0001_0000;
-pub const BLOB_SIZE: u32 = 0x0010_0000;
+/// Area in U2: 0x210000, 3 MiB (plan §6.8, D35: files of all three Wi-Fi
+/// chips, RTL8852B firmware images and tables included). Until 2026-12-01 it
+/// was 0x010000, 1 MiB — a container stored there is simply not found
+/// (upload again).
+pub const BLOB_BASE: u32 = 0x0021_0000;
+pub const BLOB_SIZE: u32 = 0x0030_0000;
 
 const SECTOR_U32: u32 = 4096;
 /// Start of the stored container (after the header sector).
@@ -57,14 +61,40 @@ impl Header {
     }
 }
 
-/// Length of the verified container stored at `base`, `None` when the area
-/// holds no valid upload (reads only the header; the hash was checked at
-/// upload time).
-pub async fn stored_len<F: NorFlash>(flash: &mut F, base: u32, size: u32) -> Option<u32> {
+/// Header of a verified upload in an area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// Bytes stored from [`data_start`].
+    pub len: u32,
+    /// `chip` of the upload (`BlobBegin`).
+    pub chip: u8,
+    /// SHA-256 checked on the flash copy before the header was written.
+    pub sha256: [u8; 32],
+}
+
+/// Header of the verified upload in the area at `base`, `None` when it holds
+/// none (reads only the header; the hash was checked at upload time).
+pub async fn stored<F: NorFlash>(flash: &mut F, base: u32, size: u32) -> Option<Stored> {
     let mut b = [0u8; HEADER_LEN];
     flash.read(base, &mut b).await.ok()?;
     let h = Header::decode(&b)?;
-    (h.len > 0 && h.len <= size.saturating_sub(SECTOR_U32)).then_some(h.len)
+    (h.len > 0 && h.len <= size.saturating_sub(SECTOR_U32)).then_some(Stored {
+        len: h.len,
+        chip: h.chip,
+        sha256: h.sha256,
+    })
+}
+
+/// Length of the verified container stored at `base`, `None` when the area
+/// holds no valid upload.
+pub async fn stored_len<F: NorFlash>(flash: &mut F, base: u32, size: u32) -> Option<u32> {
+    stored(flash, base, size).await.map(|s| s.len)
+}
+
+/// First data byte of the area at `base` (after the header sector).
+#[must_use]
+pub const fn data_start(base: u32) -> u32 {
+    base + SECTOR_U32
 }
 
 enum State {
@@ -97,7 +127,19 @@ impl<F: NorFlash> BlobWriter<F> {
     }
 
     fn data_base(&self) -> u32 {
-        self.base + SECTOR_U32
+        data_start(self.base)
+    }
+
+    /// Use another area (an upload in progress is dropped).
+    pub fn retarget(&mut self, base: u32, size: u32) {
+        self.base = base;
+        self.size = size;
+        self.state = State::Empty;
+    }
+
+    /// The flash, e.g. to pick the area before [`Self::retarget`].
+    pub fn flash_mut(&mut self) -> &mut F {
+        &mut self.flash
     }
 
     /// Largest blob the area holds.
@@ -115,7 +157,7 @@ impl<F: NorFlash> BlobWriter<F> {
                 _ => State::Empty,
             },
             Err(e) => {
-                log::warn!("blob: header read failed: {e:?}");
+                log::warn!("blob: header read failed: {e:?}", e = Brief(&e));
                 State::Empty
             }
         };

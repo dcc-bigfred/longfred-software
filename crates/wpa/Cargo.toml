@@ -12,7 +12,9 @@ workspace = true
 [dependencies]
 heapless = "0.9"
 sha1 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 aes = { version = "0.8", default-features = false }
 aes-kw = { version = "0.2", default-features = false }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "expose-field", "hash2curve"] }

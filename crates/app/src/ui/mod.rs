@@ -9,6 +9,7 @@ pub mod splash;
 pub mod view;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
 
 use crate::ui::view::UiView;
@@ -18,3 +19,7 @@ pub static UI_VIEW: Watch<CriticalSectionRawMutex, UiView, 2> = Watch::new();
 
 /// OLED panel power (domain / sleep → display task). `true` = panel on.
 pub static DISPLAY_ON: Watch<CriticalSectionRawMutex, bool, 2> = Watch::new_with(true);
+
+/// Signalled by the renderer while the panel is off (after `DISPLAY_ON` =
+/// `false`); sleep entry waits for it ([`crate::power::state::wait_for_sleep`]).
+pub static PANEL_OFF: Signal<CriticalSectionRawMutex, ()> = Signal::new();

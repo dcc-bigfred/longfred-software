@@ -155,13 +155,6 @@ async fn main(spawner: Spawner) -> ! {
         storage::task(flash, boot_entropy),
         "storage"
     );
-    if config::power::USE_BATTERY_TEST {
-        longfred_firmware_esp32c6::spawn_or_reset!(
-            spawner,
-            power::battery::task(peripherals.ADC1, peripherals.GPIO4, peripherals.GPIO10),
-            "battery"
-        );
-    }
     longfred_firmware_esp32c6::spawn_or_reset!(
         spawner,
         power::sleep::task(peripherals.LPWR, peripherals.GPIO0),
@@ -172,10 +165,11 @@ async fn main(spawner: Spawner) -> ! {
     info!("board variant: {}", board::active().id);
 
     info!("main: i2c init");
-    let (oled_i2c, expander_i2c) = input::i2c_bus::init(peripherals.I2C0);
+    let i2c_bus = input::i2c_bus::init(peripherals.I2C0);
 
-    longfred_firmware_esp32c6::spawn_or_reset!(spawner, ui::display::task(oled_i2c), "display");
-    board::spawn_inputs(&spawner, expander_i2c, raw_sender);
+    power::spawn(spawner, i2c_bus);
+    ui::display::spawn(spawner, i2c_bus, boot.record.display.rotate_180);
+    input::spawn(spawner, i2c_bus, raw_sender);
 
     longfred_firmware_esp32c6::spawn_or_reset!(spawner, board::variants::bridge_task(), "bridge");
 

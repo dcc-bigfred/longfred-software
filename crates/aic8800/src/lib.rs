@@ -21,6 +21,9 @@
 //! - [`reorder`] — Block-Ack receive reordering; [`rx_path`] — data
 //!   endpoint dispatcher; [`net`] — `embassy-net` driver bridge;
 //! - [`usb_enum`] — enumeration, endpoint choice, mass-storage eject;
+//! - [`runtime`] — state shared by the dongle I/O loops and [`station`]
+//!   (scan, connect, WPA2, rekey, disconnect);
+//! - [`ap`], [`softap`] — Soft-AP (beacon, AP SME, 4-way per client);
 //! - [`wpa_sta`] — WPA2-PSK association (supplicant ↔ dongle messages);
 //! - [`boot`] — files the `LFAB` container must carry.
 
@@ -30,6 +33,9 @@
 // Every fallible helper fails with the transport error or `BootError`.
 #![allow(clippy::missing_errors_doc)]
 
+pub use longfred_80211::{net, reorder, usb_enum};
+
+pub mod ap;
 pub mod boot;
 pub mod data;
 pub mod dbg;
@@ -40,11 +46,11 @@ pub mod ids;
 pub mod link;
 pub mod lmac;
 pub mod msg_ids;
-pub mod net;
-pub mod reorder;
+pub mod runtime;
 pub mod rx_path;
+pub mod softap;
 pub mod sta;
+pub mod station;
 pub mod tables_dc;
-pub mod usb_enum;
 pub mod userconfig;
 pub mod wpa_sta;

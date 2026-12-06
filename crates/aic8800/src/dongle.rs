@@ -23,17 +23,7 @@ pub trait Dongle {
     ) -> Result<usize, Self::Error>;
 }
 
-/// Files of the `LFAB` container (or any other store).
-#[allow(async_fn_in_trait)]
-pub trait FirmwareFiles {
-    type Error: core::fmt::Debug;
-
-    /// Size of `name`, `None` when absent.
-    async fn size(&mut self, name: &str) -> Result<Option<u32>, Self::Error>;
-
-    /// Read `buf.len()` bytes of `name` at `offset`.
-    async fn read(&mut self, name: &str, offset: u32, buf: &mut [u8]) -> Result<(), Self::Error>;
-}
+pub use longfred_80211::files::FirmwareFiles;
 
 /// Bring-up failure.
 #[derive(Debug, PartialEq, Eq)]

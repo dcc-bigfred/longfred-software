@@ -1,8 +1,12 @@
-//! Primitives for WPA2-PSK (IEEE 802.11-2020 §12.7).
+//! Primitives for WPA2-PSK (IEEE 802.11-2020 §12.7): AKM 2 (PRF-SHA1,
+//! HMAC-SHA1 MIC) and AKM 4/6 (KDF-SHA256, AES-128-CMAC MIC).
 
+use aes::Aes128;
+use aes::cipher::{BlockEncrypt, generic_array::GenericArray};
 use aes_kw::KekAes128;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
+use sha2::Sha256;
 
 /// PMK length (PBKDF2 output).
 pub const PMK_LEN: usize = 32;
@@ -16,6 +20,7 @@ pub const TK_LEN: usize = 16;
 pub const MIC_LEN: usize = 16;
 
 type HmacSha1 = Hmac<Sha1>;
+type HmacSha256 = Hmac<Sha256>;
 
 /// Crypto failure (wrong key / corrupt frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +40,83 @@ pub fn pmk_from_passphrase(passphrase: &[u8], ssid: &[u8]) -> [u8; PMK_LEN] {
     let mut pmk = [0u8; PMK_LEN];
     pbkdf2::pbkdf2_hmac::<Sha1>(passphrase, ssid, 4096, &mut pmk);
     pmk
+}
+
+/// [`pmk_from_passphrase`] in steps, so a cooperative executor can keep
+/// running other tasks (thousands of HMACs take seconds on the MCU):
+/// call [`PmkJob::step`] until it returns `true`, then [`PmkJob::pmk`].
+pub struct PmkJob {
+    key: HmacSha1,
+    /// Current output block (1 or 2) and iteration.
+    block: u32,
+    iter: u32,
+    u: [u8; 20],
+    t: [u8; 20],
+    out: [u8; 40],
+}
+
+impl PmkJob {
+    const ITERATIONS: u32 = 4096;
+
+    /// `None` for an empty passphrase (HMAC accepts any key length).
+    #[must_use]
+    pub fn new(passphrase: &[u8], ssid: &[u8]) -> Option<Self> {
+        let key = HmacSha1::new_from_slice(passphrase).ok()?;
+        let mut job = Self {
+            key,
+            block: 1,
+            iter: 0,
+            u: [0; 20],
+            t: [0; 20],
+            out: [0; 40],
+        };
+        job.start_block(ssid);
+        Some(job)
+    }
+
+    fn start_block(&mut self, ssid: &[u8]) {
+        let mut m = self.key.clone();
+        m.update(ssid);
+        m.update(&self.block.to_be_bytes());
+        self.u.copy_from_slice(&m.finalize().into_bytes());
+        self.t = self.u;
+        self.iter = 1;
+    }
+
+    /// Run up to `n` iterations; `true` when the PMK is ready. `ssid` must be
+    /// the same as in [`PmkJob::new`].
+    pub fn step(&mut self, ssid: &[u8], n: u32) -> bool {
+        for _ in 0..n {
+            if self.block > 2 {
+                return true;
+            }
+            if self.iter < Self::ITERATIONS {
+                let mut m = self.key.clone();
+                m.update(&self.u);
+                self.u.copy_from_slice(&m.finalize().into_bytes());
+                for (t, u) in self.t.iter_mut().zip(self.u) {
+                    *t ^= u;
+                }
+                self.iter += 1;
+            } else {
+                let at = (self.block as usize - 1) * 20;
+                self.out[at..at + 20].copy_from_slice(&self.t);
+                self.block += 1;
+                if self.block <= 2 {
+                    self.start_block(ssid);
+                }
+            }
+        }
+        self.block > 2
+    }
+
+    /// The PMK (valid after [`PmkJob::step`] returned `true`).
+    #[must_use]
+    pub fn pmk(&self) -> [u8; PMK_LEN] {
+        let mut p = [0u8; PMK_LEN];
+        p.copy_from_slice(&self.out[..PMK_LEN]);
+        p
+    }
 }
 
 /// PRF-n with HMAC-SHA1 (§12.7.1.2): `HMAC(K, label || 0 || data || i)`.
@@ -68,6 +150,92 @@ pub fn mic_hmac_sha1(kck: &[u8], frame: &[u8]) -> [u8; MIC_LEN] {
         mic.copy_from_slice(&full[..MIC_LEN]);
     }
     mic
+}
+
+/// KDF-Hash-Length with HMAC-SHA256 (§12.7.1.7.2):
+/// `HMAC(K, i || label || context || Length)`, `i` from 1, both 16-bit LE,
+/// `Length` = `out.len()` in bits.
+pub fn kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+    let bits = u16::try_from(out.len() * 8).unwrap_or(u16::MAX);
+    let mut i: u16 = 1;
+    let mut pos = 0;
+    while pos < out.len() {
+        let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
+            return;
+        };
+        mac.update(&i.to_le_bytes());
+        mac.update(label);
+        mac.update(context);
+        mac.update(&bits.to_le_bytes());
+        let block = mac.finalize().into_bytes();
+        let n = (out.len() - pos).min(block.len());
+        out[pos..pos + n].copy_from_slice(&block[..n]);
+        pos += n;
+        i = i.wrapping_add(1);
+    }
+}
+
+fn dbl(b: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut carry = 0u8;
+    for i in (0..16).rev() {
+        out[i] = (b[i] << 1) | carry;
+        carry = b[i] >> 7;
+    }
+    if carry != 0 {
+        out[15] ^= 0x87;
+    }
+    out
+}
+
+/// AES-128-CMAC (RFC 4493).
+#[must_use]
+pub fn aes_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
+    let aes = <Aes128 as aes::cipher::KeyInit>::new(GenericArray::from_slice(key));
+    let enc = |b: &[u8; 16]| -> [u8; 16] {
+        let mut blk = GenericArray::clone_from_slice(b);
+        aes.encrypt_block(&mut blk);
+        blk.into()
+    };
+    let l = enc(&[0; 16]);
+    let k1 = dbl(&l);
+    let k2 = dbl(&k1);
+    let n = msg.len().div_ceil(16).max(1);
+    let mut x = [0u8; 16];
+    for (i, chunk) in msg.chunks(16).enumerate().take(n - 1) {
+        let _ = i;
+        for (xb, mb) in x.iter_mut().zip(chunk) {
+            *xb ^= mb;
+        }
+        x = enc(&x);
+    }
+    let last = &msg[(n - 1) * 16..];
+    let mut m = [0u8; 16];
+    if last.len() == 16 {
+        for j in 0..16 {
+            m[j] = last[j] ^ k1[j];
+        }
+    } else {
+        m[..last.len()].copy_from_slice(last);
+        m[last.len()] = 0x80;
+        for j in 0..16 {
+            m[j] ^= k2[j];
+        }
+    }
+    for j in 0..16 {
+        x[j] ^= m[j];
+    }
+    enc(&x)
+}
+
+/// EAPOL-Key MIC for key descriptor version 3 (AKM 4, 6): AES-128-CMAC.
+#[must_use]
+pub fn mic_cmac(kck: &[u8], frame: &[u8]) -> [u8; MIC_LEN] {
+    let mut k = [0u8; 16];
+    if kck.len() == 16 {
+        k.copy_from_slice(kck);
+    }
+    aes_cmac(&k, frame)
 }
 
 /// AES key wrap (RFC 3394) of `data` (multiple of 8 bytes) into `out`
@@ -118,6 +286,19 @@ pub fn derive_ptk(
     anonce: &[u8; 32],
     snonce: &[u8; 32],
 ) -> Ptk {
+    derive_ptk_with(pmk, aa, spa, anonce, snonce, false)
+}
+
+/// As [`derive_ptk`]; `sha256` = KDF-SHA256-384 (AKM 00-0F-AC:6, §12.7.1.7.2).
+#[must_use]
+pub fn derive_ptk_with(
+    pmk: &[u8; PMK_LEN],
+    aa: &[u8; 6],
+    spa: &[u8; 6],
+    anonce: &[u8; 32],
+    snonce: &[u8; 32],
+    sha256: bool,
+) -> Ptk {
     let mut data = [0u8; 6 + 6 + 32 + 32];
     let (a1, a2) = if aa <= spa { (aa, spa) } else { (spa, aa) };
     let (n1, n2) = if anonce <= snonce {
@@ -130,7 +311,11 @@ pub fn derive_ptk(
     data[12..44].copy_from_slice(n1);
     data[44..].copy_from_slice(n2);
     let mut out = [0u8; KCK_LEN + KEK_LEN + TK_LEN];
-    prf_sha1(pmk, b"Pairwise key expansion", &data, &mut out);
+    if sha256 {
+        kdf_sha256(pmk, b"Pairwise key expansion", &data, &mut out);
+    } else {
+        prf_sha1(pmk, b"Pairwise key expansion", &data, &mut out);
+    }
     let mut ptk = Ptk {
         kck: [0; KCK_LEN],
         kek: [0; KEK_LEN],
@@ -154,6 +339,54 @@ mod tests {
             .collect()
     }
 
+    /// RFC 4493 §4 test vectors.
+    #[test]
+    fn aes_cmac_rfc4493() {
+        let k: [u8; 16] = hex("2b7e151628aed2a6abf7158809cf4f3c")
+            .try_into()
+            .unwrap_or([0; 16]);
+        let m = hex(
+            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51\
+             30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+        );
+        assert_eq!(
+            aes_cmac(&k, &[]).to_vec(),
+            hex("bb1d6929e95937287fa37d129b756746")
+        );
+        assert_eq!(
+            aes_cmac(&k, &m[..16]).to_vec(),
+            hex("070a16b46b4d4144f79bdd9dd04a287c")
+        );
+        assert_eq!(
+            aes_cmac(&k, &m[..40]).to_vec(),
+            hex("dfa66747de9ae63030ca32611497c827")
+        );
+        assert_eq!(
+            aes_cmac(&k, &m).to_vec(),
+            hex("51f0bebf7e3b9d92fc49741779363cfe")
+        );
+    }
+
+    /// KDF-SHA256-384 against an independent computation (Python `hmac`).
+    #[test]
+    fn ptk_kdf_sha256() {
+        let ptk = derive_ptk_with(
+            &[0x0F; 32],
+            &[2, 0, 0, 0, 0, 1],
+            &[2, 0, 0, 0, 0, 2],
+            &[0x22; 32],
+            &[0x11; 32],
+            true,
+        );
+        let want = hex(
+            "b3bbb862abf865bd3c7595339e3fc60b3c13d8c545bc6b7e35521f6ac838384a\
+             d4780caf38329dca56c375d2933d116f",
+        );
+        assert_eq!(ptk.kck.to_vec(), want[..16].to_vec());
+        assert_eq!(ptk.kek.to_vec(), want[16..32].to_vec());
+        assert_eq!(ptk.tk.to_vec(), want[32..].to_vec());
+    }
+
     /// IEEE 802.11 Annex J.4.2 (PSK mapping) test vectors.
     #[test]
     fn pmk_vectors() {
@@ -168,6 +401,22 @@ mod tests {
     }
 
     /// IEEE 802.11 Annex J.3 PRF test vector (HMAC-SHA1, "prefix", "Hi There").
+    #[test]
+    fn incremental_pmk_matches() {
+        for (pw, ssid) in [
+            (&b"password"[..], &b"IEEE"[..]),
+            (b"ThisIsAPassword", b"ThisIsASSID"),
+        ] {
+            let mut job = PmkJob::new(pw, ssid).unwrap_or_else(|| unreachable!());
+            let mut steps = 0;
+            while !job.step(ssid, 100) {
+                steps += 1;
+            }
+            assert!(steps > 70, "really incremental");
+            assert_eq!(job.pmk(), pmk_from_passphrase(pw, ssid));
+        }
+    }
+
     #[test]
     fn prf_vector() {
         let key = [0x0b; 20];

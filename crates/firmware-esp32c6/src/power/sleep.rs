@@ -12,8 +12,12 @@ pub async fn task(
     mut wake_gpio: esp_hal::peripherals::GPIO0<'static>,
 ) {
     loop {
+        // Shows the sleep screen and switches the panel off (plan v1a D48).
         let _reason = crate::power::state::wait_for_sleep().await;
 
+        // `Ext1WakeupSource` only holds the pad: the RTC pull-up keeps the
+        // wake line high in sleep (LongFred v1a has no external pull-up).
+        wake_gpio.rtcio_pullup(true);
         let pin_slot: (&mut dyn RtcPinWithResistors, WakeupLevel) =
             (&mut wake_gpio, WakeupLevel::Low);
         let mut pins = [pin_slot];

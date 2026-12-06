@@ -14,6 +14,7 @@
 //!
 //! All writes are read-modify-write: bits not named here keep their value.
 
+use crate::brief::Brief;
 use embedded_hal_async::i2c::I2c;
 
 /// 7-bit I²C address.
@@ -409,18 +410,49 @@ const STATUS_POLL: embassy_time::Duration = embassy_time::Duration::from_secs(1)
 /// Read-back period of the critical fields.
 const VERIFY_EVERY: u32 = 30;
 
-/// Charger task body. `input_limit_ma` is asked every second (USB-C CC
-/// detection); a change re-applies the contract.
-pub async fn run<I: I2c>(
-    mut i2c: I,
-    pack_mah: u16,
-    charge_c: f32,
-    mut input_limit_ma: impl FnMut() -> u16,
-) -> ! {
+/// Input current limit chosen from the USB-C CC lines ([`on_cc_sample`]),
+/// applied by [`run`].
+pub static INPUT_LIMIT_MA: core::sync::atomic::AtomicU16 =
+    core::sync::atomic::AtomicU16::new(IINDPM_DEFAULT_MA);
+
+/// Feed one CC1 / CC2 measurement (mV at the pin, Rd 5.1 kΩ): updates
+/// [`INPUT_LIMIT_MA`]; the charger follows within its 1 s poll.
+pub fn on_cc_sample(cc1_mv: u16, cc2_mv: u16) {
+    CC_ATTACHED.store(
+        cc1_mv.max(cc2_mv) >= CC_ATTACH_MV,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    let limit = iindpm_for(cc_advert(cc1_mv, cc2_mv));
+    if INPUT_LIMIT_MA.swap(limit, core::sync::atomic::Ordering::Relaxed) != limit {
+        log::info!("power: CC {cc1_mv}/{cc2_mv} mV → input limit {limit} mA");
+    }
+}
+
+/// Lowest CC voltage (mV, Rd 5.1 kΩ) that means a source is attached: the
+/// default-USB band starts at 250 mV, an open line reads ~0.
+pub const CC_ATTACH_MV: u16 = 200;
+
+/// A USB-C source pulls CC up (last [`on_cc_sample`]).
+static CC_ATTACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// USB power present according to the charger (`VBUS_STAT`) or the CC lines.
+/// The CC lines answer before the first charger status and when the charger
+/// does not report power good (no cell, I²C error).
+#[must_use]
+pub fn usb_present() -> bool {
+    CC_ATTACHED.load(core::sync::atomic::Ordering::Relaxed)
+        || CHARGER.try_get().flatten().is_some_and(|s| s.usb_present())
+}
+
+/// Charger task body. [`INPUT_LIMIT_MA`] is read every second; a change
+/// re-applies the contract.
+pub async fn run<I: I2c>(mut i2c: I, pack_mah: u16, charge_c: f32) -> ! {
     let mut applied: Option<u16> = None;
     let mut ticks: u32 = 0;
     loop {
-        let limit = input_limit_ma().min(IINDPM_MAX_MA);
+        let limit = INPUT_LIMIT_MA
+            .load(core::sync::atomic::Ordering::Relaxed)
+            .min(IINDPM_MAX_MA);
         if applied != Some(limit) {
             match apply(&mut i2c, pack_mah, charge_c, limit).await {
                 Ok(()) => {
@@ -432,7 +464,7 @@ pub async fn run<I: I2c>(
                 }
                 Err(e) => {
                     crate::domain::disturbance::report();
-                    log::error!("charger: contract failed: {e:?}");
+                    log::error!("charger: contract failed: {e:?}", e = Brief(&e));
                     applied = None;
                 }
             }
@@ -447,7 +479,7 @@ pub async fn run<I: I2c>(
             }
             Err(e) => {
                 crate::domain::disturbance::report();
-                log::warn!("charger: status read failed: {e:?}");
+                log::warn!("charger: status read failed: {e:?}", e = Brief(&e));
                 applied = None;
             }
         }
@@ -455,7 +487,10 @@ pub async fn run<I: I2c>(
         if ticks.is_multiple_of(VERIFY_EVERY) && applied.is_some() {
             let c = contract(pack_mah, charge_c, limit);
             if let Err(e) = verify(&mut i2c, &c).await {
-                log::warn!("charger: read-back mismatch {e:?}, re-applying");
+                log::warn!(
+                    "charger: read-back mismatch {e:?}, re-applying",
+                    e = Brief(&e)
+                );
                 applied = None;
             }
         }

@@ -5,14 +5,13 @@
 //! R7 442 k / R8 160 k; `/CC1_ADC` `PIO0_15` (`ADC0_2`), `/CC2_ADC` `PIO1_8`
 //! (`ADC0_4`) without a divider.
 
-use core::sync::atomic::{AtomicU16, Ordering};
-
 use embassy_nxp::Peri;
 use embassy_nxp::adc::{Adc, Averaging, Config, Resolution};
 use embassy_nxp::peripherals::{PIO0_15, PIO0_31, PIO1_8};
 use embassy_time::{Duration, Timer};
-use longfred_app::power::charger::{CHARGER, IINDPM_DEFAULT_MA, cc_advert, iindpm_for};
-use longfred_app::power::state::{BatteryCurve, report_sample};
+use longfred_app::power::charger::on_cc_sample;
+use longfred_app::power::source::{ChargerLipo, PowerSource};
+use longfred_app::power::state::report_sample;
 use longfred_app::power::wifi_gate::{WIFI_POWER_OK, WifiBatteryGate};
 
 /// ADC full scale in mV (VREFP).
@@ -25,9 +24,6 @@ const CC_PERIOD: Duration = Duration::from_secs(1);
 const BATTERY_EVERY: u32 = 10;
 /// Gap between the confirmation samples of a low reading (§6.6).
 const CONFIRM_GAP: Duration = Duration::from_millis(300);
-
-/// Input current limit chosen from CC, read by the charger task.
-pub static INPUT_LIMIT_MA: AtomicU16 = AtomicU16::new(IINDPM_DEFAULT_MA);
 
 /// mV at the ADC pin per count.
 #[must_use]
@@ -90,11 +86,8 @@ pub async fn run(
     loop {
         let cc1 = to_mv(adc.read(&mut pins.cc1).await);
         let cc2 = to_mv(adc.read(&mut pins.cc2).await);
-        let limit = iindpm_for(cc_advert(cc1, cc2));
-        if INPUT_LIMIT_MA.swap(limit, Ordering::Relaxed) != limit {
-            log::info!("power: CC {cc1}/{cc2} mV → input limit {limit} mA");
-        }
-        let charging = CHARGER.try_get().flatten().is_some_and(|s| s.usb_present());
+        on_cc_sample(cc1, cc2);
+        let charging = ChargerLipo.charging();
         // On Wi-Fi the dongle may be loading the cell: check it every second
         // (§6.6); otherwise every `BATTERY_EVERY` ticks for the UI only.
         let on_wifi = !longfred_app::link::current().is_loconet();
@@ -102,7 +95,7 @@ pub async fn run(
         if on_wifi || ui_sample {
             let raw = adc.read(&mut pins.vbat).await;
             if ui_sample {
-                report_sample(raw, factor, BatteryCurve::LIPO_V1B, charging).await;
+                report_sample(raw, factor, ChargerLipo::CURVE, charging).await;
             }
             let mv = cell_mv(raw, factor);
             if on_wifi {

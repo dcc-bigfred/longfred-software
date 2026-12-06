@@ -1,0 +1,27 @@
+[package]
+name = "longfred-80211"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "IEEE 802.11 pieces shared by the LongFred Wi-Fi dongle drivers (frames, data conversion, reorder, embassy-net bridge), no_std, no alloc."
+
+[lints]
+workspace = true
+
+[features]
+# Release images: `brief::Brief` prints only the variant of an error.
+brief-log = []
+
+[dependencies]
+embassy-futures = "0.1"
+heapless = "0.9"
+embassy-net-driver = "0.2"
+embassy-sync = "0.8"
+embassy-time = "0.5.0"
+log = "0.4"
+longfred-wpa = { path = "../wpa" }
+
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+embassy-time = { version = "0.5.0", features = ["std", "generic-queue-8"] }

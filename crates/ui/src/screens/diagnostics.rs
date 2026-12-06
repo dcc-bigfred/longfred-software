@@ -181,7 +181,11 @@ fn draw_diagnostics(g: &mut crate::view::GridView, page: usize, cx: &ScreenCtx<'
                 let _ = lines.push(l);
             }
             let mut l = Line::new();
-            let _ = write!(l, "factor {:.1}", cx.env.battery_factor);
+            let _ = write!(
+                l,
+                "factor {}",
+                longfred_proto::fmt::Fixed::new(cx.env.battery_factor, 1)
+            );
             let _ = lines.push(l);
             let mut l = Line::new();
             let _ = l.push_str("3.2-4.2 V");

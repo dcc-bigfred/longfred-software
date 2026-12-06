@@ -13,6 +13,7 @@ pub mod caps;
 pub mod catalog;
 pub mod command;
 pub mod events;
+pub mod fmt;
 pub mod image;
 pub mod input_map;
 pub mod loconet;

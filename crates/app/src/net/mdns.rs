@@ -1,5 +1,6 @@
 //! Discovery of WiThrottle and Z21 command stations via mDNS.
 
+use crate::brief::Brief;
 use embassy_futures::select::{Either, select};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpAddress, IpEndpoint, Stack};
@@ -78,7 +79,7 @@ pub async fn discover(stack: Stack<'static>) -> heapless::Vec<WitServer, MAX_SER
         MDNS_MULTICAST_V4[3],
     );
     if let Err(e) = stack.join_multicast_group(group) {
-        warn!("mdns join multicast failed: {:?}", e);
+        warn!("mdns join multicast failed: {:?}", Brief(&e));
     }
     if sock.bind(MDNS_PORT).is_err() {
         warn!("mdns bind 5353 failed");

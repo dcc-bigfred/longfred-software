@@ -12,3 +12,7 @@
 *.log
 .DS_Store
 .idea/
+
+# local build outputs and scratch
+/dist/
+/tmp/

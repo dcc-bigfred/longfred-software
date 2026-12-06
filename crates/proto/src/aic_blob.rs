@@ -1,11 +1,15 @@
-//! `LFAB` container with the AIC8800 Wi-Fi module firmware files (plan v1b
-//! §9.3, D13). Built by `tools/webserial/index.html` (`buildContainer`),
+//! `LFAB` container with the Wi-Fi module firmware files (plan v1b §9.3,
+//! §9.6, §9.7, D13, D31, D34): AIC8800 patches/tables and/or `rtw8821a_fw.bin` for
+//! RTL8811AU/8821AU. Drivers look files up by name, so one container may
+//! carry the files of both chips (`chip` = 4). Built by `tools/webserial/index.html` (`buildContainer`),
 //! stored in U2 by `longfred_app::usbcfg::blob`, read by the dongle driver.
 //!
 //! ```text
 //! 0   "LFAB"
 //! 4   version u8 = 1
-//! 5   chip u8 (0 = AIC8800DC, 1 = AIC8800DW, 2 = AIC8800D80)
+//! 5   chip u8 (0 = AIC8800DC, 1 = AIC8800DW, 2 = AIC8800D80,
+//!             3 = RTL8811AU/8821AU, 4 = files for several chips,
+//!             5 = RTL8852BU/8832BU)
 //! 6   count u16
 //! 8   count × entry (48 B):
 //!       name[32] ASCII, NUL-padded
@@ -33,6 +37,12 @@ pub enum Chip {
     Dc,
     Dw,
     D80,
+    /// RTL8811AU / RTL8821AU (`rtw8821a_fw.bin`).
+    Rtl8821a,
+    /// Files for several chips (e.g. AIC8800DW and RTL8811AU).
+    Multi,
+    /// RTL8852BU / RTL8832BU (`rtw8852b_fw_ce_cv*.bin`, tables).
+    Rtl8852b,
 }
 
 impl Chip {
@@ -42,6 +52,9 @@ impl Chip {
             0 => Some(Self::Dc),
             1 => Some(Self::Dw),
             2 => Some(Self::D80),
+            3 => Some(Self::Rtl8821a),
+            4 => Some(Self::Multi),
+            5 => Some(Self::Rtl8852b),
             _ => None,
         }
     }
@@ -263,6 +276,27 @@ mod tests {
         assert_eq!(
             parse_all(b"XXXX\x01\x00\x01\x00").err(),
             Some(BlobError::Magic)
+        );
+    }
+
+    #[test]
+    fn rtl_and_multi_chips() {
+        let fw = [0x5Au8; 64];
+        let (h, e) = parse_all(&build(3, &[("rtw8821a_fw.bin", &fw)])).expect("valid");
+        assert_eq!((h.chip, e[0].name()), (Chip::Rtl8821a, "rtw8821a_fw.bin"));
+        let blob = build(
+            4,
+            &[
+                ("fmacfw_patch_8800dc_u02.bin", &fw),
+                ("rtw8821a_fw.bin", &fw),
+            ],
+        );
+        assert_eq!(parse_all(&blob).expect("valid").0.chip, Chip::Multi);
+        let (h, _) = parse_all(&build(5, &[("rtw8852b_fw_ce_cv1.bin", &fw)])).expect("valid");
+        assert_eq!(h.chip, Chip::Rtl8852b);
+        assert_eq!(
+            parse_all(&build(6, &[("a.bin", &fw)])).err(),
+            Some(BlobError::Chip)
         );
     }
 

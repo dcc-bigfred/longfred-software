@@ -61,11 +61,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          for variant in longfred-v1 markwtech-v1-1; do
+          for variant in longfred-v1a-rev1 longfred-v1a-rev1-aaa longfred-v1a-rev2 longfred-v1a-rev2-aaa markwtech-v1-1; do
             gh run download "${{ steps.ci.outputs.run_id }}" \
               --name "firmware-${variant}" \
               --dir "release-assets/${variant}"
+            # one checksum file per variant (same asset name would clobber)
+            mv "release-assets/${variant}/SHA256SUMS" "release-assets/${variant}/SHA256SUMS-${variant}"
           done
+          # LongFred v1b: three images (AIC8800, RTL8811AU, RTL8852BU + its
+          # driver overlay), bootloader, RTL8852BU tables (plan v1b D33 / D36)
+          gh run download "${{ steps.ci.outputs.run_id }}" \
+            --name "firmware-longfred-v1b" \
+            --dir "release-assets/longfred-v1b"
+          test -f release-assets/longfred-v1b/longfred-v1b-ax.ovl
 
       - name: Create release if missing
         env:
@@ -87,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          mapfile -d '' FILES < <(find release-assets -type f \( -name '*.elf' -o -name '*.bin' -o -name 'SHA256SUMS' \) -print0)
+          mapfile -d '' FILES < <(find release-assets -type f \( -name '*.elf' -o -name '*.bin' -o -name '*.ovl' -o -name 'SHA256SUMS-*' \) -print0)
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "No release assets found"
             exit 1

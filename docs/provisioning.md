@@ -8,7 +8,7 @@ On OLED variants, **Stop during the 2 s boot splash** also enters programming mo
 
 | Variant | Chord (hold 8 s) | Boot splash Stop | Auto if no Wi‑Fi creds |
 |---------|------------------|------------------|------------------------|
-| longfred-v1 | Shift1 + Back (Back maps to Stop) | yes | no |
+| longfred-v1a | Shift1 + Back (Back maps to Stop) | yes | no |
 | markwtech-v1.1 | `*` + Stop | yes | no |
 
 Firmware sets `programming_mode` in NVS and soft-resets (except auto-pair at boot, which skips STA bring-up).
@@ -77,7 +77,7 @@ On STA this page is served only while Firmware update HTTP is enabled. `PUT` set
 
 ### `GET /api/v1/settings`
 
-Returns device info (including `device.variant` and `firmware.version`), Wi‑Fi SSIDs plus the last-used `wifi.password`, BigFred login and PIN (`bigfred.pin`, `pin_set` remains for compatibility), roster, roster mode.
+Returns device info (including `device.variant` and `firmware.version`), Wi‑Fi SSIDs plus the last-used `wifi.password`, BigFred login and PIN (`bigfred.pin`, `pin_set` remains for compatibility), roster, roster mode, `display_rotate_180` (panel mounted upside down).
 
 ### `PUT /api/v1/settings`
 
@@ -88,11 +88,13 @@ Soft-AP only. Partial JSON body:
   "wifi": { "ssid": "layout", "password": "secret" },
   "bigfred": { "login": "user", "pin": "1234" },
   "rosterMode": "static",
-  "roster": [{ "addr": "3", "name": "SHUNT" }]
+  "roster": [{ "addr": "3", "name": "SHUNT" }],
+  "display_rotate_180": true
 }
 ```
 
-All top-level fields optional. Persisted to NVS.
+All top-level fields optional. Persisted to NVS. `display_rotate_180` takes
+effect after the next restart.
 
 > **Note:** the server requires a `Content-Length` header and does **not**
 > support `Transfer-Encoding: chunked`. Settings bodies are limited to 1536 bytes
@@ -120,7 +122,10 @@ mode, and it can:
 
 - read and change the same settings as `GET` / `PUT /api/v1/settings`;
 - generate a new Soft-AP password and set the display rotation;
-- upload the firmware of the USB Wi-Fi module (AIC8800), checked with SHA-256 before it is accepted;
+- upload the firmware of the USB Wi-Fi module (AIC8800, RTL8811AU, RTL8852BU), checked with SHA-256 before it is accepted;
+- upload the driver overlay of the `longfred-v1b-ax` image (`longfred-v1b-ax.ovl`, needed after
+  flashing that image over ISP or SWD; `BlobBegin` with `chip` 0x40, stored in a U2 slot that the
+  running image does not use);
 - restart the handset into the NXP ROM bootloader for a firmware update (`blhost` / SPSDK).
 
 Wire format: `crates/proto/src/webserial.rs` (COBS frames with a CRC-16; a request/response pair per

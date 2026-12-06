@@ -5,7 +5,7 @@
 //! 9..17 replay, 17..49 nonce, 49..65 IV, 65..73 RSC, 73..81 reserved,
 //! 81..97 MIC, 97..99 key data len, 99.. key data`.
 
-use crate::crypto::{MIC_LEN, mic_hmac_sha1};
+use crate::crypto::{MIC_LEN, mic_cmac, mic_hmac_sha1};
 
 /// 802.1X version used when sending (802.1X-2004).
 pub const EAPOL_VERSION: u8 = 2;
@@ -22,6 +22,8 @@ const KEY_DATA_OFFSET: usize = 99;
 pub mod info {
     /// Descriptor version 2: HMAC-SHA1 MIC, AES key wrap.
     pub const VER_HMAC_SHA1_AES: u16 = 0x0002;
+    /// Descriptor version 3: AES-128-CMAC MIC, AES key wrap (AKM 4, 6).
+    pub const VER_AES_CMAC: u16 = 0x0003;
     /// Descriptor version field.
     pub const VER_MASK: u16 = 0x0007;
     /// Key type: pairwise (else group).
@@ -43,7 +45,7 @@ pub mod info {
 }
 
 /// Largest frame handled (key data up to 128 bytes is plenty for RSNE + GTK).
-pub const MAX_FRAME: usize = KEY_DATA_OFFSET + 160;
+pub const MAX_FRAME: usize = KEY_DATA_OFFSET + 320;
 /// Frame buffer.
 pub type Frame = heapless::Vec<u8, MAX_FRAME>;
 
@@ -124,13 +126,24 @@ pub fn build(
     Some(())
 }
 
+/// MIC by the descriptor version in the frame's key information (the caller
+/// checks the version against the negotiated AKM): HMAC-SHA1 for version 2,
+/// AES-CMAC for 3 and for the AKM-defined 0 of SAE / FT-SAE.
+fn mic_for(frame: &[u8], kck: &[u8]) -> [u8; MIC_LEN] {
+    if u16::from_be_bytes([frame[5], frame[6]]) & info::VER_MASK == info::VER_HMAC_SHA1_AES {
+        mic_hmac_sha1(kck, frame)
+    } else {
+        mic_cmac(kck, frame)
+    }
+}
+
 /// Compute and insert the MIC (frame built with a zero MIC).
 pub fn sign(frame: &mut [u8], kck: &[u8]) {
     if frame.len() < KEY_DATA_OFFSET {
         return;
     }
     frame[MIC_OFFSET..MIC_OFFSET + MIC_LEN].fill(0);
-    let mic = mic_hmac_sha1(kck, frame);
+    let mic = mic_for(frame, kck);
     frame[MIC_OFFSET..MIC_OFFSET + MIC_LEN].copy_from_slice(&mic);
 }
 
@@ -147,7 +160,7 @@ pub fn verify(frame: &[u8], kck: &[u8]) -> bool {
     let mut copy = [0u8; MAX_FRAME];
     copy[..len].copy_from_slice(&frame[..len]);
     copy[MIC_OFFSET..MIC_OFFSET + MIC_LEN].fill(0);
-    let expected = mic_hmac_sha1(kck, &copy[..len]);
+    let expected = mic_for(&copy[..len], kck);
     let got = &frame[MIC_OFFSET..MIC_OFFSET + MIC_LEN];
     expected
         .iter()

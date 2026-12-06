@@ -1,0 +1,26 @@
+[package]
+name = "longfred-rtl8852b"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+# Port of Linux rtw89 (`rtw89_8852bu`), SPDX GPL-2.0 OR BSD-3-Clause (plan v1b D32).
+license.workspace = true
+description = "RTL8852BU/RTL8832BU USB Wi-Fi 6 driver (SoftMAC, host SME) for LongFred v1b, no_std, no alloc."
+
+[lints]
+workspace = true
+
+[dependencies]
+longfred-80211 = { path = "../ieee80211" }
+heapless = "0.9"
+embassy-sync = "0.8"
+embassy-time = "0.5.0"
+embassy-futures = "0.1"
+log = "0.4"
+
+[dev-dependencies]
+embassy-futures = "0.1"
+embassy-time = { version = "0.5.0", features = ["std", "generic-queue-8"] }
+critical-section = { version = "1.2", features = ["std"] }
+embassy-net-driver = "0.2"
+longfred-wpa = { path = "../wpa" }

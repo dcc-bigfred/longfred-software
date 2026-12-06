@@ -35,6 +35,15 @@ pub const WAKE_PIN: Gpio = ENCODER_BUTTON;
 
 /// Onboard VBAT sense divider on GPIO 4 (`ADC1_CH4`). Not broken out.
 pub const BATTERY_ADC: Gpio = 4;
+/// [`BATTERY_ADC`] as the ADC channel type.
+pub type BatteryAdcPin = esp_hal::peripherals::GPIO4<'static>;
+
+/// SSD1309 module with its own settings (the `ssd1306` crate bytes).
+pub const PANEL_PROFILE: longfred_app::ui::panel::PanelProfile =
+    longfred_app::ui::panel::PanelProfile::Classic;
+
+/// `wifi-tx-limit`: the esp-radio maximum, 20 dBm (unit 0.25 dBm).
+pub const WIFI_MAX_TX_POWER: i8 = 80;
 
 /// Onboard VBUS sense (USB present). Not on the header.
 pub const VBUS_PIN: Gpio = 10;

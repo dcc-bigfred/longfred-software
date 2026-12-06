@@ -1,15 +1,21 @@
-//! 4-way and group-key handshakes for WPA2-PSK + CCMP (§12.7.6, §12.7.7).
+//! 4-way and group-key handshakes for WPA2-PSK + CCMP (§12.7.6, §12.7.7):
+//! AKM 00-0F-AC:2, 00-0F-AC:6 (PSK-SHA256) and 00-0F-AC:4 (FT-PSK initial
+//! mobility domain association), with PMF (IGTK) when both
+//! sides advertise MFPC. The AKM comes from the own RSN element.
 
-use crate::crypto::{CryptoError, PMK_LEN, Ptk, TK_LEN, aes_unwrap, aes_wrap, derive_ptk};
+use crate::crypto::{CryptoError, PMK_LEN, Ptk, TK_LEN, aes_unwrap, aes_wrap, derive_ptk_with};
 use crate::eapol::{self, Frame, info};
-use crate::rsn::{Gtk, find_gtk, find_rsne, pad_key_data, push_gtk_kde};
+use crate::ft;
+use crate::rsn::{
+    self as rsn, Akm, Gtk, Igtk, RsnInfo, find_gtk, find_igtk, find_rsne, pad_key_data,
+    push_gtk_kde, push_igtk_kde,
+};
 
 /// Key data buffer (RSNE + GTK KDE, padded).
-type KeyData = heapless::Vec<u8, 128>;
+type KeyData = heapless::Vec<u8, 288>;
 /// RSN element buffer.
 pub type Rsne = heapless::Vec<u8, 64>;
 
-const VER: u16 = info::VER_HMAC_SHA1_AES;
 const ZERO_NONCE: [u8; 32] = [0; 32];
 
 /// Handshake failure. The caller drops the association on anything but
@@ -26,6 +32,8 @@ pub enum HandshakeError {
     Decrypt,
     /// Message 3 / group message 1 without a GTK.
     NoGtk,
+    /// PMF negotiated but message 3 carries no IGTK.
+    NoIgtk,
     /// RSNE differs from the advertised one (downgrade attempt).
     RsneMismatch,
     /// Message out of order for the current state.
@@ -54,16 +62,23 @@ pub enum SuppEvent {
         tk: [u8; TK_LEN],
         /// Group key.
         gtk: Gtk,
+        /// Integrity group key (PMF).
+        igtk: Option<Igtk>,
     },
-    /// Send `out` (group message 2), then install the new GTK.
-    GroupRekey(Gtk),
+    /// Send `out` (group message 2), then install the new GTK (and IGTK).
+    GroupRekey {
+        /// New group key.
+        gtk: Gtk,
+        /// New integrity group key (PMF).
+        igtk: Option<Igtk>,
+    },
 }
 
 fn unwrap_key_data(kek: &[u8; 16], data: &[u8]) -> Result<KeyData, HandshakeError> {
     if data.len() < 24 || !data.len().is_multiple_of(8) {
         return Err(HandshakeError::Decrypt);
     }
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; 288];
     let n = data.len() - 8;
     let out = buf.get_mut(..n).ok_or(HandshakeError::Buffer)?;
     aes_unwrap(kek, data, out)?;
@@ -81,10 +96,39 @@ pub struct Supplicant {
     own_rsne: Rsne,
     /// RSNE from the AP's beacon / probe response (checked against message 3).
     ap_rsne: Option<Rsne>,
+    /// RSNXE of the association request (to message 2) and the AP's from
+    /// its beacon (checked in message 3); SAE H2E.
+    rsnxe: Option<(heapless::Vec<u8, 8>, heapless::Vec<u8, 16>)>,
     snonce: [u8; 32],
     anonce: Option<[u8; 32]>,
     ptk: Option<Ptk>,
     last_replay: Option<u64>,
+    akm: Akm,
+    /// Own MFPC (PMF negotiated when the AP has it too).
+    mfpc: bool,
+    /// FT initial mobility domain association (802.11r).
+    ft: Option<FtInit>,
+}
+
+/// FT state of the 4-way handshake: PMK-R1 for the AP, the MDE and FTE of
+/// the association response (sent back in message 2).
+#[derive(Clone)]
+struct FtInit {
+    r0: ft::R0,
+    pmk_r1: [u8; 32],
+    r1_name: [u8; 16],
+    ies: heapless::Vec<u8, 192>,
+}
+
+/// AKM and MFPC of an RSN element (PSK when unparsable).
+fn akm_of(rsne: &[u8]) -> (Akm, bool) {
+    let r = RsnInfo::parse(rsne).unwrap_or_default();
+    let akm = r
+        .akms
+        .first()
+        .and_then(|&s| Akm::from_suite(s))
+        .unwrap_or(Akm::Psk);
+    (akm, r.mfpc())
 }
 
 impl Supplicant {
@@ -99,16 +143,81 @@ impl Supplicant {
     ) -> Self {
         let mut rsne = Rsne::new();
         let _ = rsne.extend_from_slice(own_rsne);
+        let (akm, mfpc) = akm_of(own_rsne);
         Self {
             pmk,
             aa,
             spa,
             own_rsne: rsne,
             ap_rsne: None,
+            rsnxe: None,
             snonce,
             anonce: None,
             ptk: None,
             last_replay: None,
+            akm,
+            mfpc,
+            ft: None,
+        }
+    }
+
+    /// FT initial mobility domain association: `mde` and `fte` (elements
+    /// with headers) from the association response, `ssid` of the network.
+    /// Call before message 1.
+    ///
+    /// # Errors
+    /// [`HandshakeError::Malformed`] when the FTE lacks R0KH-ID / R1KH-ID.
+    pub fn set_ft(&mut self, ssid: &[u8], mde: &[u8], fte: &[u8]) -> Result<(), HandshakeError> {
+        let (mdid, _) = ft::parse_mde(mde).ok_or(HandshakeError::Malformed)?;
+        let f = ft::parse_fte(fte).ok_or(HandshakeError::Malformed)?;
+        let (r0kh, r1kh) = f.r0kh.zip(f.r1kh).ok_or(HandshakeError::Malformed)?;
+        let r0 =
+            ft::R0::derive(&self.pmk, ssid, mdid, r0kh, self.spa).ok_or(HandshakeError::Buffer)?;
+        let (pmk_r1, r1_name) = ft::pmk_r1(&r0.pmk_r0, &r0.r0_name, r1kh, self.spa);
+        let mut ies = heapless::Vec::new();
+        ies.extend_from_slice(mde)
+            .map_err(|_| HandshakeError::Buffer)?;
+        ies.extend_from_slice(fte)
+            .map_err(|_| HandshakeError::Buffer)?;
+        self.ft = Some(FtInit {
+            r0,
+            pmk_r1,
+            r1_name,
+            ies,
+        });
+        Ok(())
+    }
+
+    /// After an FT transition to `aa`: its PTK (group handshakes follow
+    /// with it), replay counter restarted.
+    pub fn after_ft(&mut self, aa: [u8; 6], ptk: Ptk) {
+        self.aa = aa;
+        self.ptk = Some(ptk);
+        self.last_replay = None;
+        self.anonce = None;
+    }
+
+    /// PMK-R0 level after an FT association (for transitions).
+    #[must_use]
+    pub fn ft_r0(&self) -> Option<&ft::R0> {
+        self.ft.as_ref().map(|f| &f.r0)
+    }
+
+    /// PMK known only after the association started (SAE by external
+    /// authentication on a `FullMAC` dongle); before message 1.
+    pub fn set_pmk(&mut self, pmk: [u8; PMK_LEN]) {
+        self.pmk = pmk;
+    }
+
+    /// RSNXE we sent in the association request (`own`, repeated in
+    /// message 2) and the AP's from its beacon (`ap`, empty = none; message 3
+    /// must carry the same, downgrade protection of SAE H2E).
+    pub fn set_rsnxe(&mut self, own: &[u8], ap: &[u8]) {
+        if let (Ok(o), Ok(a)) = (
+            heapless::Vec::from_slice(own),
+            heapless::Vec::from_slice(ap),
+        ) {
+            self.rsnxe = Some((o, a));
         }
     }
 
@@ -126,7 +235,7 @@ impl Supplicant {
     /// See [`HandshakeError`].
     pub fn on_eapol(&mut self, frame: &[u8], out: &mut Frame) -> Result<SuppEvent, HandshakeError> {
         let k = eapol::parse(frame).ok_or(HandshakeError::Malformed)?;
-        if !k.has(info::ACK) || k.info & info::VER_MASK != VER {
+        if !k.has(info::ACK) || k.info & info::VER_MASK != self.akm.descriptor_version() {
             return Err(HandshakeError::UnexpectedMessage);
         }
         if self.last_replay.is_some_and(|r| k.replay <= r) {
@@ -150,20 +259,61 @@ impl Supplicant {
         }
     }
 
+    /// PMF negotiated: both sides MFPC (AP side from its beacon RSNE).
+    fn pmf(&self) -> bool {
+        self.mfpc
+            && self
+                .ap_rsne
+                .as_ref()
+                .and_then(|r| RsnInfo::parse(r))
+                .is_some_and(|r| r.mfpc())
+    }
+
     fn on_msg1(
         &mut self,
         k: &eapol::KeyFrame<'_>,
         out: &mut Frame,
     ) -> Result<SuppEvent, HandshakeError> {
         let anonce = *k.nonce;
-        let ptk = derive_ptk(&self.pmk, &self.aa, &self.spa, &anonce, &self.snonce);
+        let mut kd = KeyData::new();
+        let ptk = if let Some(f) = &self.ft {
+            // RSNE with PMKR1Name, MDE and FTE of the association response.
+            kd.extend_from_slice(&rsn::with_pmkid(&self.own_rsne, &f.r1_name))
+                .map_err(|_| HandshakeError::Buffer)?;
+            kd.extend_from_slice(&f.ies)
+                .map_err(|_| HandshakeError::Buffer)?;
+            ft::ptk(
+                &f.pmk_r1,
+                &f.r1_name,
+                &self.snonce,
+                &anonce,
+                self.spa,
+                self.aa,
+            )
+            .0
+        } else {
+            kd.extend_from_slice(&self.own_rsne)
+                .map_err(|_| HandshakeError::Buffer)?;
+            derive_ptk_with(
+                &self.pmk,
+                &self.aa,
+                &self.spa,
+                &anonce,
+                &self.snonce,
+                self.akm.sha256(),
+            )
+        };
+        if let Some((own, _)) = &self.rsnxe {
+            kd.extend_from_slice(own)
+                .map_err(|_| HandshakeError::Buffer)?;
+        }
         eapol::build(
             out,
-            VER | info::PAIRWISE | info::MIC,
+            self.akm.descriptor_version() | info::PAIRWISE | info::MIC,
             0,
             k.replay,
             &self.snonce,
-            &self.own_rsne,
+            &kd,
         )
         .ok_or(HandshakeError::Buffer)?;
         eapol::sign(out, &ptk.kck);
@@ -186,15 +336,37 @@ impl Supplicant {
             return Err(HandshakeError::Decrypt);
         }
         let kd = unwrap_key_data(&ptk.kek, k.key_data)?;
-        if let Some(expected) = &self.ap_rsne
-            && find_rsne(&kd) != Some(expected.as_slice())
+        if let Some(expected) = &self.ap_rsne {
+            let got = find_rsne(&kd);
+            let ok = match &self.ft {
+                // FT: same RSNE as the beacon plus PMKR1Name as PMKID.
+                Some(f) => got.and_then(RsnInfo::parse).is_some_and(|mut g| {
+                    let ids = core::mem::take(&mut g.pmkids);
+                    ids.first() == Some(&f.r1_name)
+                        && RsnInfo::parse(expected).is_some_and(|mut e| {
+                            e.pmkids.clear();
+                            e == g
+                        })
+                }),
+                None => got == Some(expected.as_slice()),
+            };
+            if !ok {
+                return Err(HandshakeError::RsneMismatch);
+            }
+        }
+        if let Some((_, ap)) = &self.rsnxe
+            && rsn::find_elem(&kd, 244).unwrap_or(&[]) != ap.as_slice()
         {
             return Err(HandshakeError::RsneMismatch);
         }
         let gtk = find_gtk(&kd).ok_or(HandshakeError::NoGtk)?;
+        let igtk = find_igtk(&kd);
+        if self.pmf() && igtk.is_none() {
+            return Err(HandshakeError::NoIgtk);
+        }
         eapol::build(
             out,
-            VER | info::PAIRWISE | info::MIC | info::SECURE,
+            self.akm.descriptor_version() | info::PAIRWISE | info::MIC | info::SECURE,
             0,
             k.replay,
             &ZERO_NONCE,
@@ -203,7 +375,11 @@ impl Supplicant {
         .ok_or(HandshakeError::Buffer)?;
         eapol::sign(out, &ptk.kck);
         self.last_replay = Some(k.replay);
-        Ok(SuppEvent::Completed { tk: ptk.tk, gtk })
+        Ok(SuppEvent::Completed {
+            tk: ptk.tk,
+            gtk,
+            igtk,
+        })
     }
 
     fn on_group1(
@@ -214,9 +390,10 @@ impl Supplicant {
         let ptk = self.ptk.as_ref().ok_or(HandshakeError::UnexpectedMessage)?;
         let kd = unwrap_key_data(&ptk.kek, k.key_data)?;
         let gtk = find_gtk(&kd).ok_or(HandshakeError::NoGtk)?;
+        let igtk = find_igtk(&kd);
         eapol::build(
             out,
-            VER | info::MIC | info::SECURE,
+            self.akm.descriptor_version() | info::MIC | info::SECURE,
             0,
             k.replay,
             &ZERO_NONCE,
@@ -225,7 +402,7 @@ impl Supplicant {
         .ok_or(HandshakeError::Buffer)?;
         eapol::sign(out, &ptk.kck);
         self.last_replay = Some(k.replay);
-        Ok(SuppEvent::GroupRekey(gtk))
+        Ok(SuppEvent::GroupRekey { gtk, igtk })
     }
 }
 
@@ -260,6 +437,22 @@ pub struct Authenticator {
     ptk: Option<Ptk>,
     replay: u64,
     state: AuthState,
+    akm: Akm,
+    igtk: Option<Igtk>,
+    /// FT (tests / Soft-AP): SSID, MDID, R0KH-ID, R1KH-ID.
+    ft: Option<AuthFt>,
+    /// Own RSNXE (to message 3) and the station's of its association
+    /// request (required in message 2), as hostapd.
+    rsnxe: Option<(heapless::Vec<u8, 16>, heapless::Vec<u8, 8>)>,
+}
+
+/// FT parameters of the authenticator.
+#[derive(Clone)]
+struct AuthFt {
+    ssid: heapless::Vec<u8, 32>,
+    mdid: [u8; 2],
+    r0kh: heapless::Vec<u8, { ft::R0KH_MAX }>,
+    r1kh: [u8; 6],
 }
 
 impl Authenticator {
@@ -285,7 +478,44 @@ impl Authenticator {
             ptk: None,
             replay: 0,
             state: AuthState::Idle,
+            akm: akm_of(rsne).0,
+            igtk: None,
+            ft: None,
+            rsnxe: None,
         }
+    }
+
+    /// RSN extension elements: `own` in message 3, `sta` (the station's from
+    /// its association request, empty = none) must be in message 2.
+    #[must_use]
+    pub fn with_rsnxe(mut self, own: &[u8], sta: &[u8]) -> Self {
+        if let (Ok(o), Ok(s)) = (
+            heapless::Vec::from_slice(own),
+            heapless::Vec::from_slice(sta),
+        ) {
+            self.rsnxe = Some((o, s));
+        }
+        self
+    }
+
+    /// FT initial mobility domain association (the station's MDE / FTE are
+    /// checked by the caller).
+    #[must_use]
+    pub fn with_ft(mut self, ssid: &[u8], mdid: [u8; 2], r0kh: &[u8], r1kh: [u8; 6]) -> Self {
+        self.ft = Some(AuthFt {
+            ssid: heapless::Vec::from_slice(ssid).unwrap_or_default(),
+            mdid,
+            r0kh: heapless::Vec::from_slice(r0kh).unwrap_or_default(),
+            r1kh,
+        });
+        self
+    }
+
+    /// Send this IGTK in message 3 (PMF).
+    #[must_use]
+    pub fn with_igtk(mut self, igtk: Igtk) -> Self {
+        self.igtk = Some(igtk);
+        self
     }
 
     /// Build message 1 (also for a retransmission with a new replay counter).
@@ -296,7 +526,7 @@ impl Authenticator {
         self.replay += 1;
         eapol::build(
             out,
-            VER | info::PAIRWISE | info::ACK,
+            self.akm.descriptor_version() | info::PAIRWISE | info::ACK,
             16,
             self.replay,
             &self.anonce,
@@ -339,25 +569,56 @@ impl Authenticator {
         k: &eapol::KeyFrame<'_>,
         out: &mut Frame,
     ) -> Result<AuthEvent, HandshakeError> {
-        let ptk = derive_ptk(&self.pmk, &self.aa, &self.spa, &self.anonce, k.nonce);
+        let (ptk, rsne) = match &self.ft {
+            Some(f) => {
+                let (r0, r0n) = ft::pmk_r0(&self.pmk, &f.ssid, f.mdid, &f.r0kh, self.spa);
+                let (r1, r1n) = ft::pmk_r1(&r0, &r0n, f.r1kh, self.spa);
+                let snonce: [u8; 32] = *k.nonce;
+                let p = ft::ptk(&r1, &r1n, &snonce, &self.anonce, self.spa, self.aa).0;
+                (p, rsn::with_pmkid(&self.rsne, &r1n))
+            }
+            None => (
+                derive_ptk_with(
+                    &self.pmk,
+                    &self.aa,
+                    &self.spa,
+                    &self.anonce,
+                    k.nonce,
+                    self.akm.sha256(),
+                ),
+                self.rsne.clone(),
+            ),
+        };
         // Wrong passphrase on the station shows up here.
         if !eapol::verify(frame, &ptk.kck) {
             return Err(HandshakeError::Mic);
         }
-        if find_rsne(k.key_data) != Some(self.rsne.as_slice()) {
+        if find_rsne(k.key_data) != Some(rsne.as_slice()) {
+            return Err(HandshakeError::RsneMismatch);
+        }
+        if let Some((_, sta)) = &self.rsnxe
+            && rsn::find_elem(k.key_data, 244).unwrap_or(&[]) != sta.as_slice()
+        {
             return Err(HandshakeError::RsneMismatch);
         }
         let mut kd = KeyData::new();
-        kd.extend_from_slice(&self.rsne)
+        kd.extend_from_slice(&rsne)
             .map_err(|_| HandshakeError::Buffer)?;
+        if let Some((own, _)) = &self.rsnxe {
+            kd.extend_from_slice(own)
+                .map_err(|_| HandshakeError::Buffer)?;
+        }
         push_gtk_kde(&mut kd, &self.gtk).ok_or(HandshakeError::Buffer)?;
+        if let Some(i) = &self.igtk {
+            push_igtk_kde(&mut kd, i).ok_or(HandshakeError::Buffer)?;
+        }
         pad_key_data(&mut kd).ok_or(HandshakeError::Buffer)?;
-        let mut wrapped = [0u8; 136];
+        let mut wrapped = [0u8; 296];
         let wlen = kd.len() + 8;
         let wbuf = wrapped.get_mut(..wlen).ok_or(HandshakeError::Buffer)?;
         aes_wrap(&ptk.kek, &kd, wbuf)?;
         self.replay += 1;
-        let bits = VER
+        let bits = self.akm.descriptor_version()
             | info::PAIRWISE
             | info::INSTALL
             | info::ACK
@@ -410,6 +671,7 @@ mod tests {
         let SuppEvent::Completed {
             tk: sta_tk,
             gtk: got,
+            ..
         } = sta.on_eapol(&m3, &mut m4).expect("message 3")
         else {
             panic!("expected Completed");
@@ -419,6 +681,49 @@ mod tests {
         assert_eq!(
             ap.on_eapol(&m4, &mut unused),
             Ok(AuthEvent::Completed { tk: sta_tk })
+        );
+    }
+
+    #[test]
+    fn ft_initial_association_uses_the_ft_key_hierarchy() {
+        use crate::ft;
+        use crate::rsn::{Akm, build_rsne};
+        let rsne = build_rsne(Akm::FtPsk, 0);
+        let pmk = pmk_from_passphrase(b"k3x9q0ab", b"Yard");
+        let mut sta = Supplicant::new(pmk, AA, SPA, &rsne, [0x11; 32]);
+        sta.expect_ap_rsne(&rsne);
+        let mde = ft::mde([0xA1, 0xB2], 1);
+        let mut fte = [0u8; 128];
+        let n = ft::build_fte(0, &[0; 16], &[0; 32], &[0; 32], Some(AA), b"r0kh", &mut fte)
+            .unwrap_or(0);
+        assert!(sta.set_ft(b"Yard", &mde, &fte[..n]).is_ok());
+        let mut ap = Authenticator::new(pmk, AA, SPA, &rsne, gtk(), [0x22; 32]).with_ft(
+            b"Yard",
+            [0xA1, 0xB2],
+            b"r0kh",
+            AA,
+        );
+        let (mut m1, mut m2, mut m3, mut m4) =
+            (Frame::new(), Frame::new(), Frame::new(), Frame::new());
+        assert!(ap.start(&mut m1).is_ok());
+        assert_eq!(sta.on_eapol(&m1, &mut m2), Ok(SuppEvent::Reply));
+        // Message 2 carries RSNE with PMKR1Name, the MDE and the FTE.
+        let r0 = sta.ft_r0().cloned();
+        assert!(r0.is_some());
+        assert_eq!(ap.on_eapol(&m2, &mut m3), Ok(AuthEvent::Send));
+        let ev = sta.on_eapol(&m3, &mut m4);
+        let Ok(SuppEvent::Completed { tk, .. }) = ev else {
+            unreachable!("message 3: {ev:?}");
+        };
+        // The TK is the FT one (PMK-R1 based), not the plain PSK PTK.
+        let r0 = r0.unwrap_or_else(|| unreachable!());
+        let (r1, r1n) = ft::pmk_r1(&r0.pmk_r0, &r0.r0_name, AA, SPA);
+        let (p, _) = ft::ptk(&r1, &r1n, &[0x11; 32], &[0x22; 32], SPA, AA);
+        assert_eq!(tk, p.tk);
+        let mut unused = Frame::new();
+        assert_eq!(
+            ap.on_eapol(&m4, &mut unused),
+            Ok(AuthEvent::Completed { tk })
         );
     }
 
@@ -474,5 +779,87 @@ mod tests {
             sta.on_eapol(&m3, &mut m4),
             Err(HandshakeError::RsneMismatch)
         );
+    }
+
+    #[test]
+    fn psk_sha256_with_pmf_delivers_igtk() {
+        use crate::rsn::{CAP_MFPC, build_rsne};
+        let rsne = build_rsne(Akm::PskSha256, CAP_MFPC);
+        let pmk = pmk_from_passphrase(b"k3x9q0ab", b"net");
+        let mut sta = Supplicant::new(pmk, AA, SPA, &rsne, [0x11; 32]);
+        sta.expect_ap_rsne(&rsne);
+        let igtk = Igtk {
+            key_id: 4,
+            ipn: [0; 6],
+            key: [0x77; 16],
+        };
+        let mut ap =
+            Authenticator::new(pmk, AA, SPA, &rsne, gtk(), [0x22; 32]).with_igtk(igtk.clone());
+        let (mut m1, mut m2, mut m3, mut m4) =
+            (Frame::new(), Frame::new(), Frame::new(), Frame::new());
+        assert!(ap.start(&mut m1).is_ok());
+        // Descriptor version 3 (AES-CMAC) on the wire.
+        assert_eq!(m1[6] & 0x07, 3);
+        assert_eq!(sta.on_eapol(&m1, &mut m2), Ok(SuppEvent::Reply));
+        assert_eq!(ap.on_eapol(&m2, &mut m3), Ok(AuthEvent::Send));
+        let Ok(SuppEvent::Completed { tk, igtk: got, .. }) = sta.on_eapol(&m3, &mut m4) else {
+            panic!("expected Completed");
+        };
+        assert_eq!(got, Some(igtk));
+        // TK from KDF-SHA256, not PRF-SHA1.
+        let sha1 = crate::crypto::derive_ptk(&pmk, &AA, &SPA, &[0x22; 32], &[0x11; 32]);
+        assert_ne!(tk, sha1.tk);
+        let mut unused = Frame::new();
+        assert_eq!(
+            ap.on_eapol(&m4, &mut unused),
+            Ok(AuthEvent::Completed { tk })
+        );
+    }
+
+    #[test]
+    fn sae_uses_akm_defined_descriptor() {
+        use crate::rsn::{CAP_MFPC, CAP_MFPR, build_rsne};
+        let rsne = build_rsne(Akm::Sae, CAP_MFPC | CAP_MFPR);
+        let pmk = [0x4E; 32];
+        let mut sta = Supplicant::new(pmk, AA, SPA, &rsne, [0x11; 32]);
+        sta.expect_ap_rsne(&rsne);
+        let igtk = Igtk {
+            key_id: 4,
+            ipn: [0; 6],
+            key: [0x77; 16],
+        };
+        let mut ap = Authenticator::new(pmk, AA, SPA, &rsne, gtk(), [0x22; 32]).with_igtk(igtk);
+        let (mut m1, mut m2, mut m3, mut m4) =
+            (Frame::new(), Frame::new(), Frame::new(), Frame::new());
+        assert!(ap.start(&mut m1).is_ok());
+        // Version 0 on the wire; MIC AES-CMAC, PTK by KDF-SHA256.
+        assert_eq!(m1[6] & 0x07, 0);
+        assert_eq!(sta.on_eapol(&m1, &mut m2), Ok(SuppEvent::Reply));
+        assert_eq!(m2[6] & 0x07, 0);
+        assert_eq!(ap.on_eapol(&m2, &mut m3), Ok(AuthEvent::Send));
+        let Ok(SuppEvent::Completed { tk, .. }) = sta.on_eapol(&m3, &mut m4) else {
+            panic!("expected Completed");
+        };
+        let mut unused = Frame::new();
+        assert_eq!(
+            ap.on_eapol(&m4, &mut unused),
+            Ok(AuthEvent::Completed { tk })
+        );
+    }
+
+    #[test]
+    fn pmf_without_igtk_is_rejected() {
+        use crate::rsn::{CAP_MFPC, build_rsne};
+        let rsne = build_rsne(Akm::Psk, CAP_MFPC);
+        let pmk = pmk_from_passphrase(b"k3x9q0ab", b"net");
+        let mut sta = Supplicant::new(pmk, AA, SPA, &rsne, [0x11; 32]);
+        sta.expect_ap_rsne(&rsne);
+        let mut ap = Authenticator::new(pmk, AA, SPA, &rsne, gtk(), [0x22; 32]);
+        let (mut m1, mut m2, mut m3, mut m4) =
+            (Frame::new(), Frame::new(), Frame::new(), Frame::new());
+        assert!(ap.start(&mut m1).is_ok());
+        assert!(sta.on_eapol(&m1, &mut m2).is_ok());
+        assert!(ap.on_eapol(&m2, &mut m3).is_ok());
+        assert_eq!(sta.on_eapol(&m3, &mut m4), Err(HandshakeError::NoIgtk));
     }
 }

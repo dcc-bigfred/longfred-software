@@ -5,6 +5,7 @@
 //! board's [`PanelBus`] (I²C on ESP, SPI or I²C on v1b). The chip crate only
 //! wraps [`run`] in an `#[embassy_executor::task]`.
 
+use crate::brief::Brief;
 use crate::ui::panel::{PanelBus, Ssd13xx};
 use embassy_time::{Duration, Timer};
 use embedded_graphics::{
@@ -801,14 +802,18 @@ pub async fn run<B: PanelBus>(mut panel: Ssd13xx<B>) {
     let mut display: Display = Framebuffer::new(geom.height);
 
     if let Err(e) = panel.init(&mut display).await {
-        log::error!("oled: init failed: {e:?}");
+        log::error!("oled: init failed: {e:?}", e = Brief(&e));
         return;
     }
     log::info!("oled: init ok ({}x{})", geom.width, geom.height);
 
-    crate::ui::UI_VIEW
-        .sender()
-        .send(crate::ui::view::UiView::Splash);
+    // Splash only as a placeholder: a view published while the panel was
+    // still initialising (Soft-AP wizard, domain) must not be overwritten —
+    // the wizard publishes only on page changes and would stay hidden.
+    let ui_tx = crate::ui::UI_VIEW.sender();
+    if ui_tx.try_get().is_none() {
+        ui_tx.send(crate::ui::view::UiView::Splash);
+    }
 
     let title_style = MonoTextStyleBuilder::new()
         .font(&fonts::TITLE)
@@ -840,6 +845,7 @@ pub async fn run<B: PanelBus>(mut panel: Ssd13xx<B>) {
             panel_on = want_on;
         }
         if !panel_on {
+            crate::ui::PANEL_OFF.signal(());
             Timer::after(Duration::from_millis(BLINK_PERIOD_MS)).await;
             continue;
         }
@@ -847,7 +853,7 @@ pub async fn run<B: PanelBus>(mut panel: Ssd13xx<B>) {
             last_init = embassy_time::Instant::now();
             match panel.init(&mut display).await {
                 Ok(()) => need_init = false,
-                Err(e) => log::warn!("oled: re-init failed: {e:?}"),
+                Err(e) => log::warn!("oled: re-init failed: {e:?}", e = Brief(&e)),
             }
         }
 
@@ -881,7 +887,7 @@ pub async fn run<B: PanelBus>(mut panel: Ssd13xx<B>) {
         blink = !blink;
 
         if let Err(e) = panel.flush(&mut display).await {
-            log::warn!("oled: flush failed: {e:?}");
+            log::warn!("oled: flush failed: {e:?}", e = Brief(&e));
             display.mark_all_dirty();
             need_init = true;
         }

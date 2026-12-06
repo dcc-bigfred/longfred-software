@@ -44,6 +44,11 @@ jobs:
         run: cargo test -p longfred-wpa --target x86_64-unknown-linux-gnu
       - name: longfred-aic8800 host tests (dongle frames, debug/boot messages)
         run: cargo test -p longfred-aic8800 --target x86_64-unknown-linux-gnu
+      - name: longfred-80211 / longfred-rtl8821a host tests (shared 802.11, RTL8811AU)
+        run: |
+          cargo test -p longfred-80211 --target x86_64-unknown-linux-gnu
+          cargo test -p longfred-rtl8821a --target x86_64-unknown-linux-gnu
+          cargo test -p longfred-rtl8852b --target x86_64-unknown-linux-gnu
 
       - name: rustfmt check
         run: cargo fmt --all -- --check
@@ -64,10 +69,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: longfred-v1
-            features: variant-longfred-v1
+          # LongFred v1a rev1 (mirrored J6) and rev2: Li-Po (default image)
+          # and 3xAAA (POWER=aaa, D52).
+          - variant: longfred-v1a-rev1
+            features: variant-longfred-v1a-rev1
+          - variant: longfred-v1a-rev1-aaa
+            features: variant-longfred-v1a-rev1,power-aaa
+          - variant: longfred-v1a-rev2
+            features: variant-longfred-v1a-rev2
+          - variant: longfred-v1a-rev2-aaa
+            features: variant-longfred-v1a-rev2,power-aaa
           - variant: markwtech-v1-1
             features: variant-markwtech-v1-1
+          # Optional Wi-Fi TX power cap (D50): compile check only.
+          - variant: longfred-v1a-rev1-tx-limit
+            features: variant-longfred-v1a-rev1,wifi-tx-limit
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -98,6 +114,12 @@ jobs:
         run: |
           cargo clippy -p longfred-app -- -A rustdoc::missing_docs -A missing_docs
 
+      - name: Clippy Wi-Fi driver crates (v1b, host)
+        run: |
+          cargo clippy -p longfred-wpa -p longfred-80211 -p longfred-aic8800 \
+            -p longfred-rtl8821a -p longfred-rtl8852b \
+            --target x86_64-unknown-linux-gnu -- -D warnings
+
   v1b:
     name: LongFred v1b (LPC55S69) clippy + size
     needs: test
@@ -115,10 +137,14 @@ jobs:
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/firmware-lpc55
+          workspaces: |
+            crates/firmware-lpc55
+            crates/bootloader-lpc55
 
-      - name: rustfmt (v1b workspace)
-        run: cd crates/firmware-lpc55 && cargo fmt -- --check
+      - name: rustfmt (v1b workspaces)
+        run: |
+          cd crates/firmware-lpc55 && cargo fmt -- --check
+          cd ../bootloader-lpc55 && cargo fmt -- --check
 
       - name: Clippy (v1b workspace, embassy-nxp from git)
         run: make clippy-v1b
@@ -126,11 +152,35 @@ jobs:
       - name: Release build + flash/RAM budget
         run: make size-v1b
 
-      - name: Upload ELF
+      - name: Images (bootloader + application for ISP, .app.bin for OTA; W9; AX overlay .ovl, WX8)
+        run: |
+          make dist-v1b
+          make dist-v1b V1B_IMAGE=rtl
+          make dist-v1b V1B_IMAGE=ax
+
+      - name: Collect ELFs (three images, plan v1b D33)
+        run: |
+          mkdir -p dist
+          cp crates/firmware-lpc55/target/thumbv8m.main-none-eabihf/release/longfred-v1b dist/longfred-v1b.elf
+          for img in rtl ax; do
+            cp crates/firmware-lpc55/target/longfred-v1b-$img/thumbv8m.main-none-eabihf/release/longfred-v1b dist/longfred-v1b-$img.elf
+          done
+          cp crates/bootloader-lpc55/target/thumbv8m.main-none-eabihf/release/longfred-v1b-boot dist/longfred-v1b-boot.elf
+          # RTL8852BU tables for the LFAB container (D34, tools/rtw89-tables).
+          cp crates/rtl8852b/tables/rtw8852b_tables.bin dist/
+          (cd dist && sha256sum longfred-v1b* rtw8852b_tables.bin > SHA256SUMS-v1b)
+
+      - name: Upload images
         uses: actions/upload-artifact@v4
         with:
           name: firmware-longfred-v1b
-          path: crates/firmware-lpc55/target/thumbv8m.main-none-eabihf/release/longfred-v1b
+          path: |
+            dist/longfred-v1b*.elf
+            dist/longfred-v1b*.bin
+            dist/longfred-v1b-ax.ovl
+            dist/rtw8852b_tables.bin
+            dist/SHA256SUMS-v1b
+          if-no-files-found: error
 
   build:
     name: Build firmware (${{ matrix.variant }})
@@ -140,8 +190,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: longfred-v1
-            features: variant-longfred-v1
+          # LongFred v1a rev1 (mirrored J6) and rev2: Li-Po (default image)
+          # and 3xAAA (POWER=aaa, D52).
+          - variant: longfred-v1a-rev1
+            features: variant-longfred-v1a-rev1
+          - variant: longfred-v1a-rev1-aaa
+            features: variant-longfred-v1a-rev1,power-aaa
+          - variant: longfred-v1a-rev2
+            features: variant-longfred-v1a-rev2
+          - variant: longfred-v1a-rev2-aaa
+            features: variant-longfred-v1a-rev2,power-aaa
           - variant: markwtech-v1-1
             features: variant-markwtech-v1-1
     steps:
@@ -219,7 +277,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for variant in longfred-v1 markwtech-v1-1; do
+          for variant in longfred-v1a-rev1 longfred-v1a-rev1-aaa longfred-v1a-rev2 longfred-v1a-rev2-aaa markwtech-v1-1; do
             src="artifact-download/firmware-${variant}/longfred-${variant}-esp32c6.elf"
             dst="dist/longfred-${variant}-esp32c6.elf"
             if [[ ! -f "$src" ]]; then

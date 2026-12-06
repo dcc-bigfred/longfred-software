@@ -7,6 +7,7 @@
 
 pub mod blob;
 
+use crate::brief::Brief;
 use embassy_time::{Duration, Timer};
 use longfred_proto::network::provisioning::{
     apply_settings_put, deserialize_settings_put, serialize_settings_from_record,
@@ -41,7 +42,12 @@ enum After {
 
 struct Handler<'a, F> {
     blob: &'a mut BlobWriter<F>,
+    /// Driver overlay slots and the running image's overlay digest (D36).
+    overlay: Option<(BlobWriter<F>, [u8; 32])>,
+    /// The last `BlobBegin` went to the overlay.
+    to_overlay: bool,
     firmware: &'static str,
+    image: Image,
     json: [u8; MAX_BODY],
 }
 
@@ -50,10 +56,7 @@ fn current_record() -> Option<PersistRecord> {
 }
 
 async fn replace_record(rec: PersistRecord) -> Status {
-    if STORAGE_CTRL
-        .try_send(StorageCmd::ReplaceRecord(rec))
-        .is_err()
-    {
+    if !crate::storage::state::try_replace_record(rec) {
         return Status::Busy;
     }
     if STORAGE_ACK.wait().await {
@@ -70,15 +73,28 @@ impl<F: NorFlash> Handler<'_, F> {
         match req {
             Request::Hello => {
                 let rec = current_record().unwrap_or_default();
+                let overlay = match &mut self.overlay {
+                    None => "none",
+                    Some((w, digest)) => {
+                        if crate::overlay::find(w.flash_mut(), digest).await.is_some() {
+                            "valid"
+                        } else {
+                            "missing"
+                        }
+                    }
+                };
                 let (state, len, _) = self.blob.status();
                 let info = Info {
                     protocol: webserial::PROTOCOL_VERSION,
                     variant: crate::board::platform::variant().id,
                     firmware: self.firmware,
+                    image: self.image.name,
+                    drivers: self.image.drivers,
                     device_id: rec.device.id,
                     blob: state.name(),
                     blob_len: len,
                     rotate_180: rec.display.rotate_180,
+                    overlay,
                 };
                 match webserial::serialize_info(&mut self.json, &info) {
                     Ok(n) => (Status::Ok, n, After::Nothing),
@@ -102,7 +118,7 @@ impl<F: NorFlash> Handler<'_, F> {
                     return (Status::Busy, 0, After::Nothing);
                 };
                 if let Err(e) = apply_settings_put(&mut rec, &put) {
-                    log::warn!("usbcfg: settings rejected: {e:?}");
+                    log::warn!("usbcfg: settings rejected: {e:?}", e = Brief(&e));
                     return (Status::Invalid, 0, After::Nothing);
                 }
                 (replace_record(rec).await, 0, After::Nothing)
@@ -122,19 +138,37 @@ impl<F: NorFlash> Handler<'_, F> {
                 rec.display.rotate_180 = rotate_180;
                 (replace_record(rec).await, 0, After::Nothing)
             }
+            Request::BlobBegin { len, sha256, chip } if chip == crate::overlay::OVERLAY_CHIP => {
+                let Some((w, running)) = &mut self.overlay else {
+                    return (Status::Unsupported, 0, After::Nothing);
+                };
+                // Never over the running image's overlay (rollback).
+                let Some(base) = crate::overlay::spare_slot(w.flash_mut(), Some(running)).await
+                else {
+                    // An update is pending / on trial (N1).
+                    return (Status::Busy, 0, After::Nothing);
+                };
+                w.retarget(base, longfred_proto::image::lpc55::OVERLAY_SLOT_SIZE);
+                self.to_overlay = true;
+                (w.begin(len, sha256, chip).await, 0, After::Nothing)
+            }
             Request::BlobBegin { len, sha256, chip } => {
+                self.to_overlay = false;
                 (self.blob.begin(len, sha256, chip).await, 0, After::Nothing)
             }
             Request::BlobData { offset, data } => {
-                (self.blob.data(offset, data).await, 0, After::Nothing)
+                (self.target().data(offset, data).await, 0, After::Nothing)
             }
             Request::BlobCommit => {
-                let s = self.blob.commit().await;
-                log::info!("usbcfg: blob commit {s:?}");
+                let s = self.target().commit().await;
+                log::info!(
+                    "usbcfg: {} commit {s:?}",
+                    if self.to_overlay { "overlay" } else { "blob" }
+                );
                 (s, 0, After::Nothing)
             }
             Request::BlobStatus => {
-                let (state, len, received) = self.blob.status();
+                let (state, len, received) = self.target().status();
                 self.json[0] = state as u8;
                 self.json[1..5].copy_from_slice(&len.to_le_bytes());
                 self.json[5..9].copy_from_slice(&received.to_le_bytes());
@@ -152,16 +186,52 @@ impl<F: NorFlash> Handler<'_, F> {
     }
 }
 
-/// Task body: serve requests whenever a host has the port open.
+impl<F: NorFlash> Handler<'_, F> {
+    /// Writer of the upload in progress.
+    fn target(&mut self) -> &mut BlobWriter<F> {
+        match &mut self.overlay {
+            Some((w, _)) if self.to_overlay => w,
+            _ => self.blob,
+        }
+    }
+}
+
+/// Which firmware image this is (plan v1b D33), reported by `Hello`.
+#[derive(Clone, Copy, Debug)]
+pub struct Image {
+    /// Image name, e.g. `longfred-v1b-rtl`.
+    pub name: &'static str,
+    /// Wi-Fi drivers in it, comma-separated (`aic8800`, `rtl8821a`, …).
+    pub drivers: &'static str,
+}
+
+/// Task body: serve requests whenever a host has the port open. `overlay`:
+/// U2 for the driver overlay slots and the digest of this image's overlay
+/// (D36), `None` for an image without one.
 pub async fn run<P: SerialPort, F: NorFlash>(
     mut port: P,
     mut blob: BlobWriter<F>,
+    overlay: Option<(F, [u8; 32])>,
     firmware: &'static str,
+    image: Image,
 ) -> ! {
     blob.load().await;
+    let overlay = overlay.map(|(f, digest)| {
+        (
+            BlobWriter::new(
+                f,
+                longfred_proto::image::lpc55::OVERLAY_SLOTS[0],
+                longfred_proto::image::lpc55::OVERLAY_SLOT_SIZE,
+            ),
+            digest,
+        )
+    });
     let mut handler = Handler {
         blob: &mut blob,
+        overlay,
+        to_overlay: false,
         firmware,
+        image,
         json: [0; MAX_BODY],
     };
     let mut decoder = FrameDecoder::new();

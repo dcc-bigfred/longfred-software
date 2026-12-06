@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/aic8800", "crates/app", "crates/build-support", "crates/firmware-esp32c6", "crates/proto", "crates/ui", "crates/wpa"]
-default-members = ["crates/aic8800", "crates/build-support", "crates/proto", "crates/ui", "crates/wpa"]
+members = ["crates/aic8800", "crates/app", "crates/ieee80211", "crates/rtl8821a", "crates/rtl8852b", "crates/build-support", "crates/firmware-esp32c6", "crates/image-tool", "crates/proto", "crates/ui", "crates/wpa"]
+default-members = ["crates/aic8800", "crates/build-support", "crates/ieee80211", "crates/rtl8821a", "crates/rtl8852b", "crates/proto", "crates/ui", "crates/wpa"]
 # LongFred v1b (LPC55S69) is its own workspace: embassy-nxp comes from git and
 # the embassy crates are patched to the same revision, which must not leak into
 # the ESP32-C6 build (`embassy-time-driver` may exist only once per graph).
-exclude = ["crates/firmware-lpc55"]
+exclude = ["crates/firmware-lpc55", "crates/bootloader-lpc55"]
 
 [workspace.package]
 edition = "2024"

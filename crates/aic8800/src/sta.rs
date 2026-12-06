@@ -186,6 +186,14 @@ pub fn sm_disconnect(vif_idx: u8, reason: u16) -> [u8; SM_DISCONNECT_LEN] {
     [r[0], r[1], vif_idx, 0]
 }
 
+/// `sm_external_auth_required_rsp`: `vif_idx`, status (802.11 status code,
+/// 0 = SAE done; `u16` at offset 2).
+#[must_use]
+pub fn external_auth_rsp(vif_idx: u8, status: u16) -> [u8; 4] {
+    let s = status.to_le_bytes();
+    [vif_idx, 0, s[0], s[1]]
+}
+
 /// `scanu_result_ind`: received beacon / probe response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanResult<'a> {
@@ -261,6 +269,33 @@ impl ConnectInd {
     }
 }
 
+/// `mm_cfg_rssi_req {vif_index, rssi_thold, rssi_hyst}` (CQM RSSI monitor):
+/// the firmware sends `MM_RSSI_STATUS_IND` when the RSSI crosses the threshold.
+#[must_use]
+pub fn mm_cfg_rssi(vif_idx: u8, threshold: i8, hysteresis: u8) -> [u8; 3] {
+    [vif_idx, threshold.to_le_bytes()[0], hysteresis]
+}
+
+/// `mm_rssi_status_ind {vif_index, rssi_status, rssi}`; `low` = below the
+/// threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RssiStatusInd {
+    pub vif_idx: u8,
+    pub low: bool,
+    pub rssi: i8,
+}
+
+impl RssiStatusInd {
+    #[must_use]
+    pub fn parse(p: &[u8]) -> Option<Self> {
+        Some(Self {
+            vif_idx: *p.first()?,
+            low: *p.get(1)? != 0,
+            rssi: i8::from_le_bytes([*p.get(2)?]),
+        })
+    }
+}
+
 /// `sm_disconnect_ind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisconnectInd {
@@ -307,6 +342,15 @@ pub async fn open_sta<D: Dongle>(
     dongle: &mut D,
     mac: &[u8; 6],
 ) -> Result<u8, BootError<D::Error, ()>> {
+    open_iface(dongle, mac, MM_STA).await
+}
+
+/// As [`open_sta`] for any interface type ([`MM_STA`], [`MM_AP`]).
+pub async fn open_iface<D: Dongle>(
+    dongle: &mut D,
+    mac: &[u8; 6],
+    kind: u8,
+) -> Result<u8, BootError<D::Error, ()>> {
     let mut p = [0u8; MM_START_LEN];
     let mut out = [0u8; 16];
     let n = mm_start(&mut p).unwrap_or(0);
@@ -336,7 +380,7 @@ pub async fn open_sta<D: Dongle>(
         )
         .await
         .map_err(BootError::Dongle)?;
-    let n = mm_add_if(MM_STA, mac, &mut p).unwrap_or(0);
+    let n = mm_add_if(kind, mac, &mut p).unwrap_or(0);
     let r = dongle
         .request(
             m::MM_ADD_IF_REQ,

@@ -35,11 +35,42 @@ test = false
 bench = false
 
 [features]
-default = ["variant-longfred-v1b"]
+# Firmware images (plan v1b D33), one Wi-Fi driver each; every image
+# recognises the other dongles and names the image to flash:
+#   longfred-v1b      default features (AIC8800)
+#   longfred-v1b-rtl  --no-default-features --features image-rtl (RTL8811AU)
+#   longfred-v1b-ax   --no-default-features --features image-ax (RTL8852BU)
+# Release images log `warn` and `error` only (logs are visible over RTT /
+# SWD alone; `info` and `debug` cost ~17 KiB in the AX image,
+# mem-optimizations.md A3). Development images with all logs: the same name
+# with `-dev` (`image-aic-dev`, `image-rtl-dev`, `image-ax-dev`;
+# `make build-v1b V1B_LOG=dev`). The level comes from the image features,
+# not the profile: `log` takes the strictest `release_max_level_*` of the
+# whole build and the dev profile has no debug assertions either.
+# `log-warn` also logs errors as their variant only (`brief-log`,
+# `longfred_80211::brief` / `longfred_app::brief`): full errors in `-dev`.
+default = ["image-aic"]
+image-aic = ["image-aic-dev", "log-warn"]
+image-rtl = ["image-rtl-dev", "log-warn"]
+image-ax = ["image-ax-dev", "log-warn"]
+image-aic-dev = ["variant-longfred-v1b", "wifi-aic8800"]
+image-rtl-dev = ["variant-longfred-v1b", "wifi-rtl8821a"]
+image-ax-dev = ["variant-longfred-v1b", "wifi-rtl8852b"]
+log-warn = ["log/release_max_level_warn", "longfred-app/brief-log", "longfred-80211/brief-log"]
 variant-longfred-v1b = []
+# Wi-Fi dongle drivers (D26–D27, D32).
+wifi-aic8800 = []
+wifi-rtl8821a = []
+wifi-rtl8852b = []
+# Development: panic message with file and line (formats `PanicInfo`; costs
+# ~60-70 KiB flash, mem-optimizations.md A1).
+panic-info = []
 
 [dependencies]
+longfred-80211 = { path = "../ieee80211" }
 longfred-aic8800 = { path = "../aic8800" }
+longfred-rtl8821a = { path = "../rtl8821a" }
+longfred-rtl8852b = { path = "../rtl8852b" }
 longfred-app = { path = "../app" }
 longfred-proto = { path = "../proto" }
 longfred-ui = { path = "../ui" }
@@ -48,6 +79,7 @@ embassy-nxp = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "log"] }
 embassy-time = { version = "0.5.1", features = ["tick-hz-32_768", "log"] }
 embassy-sync = "0.8"
+embassy-net = { version = "0.9", features = ["medium-ethernet", "proto-ipv4", "dhcpv4"] }
 embassy-futures = "0.1"
 embassy-embedded-hal = "0.6"
 embassy-usb = { version = "0.6", default-features = false, features = ["device", "class-cdc-acm", "log"] }
@@ -57,6 +89,7 @@ cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-sing
 cortex-m-rt = "0.7"
 critical-section = "1.2"
 heapless = "0.9"
+embedded-hal = "1.0"
 embedded-hal-async = "1.0"
 log = "0.4"
 rtt-target = { version = "0.6", features = ["log"] }
@@ -77,12 +110,57 @@ embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy.git", rev 
 embassy-hal-internal = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
 embassy-usb = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
 embassy-usb-driver = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
+embassy-boot = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
 
 [profile.dev]
-opt-level = "s"
+# "z": with both Wi-Fi drivers the debug image does not fit at "s"; no
+# overflow checks or debug assertions either (as release) — the RTL image
+# with WPA3-SAE (P-256) is at the flash limit. Debug info stays.
+opt-level = "z"
+overflow-checks = false
+debug-assertions = false
+# Without LTO the debug image (Wi-Fi + embassy-net) overflows the 628 KiB flash.
+lto = "fat"
+codegen-units = 1
 
 [profile.release]
 codegen-units = 1
 debug = 2
 lto = "fat"
+# "z": generic driver code (rtl8821a / aic8800 over the board's USB I/O) is
+# instantiated in this crate; see the per-package overrides below for the
+# hot paths kept at "s".
+opt-level = "z"
+
+# Flash budget (plan v1b §5.3): dependencies size-optimised, crypto and the
+# USB/Wi-Fi data path kept at "s" (PBKDF2, frame copies).
+[profile.release.package."*"]
+opt-level = "z"
+[profile.release.package.sha1]
+opt-level = "s"
+[profile.release.package.hmac]
+opt-level = "s"
+[profile.release.package.pbkdf2]
+opt-level = "s"
+[profile.release.package.aes]
+opt-level = "s"
+[profile.release.package.longfred-aic8800]
+opt-level = "s"
+[profile.release.package.smoltcp]
+opt-level = "s"
+
+[profile.dev.package."*"]
+opt-level = "z"
+[profile.dev.package.sha1]
+opt-level = "s"
+[profile.dev.package.hmac]
+opt-level = "s"
+[profile.dev.package.pbkdf2]
+opt-level = "s"
+[profile.dev.package.aes]
+opt-level = "s"
+[profile.dev.package.longfred-aic8800]
+opt-level = "s"
+[profile.dev.package.smoltcp]
 opt-level = "s"

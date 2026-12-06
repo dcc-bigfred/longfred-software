@@ -1,5 +1,6 @@
 //! Domain state plus reduction of server events and menu intents.
 
+use crate::brief::Brief;
 use embassy_time::{Duration, Instant};
 use log::{info, warn};
 use longfred_proto::caps::{LocoSource, LocoSourceMask, ProtocolCaps};
@@ -49,6 +50,9 @@ pub struct DomainState {
     /// Three-position direction lever is in the centre (STOP): speed-up is
     /// refused so reversing always passes through 0 (plan v1b D25).
     lever_neutral: bool,
+    /// The board has a direction lever and reported its position: the lever
+    /// alone sets the direction (no toggles from keys or the encoder push).
+    lever_present: bool,
     /// Driving lock-out after electrical disturbances (§8.5).
     pub disturbance: super::disturbance::Gate,
 }
@@ -77,13 +81,16 @@ impl DomainState {
             last_speed_sent_at: None,
             pending_speed: None,
             lever_neutral: false,
+            lever_present: false,
             disturbance: super::disturbance::Gate::default(),
         }
     }
 
-    /// Track the direction lever's centre position (v1b three-position lever).
+    /// Track the direction lever's centre position (LongFred v1a / v1b
+    /// three-position lever). The first call marks the lever as present.
     pub fn set_lever_neutral(&mut self, neutral: bool) {
         self.lever_neutral = neutral;
+        self.lever_present = true;
     }
 
     pub fn current_slot(&self) -> &ThrottleSlot {
@@ -136,7 +143,7 @@ impl DomainState {
         match self.disturbance.check(action, Instant::now()) {
             Verdict::Pass => {}
             Verdict::Drop => {
-                warn!("domain: {:?} dropped (disturbance)", action);
+                warn!("domain: {:?} dropped (disturbance)", Brief(&action));
                 return false;
             }
             Verdict::StopOnly => return self.speed_set(0, out),
@@ -155,6 +162,21 @@ impl DomainState {
             Action::SpeedUp | Action::SpeedUpFast if self.lever_neutral => false,
             Action::SpeedSet(v) if v > 0 && self.lever_neutral => false,
             Action::SpeedStopThenToggleDirection if self.lever_neutral => self.speed_set(0, out),
+            // The lever owns the direction: a toggle would leave the loco
+            // running against the lever. The encoder push only stops.
+            Action::SpeedStopThenToggleDirection if self.lever_present => self.speed_set(0, out),
+            Action::DirectionToggle if self.lever_present => {
+                log::info!("domain: direction toggle ignored, set by the lever");
+                false
+            }
+            Action::DirectionForward | Action::DirectionReverse if self.lever_present => {
+                let dir = if action == Action::DirectionForward {
+                    Direction::Forward
+                } else {
+                    Direction::Reverse
+                };
+                self.lever_direction(dir, out)
+            }
             Action::SpeedUp => self.speed_up(false, out),
             Action::SpeedDown => self.speed_down(false, out),
             Action::SpeedUpFast => self.speed_up(true, out),
@@ -1123,6 +1145,25 @@ impl DomainState {
         }
     }
 
+    /// Direction from the lever. A quick flip can pass the centre faster than
+    /// the debounce: a reversal at speed stops the loco first.
+    fn lever_direction(
+        &mut self,
+        dir: Direction,
+        out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
+    ) -> bool {
+        if !self.current_slot().has_loco() {
+            return false;
+        }
+        let slot = self.current_slot();
+        let stopped = if slot.speed != 0 && slot.direction != dir {
+            self.speed_set(0, out)
+        } else {
+            false
+        };
+        self.change_direction(self.current, dir, out) || stopped
+    }
+
     fn stop_then_toggle_direction(
         &mut self,
         out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
@@ -1293,6 +1334,99 @@ mod tests {
         assert!(state.current_forward());
         assert!(state.apply_action(Action::EStop, true, &mut out));
         assert!(!out.is_empty());
+    }
+
+    fn speeds(out: &[ClientCommand]) -> heapless::Vec<u8, 8> {
+        out.iter()
+            .filter_map(|c| match c {
+                ClientCommand::SetSpeed { speed, .. } => Some(*speed),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn directions(out: &[ClientCommand]) -> heapless::Vec<Direction, 8> {
+        out.iter()
+            .filter_map(|c| match c {
+                ClientCommand::SetDirection { dir, .. } => Some(*dir),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Lever in the centre: STOP and no speed-up until a direction is chosen.
+    #[test]
+    fn lever_centre_locks_speed() {
+        let mut state = DomainState::new();
+        let mut out = heapless::Vec::new();
+        assert!(state.acquire_addr("3", &mut out));
+        state.set_lever_neutral(true);
+        out.clear();
+        assert!(!state.apply_action(Action::SpeedUp, true, &mut out));
+        assert!(!state.apply_action(Action::SpeedSet(40), true, &mut out));
+        assert!(out.is_empty());
+        assert_eq!(state.current_slot().speed, 0);
+
+        state.set_lever_neutral(false);
+        assert!(state.apply_action(Action::DirectionForward, true, &mut out));
+        assert!(state.apply_action(Action::SpeedUp, true, &mut out));
+        assert!(state.current_slot().speed > 0);
+    }
+
+    /// With a lever the encoder push only stops and other toggles are ignored,
+    /// so the loco never runs against the lever.
+    #[test]
+    fn lever_owns_direction() {
+        let mut state = DomainState::new();
+        let mut out = heapless::Vec::new();
+        assert!(state.acquire_addr("3", &mut out));
+        state.set_lever_neutral(false);
+        out.clear();
+        assert!(state.apply_action(Action::SpeedSet(30), true, &mut out));
+        out.clear();
+        assert!(state.apply_action(Action::SpeedStopThenToggleDirection, true, &mut out));
+        assert_eq!(speeds(&out).as_slice(), [0]);
+        assert!(directions(&out).is_empty());
+        out.clear();
+        assert!(state.apply_action(Action::SpeedStopThenToggleDirection, true, &mut out));
+        assert!(directions(&out).is_empty());
+        out.clear();
+        assert!(!state.apply_action(Action::DirectionToggle, true, &mut out));
+        assert!(out.is_empty());
+    }
+
+    /// Lever flipped from forward to reverse at speed (centre missed by the
+    /// debounce): stop first, then the new direction.
+    #[test]
+    fn lever_reversal_at_speed_stops_first() {
+        let mut state = DomainState::new();
+        let mut out = heapless::Vec::new();
+        assert!(state.acquire_addr("3", &mut out));
+        state.set_lever_neutral(false);
+        state.current_slot_mut().direction = Direction::Forward;
+        assert!(state.apply_action(Action::SpeedSet(30), true, &mut out));
+        out.clear();
+        assert!(state.apply_action(Action::DirectionReverse, true, &mut out));
+        assert_eq!(speeds(&out).as_slice(), [0]);
+        assert_eq!(directions(&out).as_slice(), [Direction::Reverse]);
+        let stop = out
+            .iter()
+            .position(|c| matches!(c, ClientCommand::SetSpeed { .. }));
+        let dir = out
+            .iter()
+            .position(|c| matches!(c, ClientCommand::SetDirection { .. }));
+        assert!(stop.is_some_and(|s| dir.is_some_and(|d| s < d)));
+    }
+
+    /// Boards without a lever keep the toggles.
+    #[test]
+    fn no_lever_keeps_toggle() {
+        let mut state = DomainState::new();
+        let mut out = heapless::Vec::new();
+        assert!(state.acquire_addr("3", &mut out));
+        out.clear();
+        assert!(state.apply_action(Action::DirectionToggle, true, &mut out));
+        assert_eq!(directions(&out).len(), 1);
     }
 
     fn roster_entry(name: &str, address: i32, length: char) -> RosterEntry {

@@ -1,10 +1,10 @@
-//! Input events and the drivers every board shares (encoder, I2C).
+//! Input events and the drivers every board shares (encoder decoding,
+//! TCA9555 expanders, debounced MCU buttons).
 //!
-//! Keypad, extra buttons, and MCP expanders are compiled from
-//! [`crate::board::variants`] so a variant feature is not named here.
 //! Drivers emit [`crate::board::raw::RawEvent`] to `RAW_CHANNEL`;
 //! the board bridge maps them to [`InputEvent`] on `INPUT_CHANNEL`.
 
+pub mod buttons;
 pub mod quadrature;
 pub mod tca9555;
 

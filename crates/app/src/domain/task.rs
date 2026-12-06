@@ -482,9 +482,9 @@ fn has_oled() -> bool {
     crate::board::platform::variant().has_oled()
 }
 
-/// TinyC6 VBUS sense (`BatterySample.charging`). Other variants stay false.
+/// USB-C cable plugged in (battery sample, charger status or CC lines).
 fn usb_powered(battery: Option<crate::power::state::BatterySample>) -> bool {
-    battery.is_some_and(|b| b.charging)
+    battery.is_some_and(|b| b.charging) || crate::power::state::usb_power()
 }
 
 /// Last domain-loop pulse; [`watchdog_task`] resets the MCU if this stalls.
@@ -618,6 +618,51 @@ pub async fn task() {
         {
             Either3::First(ev) => {
                 last_activity = Instant::now();
+                // Lever position first: it must be tracked on the splash and
+                // while the panel is blanked too, or the domain keeps a stale
+                // direction and no centre lock (D25).
+                ui.state.disturbance.poll_signal();
+                let lever_event = matches!(
+                    ev,
+                    input::InputEvent::DirectionSet(_) | input::InputEvent::DirectionNeutral
+                );
+                match ev {
+                    input::InputEvent::DirectionSet(_)
+                        if ui.state.disturbance.active(Instant::now()) =>
+                    {
+                        info!("domain: lever deferred (disturbance window)");
+                        deferred_lever = Some(ev);
+                        ui.state.set_lever_neutral(true);
+                        continue;
+                    }
+                    input::InputEvent::DirectionSet(dir) => {
+                        deferred_lever = None;
+                        spdt_direction = dir;
+                        ui.state.set_lever_neutral(false);
+                    }
+                    input::InputEvent::DirectionNeutral => {
+                        deferred_lever = None;
+                        ui.state.set_lever_neutral(true);
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    ev,
+                    input::InputEvent::DirectionSet(_)
+                        | input::InputEvent::DirectionNeutral
+                        | input::InputEvent::EncoderButton
+                ) && !ui.state.current_slot_has_loco()
+                {
+                    info!(
+                        "domain: {:?} — no loco on this throttle, nothing to drive",
+                        crate::brief::Brief(&ev)
+                    );
+                }
+                if display_blanked && lever_event {
+                    // Wake the panel and still apply the lever to the loco.
+                    crate::ui::DISPLAY_ON.sender().send(true);
+                    display_blanked = false;
+                }
                 if display_blanked {
                     crate::ui::DISPLAY_ON.sender().send(true);
                     display_blanked = false;
@@ -659,25 +704,6 @@ pub async fn task() {
                         crate::system::reset(crate::system::ResetReason::ProgrammingMode);
                     }
                     ui.state.disturbance.poll_signal();
-                    match ev {
-                        input::InputEvent::DirectionSet(_)
-                            if ui.state.disturbance.active(Instant::now()) =>
-                        {
-                            deferred_lever = Some(ev);
-                            ui.state.set_lever_neutral(true);
-                            continue;
-                        }
-                        input::InputEvent::DirectionSet(dir) => {
-                            deferred_lever = None;
-                            spdt_direction = dir;
-                            ui.state.set_lever_neutral(false);
-                        }
-                        input::InputEvent::DirectionNeutral => {
-                            deferred_lever = None;
-                            ui.state.set_lever_neutral(true);
-                        }
-                        _ => {}
-                    }
                     flush_cmds(&cmd_tx, &mut out, &mut last_cmd).await;
                     out.clear();
                     if net::http_ota_busy() {

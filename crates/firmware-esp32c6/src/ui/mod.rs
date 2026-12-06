@@ -1,4 +1,4 @@
-//! UI: shared adapter/strings/statics from `longfred-app` plus the SSD1306 renderer.
+//! UI: shared adapter/strings/statics from `longfred-app` plus the panel task.
 
 pub use longfred_app::ui::*;
 

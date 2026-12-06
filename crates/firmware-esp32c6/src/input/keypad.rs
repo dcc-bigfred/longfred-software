@@ -1,13 +1,13 @@
 //! 3×4 matrix keypad scanner (markwtech).
 //!
 //! Rows are driven low one at a time; columns are read with pull-ups (active-low).
-//! Pin numbers come from [`crate::board::variants::markwtech`].
+//! Pin numbers come from [`crate::board::pins`].
 
 use embassy_time::{Duration, Timer};
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Level, Output, OutputConfig, Pull};
 
+use crate::board::pins::{KEYPAD_COL_PINS, KEYPAD_MAP, KEYPAD_ROW_PINS};
 use crate::board::raw::{ButtonId, RawEvent, RawSender};
-use crate::board::variants::markwtech::{KEYPAD_COL_PINS, KEYPAD_MAP, KEYPAD_ROW_PINS};
 
 const POLL_MS: u64 = 15;
 const DEBOUNCE_TICKS: u8 = 2;

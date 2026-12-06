@@ -12,12 +12,16 @@
 #![allow(missing_docs)]
 
 pub mod board;
+pub mod brief;
 pub mod config;
 pub mod domain;
+pub mod hal;
 pub mod input;
 pub mod link;
 pub mod loconet;
 pub mod net;
+pub mod ota;
+pub mod overlay;
 pub mod power;
 pub mod storage;
 pub mod system;

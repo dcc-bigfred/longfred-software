@@ -364,6 +364,7 @@ impl Usb1Host {
             ep_type,
             max_packet,
             toggle: false,
+            armed: false,
         };
         self.next_ptd += 1;
         self.next_buf += len;
@@ -371,13 +372,22 @@ impl Usb1Host {
         Some(p)
     }
 
-    /// Release all pipes (after a detach / before re-enumeration).
+    /// Release all pipes (after a detach / before re-enumeration). A
+    /// transfer abandoned half-way may still be active: the PTDs are skipped
+    /// while they are cleared (as in [`Pipe::disarm`]).
     pub fn free_pipes(&mut self) {
+        let all = (1u32 << PTD_COUNT) - 1;
+        pac::USBHSH
+            .atlptds()
+            .write_value(pac::usbhsh::regs::Atlptds(all));
         for i in 0..PTD_COUNT {
             for w in 0..4 {
                 ptd_write(i, w, 0);
             }
         }
+        pac::USBHSH
+            .atlptds()
+            .write_value(pac::usbhsh::regs::Atlptds(0));
         DONE.store(0, Ordering::Release);
         self.next_ptd = 0;
         self.next_buf = BUF_BASE;
@@ -396,26 +406,42 @@ pub struct Pipe {
     /// Data toggle kept between bulk transfers (the controller updates `DT`
     /// in the PTD; read back after each transfer).
     toggle: bool,
-}
-
-/// Deactivates the PTD if a transfer future is dropped half-way.
-struct Armed(usize);
-
-impl Drop for Armed {
-    fn drop(&mut self) {
-        let skip = pac::USBHSH.atlptds().read().0;
-        pac::USBHSH
-            .atlptds()
-            .write_value(pac::usbhsh::regs::Atlptds(skip | (1 << self.0)));
-        ptd_write(self.0, 3, ptd_read(self.0, 3) & !W3_A);
-        ptd_write(self.0, 0, ptd_read(self.0, 0) & !1);
-        pac::USBHSH
-            .atlptds()
-            .write_value(pac::usbhsh::regs::Atlptds(skip & !(1 << self.0)));
-    }
+    /// The PTD was activated and its completion not seen: the transfer
+    /// future was dropped half-way (timeout, `select`). Cleaned up by the
+    /// next transfer on this pipe ([`Pipe::disarm`]) or [`Usb1Host::free_pipes`].
+    armed: bool,
 }
 
 impl Pipe {
+    /// Deactivate the PTD of a transfer abandoned half-way, before the pipe
+    /// buffer or PTD is touched again.
+    ///
+    /// Lazily here instead of a `Drop` guard in [`Pipe::run`]: a guard makes
+    /// every future that contains a USB transfer non-trivially droppable —
+    /// ~16 KiB of drop glue in the AX image, 4.7 KiB of it in the driver
+    /// overlay (`mem-optimizations.md` A2). The buffer and the PTD belong to
+    /// the pipe, so a transfer left active until then only writes memory of
+    /// this pipe; a late IN packet in that window is acknowledged and lost.
+    /// [DO WERYFIKACJI na płytce: timeout EP0 w trakcie startu dongla,
+    /// odłączenie w trakcie transferu bulk, ponowna enumeracja.]
+    fn disarm(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let bit = 1 << self.ptd;
+        let skip = pac::USBHSH.atlptds().read().0;
+        pac::USBHSH
+            .atlptds()
+            .write_value(pac::usbhsh::regs::Atlptds(skip | bit));
+        ptd_write(self.ptd, 3, ptd_read(self.ptd, 3) & !W3_A);
+        ptd_write(self.ptd, 0, ptd_read(self.ptd, 0) & !1);
+        pac::USBHSH
+            .atlptds()
+            .write_value(pac::usbhsh::regs::Atlptds(skip & !bit));
+        DONE.fetch_and(!bit, Ordering::AcqRel);
+    }
+
     fn reset_ptd(&self) {
         for w in 0..4 {
             ptd_write(self.ptd, w, 0);
@@ -439,7 +465,8 @@ impl Pipe {
         self.buf_len
     }
 
-    /// One PTD transaction: `len` bytes (OUT data already in the buffer).
+    /// One PTD transaction: `len` bytes (OUT data already in the buffer;
+    /// callers [`Pipe::disarm`] before filling it).
     async fn run(&mut self, token: Token, len: usize, dt: Option<bool>) -> Result<usize, UsbError> {
         if len > self.buf_len || len > 0x7FFF {
             return Err(UsbError::TooLarge);
@@ -457,7 +484,7 @@ impl Pipe {
         ptd_write(self.ptd, 1, w1);
         ptd_write(self.ptd, 2, w2);
         ptd_write(self.ptd, 3, w3);
-        let guard = Armed(self.ptd);
+        self.armed = true;
         ptd_write(self.ptd, 0, w0);
         let ptd = self.ptd;
         let st = poll_fn(|cx| {
@@ -472,7 +499,7 @@ impl Pipe {
             }
         })
         .await;
-        core::mem::forget(guard);
+        self.armed = false;
         DONE.fetch_and(!(1 << ptd), Ordering::AcqRel);
         if st == u32::MAX {
             return Err(UsbError::Detached);
@@ -510,6 +537,7 @@ impl Pipe {
         if data.len() > self.buf_len {
             return Err(UsbError::TooLarge);
         }
+        self.disarm();
         self.copy_in(data);
         self.run(Token::Out, data.len(), None).await?;
         if zlp
@@ -529,6 +557,7 @@ impl Pipe {
     /// # Errors
     /// [`UsbError`].
     pub async fn bulk_in(&mut self, buf: &mut [u8]) -> Result<usize, UsbError> {
+        self.disarm();
         let want = buf.len().min(self.buf_len) / usize::from(self.max_packet.max(1))
             * usize::from(self.max_packet.max(1));
         let n = self
@@ -545,6 +574,7 @@ impl Pipe {
     /// # Errors
     /// [`UsbError`].
     pub async fn control(&mut self, setup: [u8; 8], data: &mut [u8]) -> Result<usize, UsbError> {
+        self.disarm();
         self.copy_in(&setup);
         self.run(Token::Setup, 8, Some(false)).await?;
         let len = usize::from(u16::from_le_bytes([setup[6], setup[7]])).min(data.len());

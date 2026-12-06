@@ -20,6 +20,9 @@ pub struct VariantDescriptor {
     pub has_keypad: bool,
     pub has_pot: bool,
     pub auto_pair_when_unconfigured: bool,
+    /// Gray-code steps per encoder detent
+    /// ([`crate::input::quadrature::DETENT_STEPS`] or `HALF_CYCLE_STEPS`).
+    pub encoder_detent_steps: i8,
 }
 
 impl VariantDescriptor {

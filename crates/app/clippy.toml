@@ -1,4 +1,4 @@
 # clippy.toml — longfred-app (shared firmware logic, no HAL).
 
 # Names used in docs without backticks ("..": keep clippy's defaults).
-doc-valid-idents = ["WiThrottle", "LocoNet", "BigFred", "LongFred", "WiFi", "EStop", "GD25Q64", "SGM41511", "BQ25601", "TCA9555", "SSD1306", "SSD1315", "GigaDevice", ".."]
+doc-valid-idents = ["WiThrottle", "LocoNet", "BigFred", "LongFred", "WiFi", "EStop", "GD25Q64", "SGM41511", "BQ25601", "TCA9555", "SSD1306", "SSD1315", "GigaDevice", "MarkWTech", "TinyC6", "AiEsp32RotaryEncoder", "NiMH", ".."]

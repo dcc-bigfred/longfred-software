@@ -5,6 +5,7 @@
 //! Sector layout: `magic u32 | seq u32 | len u16 | payload[len] | crc32(payload)`.
 //! The payload is the encoded [`PersistRecord`] (which has its own CRC too).
 
+use crate::brief::Brief;
 use longfred_proto::persist::{PersistRecord, crc32};
 
 use super::state::PersistBackend;
@@ -51,6 +52,15 @@ impl<T: NorFlash> NorFlash for &mut T {
 pub struct SharedNor<'a, M: embassy_sync::blocking_mutex::raw::RawMutex, F> {
     inner: &'a embassy_sync::mutex::Mutex<M, F>,
 }
+
+// Manual: only the reference is copied (a derive would want `M, F: Clone`).
+impl<M: embassy_sync::blocking_mutex::raw::RawMutex, F> Clone for SharedNor<'_, M, F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M: embassy_sync::blocking_mutex::raw::RawMutex, F> Copy for SharedNor<'_, M, F> {}
 
 impl<'a, M: embassy_sync::blocking_mutex::raw::RawMutex, F> SharedNor<'a, M, F> {
     #[must_use]
@@ -121,10 +131,13 @@ impl<F: NorFlash> AbStore<F> {
 
 impl<F: NorFlash> PersistBackend for AbStore<F> {
     async fn load(&mut self) -> Option<PersistRecord> {
-        let mut a = [0u8; SECTOR];
-        let mut b = [0u8; SECTOR];
-        let ra = self.read_slot(0, &mut a).await;
-        let rb = self.read_slot(1, &mut b).await;
+        // One sector buffer (4 KiB less in the storage task,
+        // `mem-optimizations.md` R1): slot 0 is read again only when it is
+        // the one to decode.
+        let mut buf = [0u8; SECTOR];
+        let ra = self.read_slot(0, &mut buf).await;
+        let rb = self.read_slot(1, &mut buf).await;
+        let mut in_buf = 1;
         // Newest first; fall back to the other copy if the record does not decode.
         let mut order = [(0usize, ra), (1usize, rb)];
         if rb.map(|(s, _)| s) > ra.map(|(s, _)| s) {
@@ -132,7 +145,13 @@ impl<F: NorFlash> PersistBackend for AbStore<F> {
         }
         for (slot, info) in order {
             let Some((seq, len)) = info else { continue };
-            let buf = if slot == 0 { &a } else { &b };
+            if slot != in_buf {
+                // Changed in between (cannot while the task owns U2): skip.
+                if self.read_slot(slot, &mut buf).await != info {
+                    continue;
+                }
+                in_buf = slot;
+            }
             if let Some(rec) = PersistRecord::decode(&buf[HEADER..HEADER + len]) {
                 self.newest = Some((slot, seq));
                 return Some(rec);
@@ -167,11 +186,11 @@ impl<F: NorFlash> PersistBackend for AbStore<F> {
         buf[end..end + 4].copy_from_slice(&crc.to_le_bytes());
         let addr = self.slot_addr(target);
         if let Err(e) = self.flash.erase_sector(addr).await {
-            log::warn!("storage: erase failed: {e:?}");
+            log::warn!("storage: erase failed: {e:?}", e = Brief(&e));
             return false;
         }
         if let Err(e) = self.flash.write(addr, &buf[..end + 4]).await {
-            log::warn!("storage: write failed: {e:?}");
+            log::warn!("storage: write failed: {e:?}", e = Brief(&e));
             return false;
         }
         self.newest = Some((target, seq));
@@ -261,6 +280,34 @@ mod tests {
         assert_eq!(s.newest.map(|n| n.0), Some(1));
         assert!(block(s.store(&rec("c"))));
         assert_eq!(s.newest.map(|n| n.0), Some(0));
+    }
+
+    #[test]
+    fn newest_copy_in_either_slot_wins_and_a_bad_one_falls_back() {
+        let mut s = AbStore::new(FakeNor::new(), 0);
+        let _ = block(s.load());
+        for n in ["a", "b", "c"] {
+            assert!(block(s.store(&rec(n))));
+        }
+        // "c" in slot 0 (seq 3), "b" in slot 1 (seq 2).
+        let mut fresh = AbStore::new(s.into_inner(), 0);
+        assert_eq!(
+            block(fresh.load()).map(|r| r.device.name),
+            Some(rec("c").device.name)
+        );
+        assert_eq!(fresh.newest, Some((0, 3)));
+        // Newest copy with a valid CRC but an undecodable record: the older.
+        let mut flash = fresh.into_inner();
+        let len = usize::from(u16::from_le_bytes([flash.mem[8], flash.mem[9]]));
+        flash.mem[HEADER..HEADER + len].fill(0xEE);
+        let crc = crc32(&flash.mem[HEADER..HEADER + len]);
+        flash.mem[HEADER + len..HEADER + len + 4].copy_from_slice(&crc.to_le_bytes());
+        let mut fresh = AbStore::new(flash, 0);
+        assert_eq!(
+            block(fresh.load()).map(|r| r.device.name),
+            Some(rec("b").device.name)
+        );
+        assert_eq!(fresh.newest, Some((1, 2)));
     }
 
     #[test]
