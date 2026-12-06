@@ -53,6 +53,7 @@ async fn run<PIN>(
         .enable_pin_with_cal::<PIN, AdcCalBasic<ADC1<'static>>>(battery_pin, Attenuation::_11dB);
     let mut adc = Adc::new(adc1, adc_config);
     let tx = BATTERY.sender();
+    log::info!("battery: pack_mah={}", power::PACK_MAH);
 
     loop {
         let mut sum = 0u32;

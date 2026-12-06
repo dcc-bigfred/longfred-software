@@ -2,7 +2,7 @@
 //!
 //! Host tool, not firmware runtime. Workspace `expect_used` / `panic` / `unwrap_used`
 //! denies target on-device code; a missing `OUT_DIR` or a bad
-//! `LONGFRED_BATTERY_FACTOR` must still fail the build loudly.
+//! `LONGFRED_BATTERY_FACTOR` or `LONGFRED_PACK_MAH` must still fail the build loudly.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -13,6 +13,7 @@ use std::path::Path;
 fn main() {
     linker_be_nice();
     emit_battery_factor();
+    emit_pack_mah();
     println!("cargo:rustc-link-arg=-Tlinkall.x");
 }
 
@@ -43,6 +44,37 @@ fn emit_battery_factor() {
         }
     };
     fs::write(dest, contents).expect("write battery_factor.rs");
+}
+
+fn emit_pack_mah() {
+    println!("cargo:rerun-if-env-changed=LONGFRED_PACK_MAH");
+    let out_dir = env::var("OUT_DIR").expect("OUT_DIR");
+    let dest = Path::new(&out_dir).join("pack_mah.rs");
+    let contents = match env::var("LONGFRED_PACK_MAH") {
+        Ok(raw) if !raw.is_empty() => {
+            let value: u16 = raw.parse().unwrap_or_else(|_| {
+                panic!("LONGFRED_PACK_MAH must be an integer number of mAh, got {raw:?}")
+            });
+            assert!(
+                (100..=5000).contains(&value),
+                "LONGFRED_PACK_MAH must be in 100..=5000 mAh, got {value}"
+            );
+            format!(
+                "/// Pack capacity in mAh (build-time override).\n\
+                 /// Charge current is `round(PACK_MAH * k / 60) * 60` mA, k = 0.5 or 0.9, capped at 960.\n\
+                 pub const PACK_MAH: u16 = {value};\n"
+            )
+        }
+        _ => {
+            "/// Pack capacity in mAh. Reference cell is the 1200 mAh Akyga pack.\n\
+             ///\n\
+             /// Override at build time with `LONGFRED_PACK_MAH` / Makefile `PACK_MAH`.\n\
+             /// Charge current is `round(PACK_MAH * k / 60) * 60` mA, k = 0.5 or 0.9, capped at 960.\n\
+             pub const PACK_MAH: u16 = 1200;\n"
+                .into()
+        }
+    };
+    fs::write(dest, contents).expect("write pack_mah.rs");
 }
 
 fn linker_be_nice() {

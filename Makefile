@@ -32,6 +32,12 @@ ifdef BATTERY_FACTOR
 export LONGFRED_BATTERY_FACTOR := $(BATTERY_FACTOR)
 endif
 
+# Pack capacity in mAh. Sets charge current. Default 1200 (Akyga LP503759).
+#   make flash VARIANT=longfred-v1 PACK_MAH=1440
+ifdef PACK_MAH
+export LONGFRED_PACK_MAH := $(PACK_MAH)
+endif
+
 .PHONY: all build build-release build-all build-all-release \
 	build-longfred-v1 build-markwtech-v1-1 \
 	flash flash-markwtech-v1-1 \
@@ -50,7 +56,7 @@ help:
 	@echo "  size / check-size       - release-build all variants + ESP32-C6 flash/RAM report"
 	@echo "  check-size-only         - check existing dist/*.elf (no cargo; used by CI)"
 	@echo "  test                    - cargo test -p longfred-proto and longfred-ui (host)"
-	@echo "  lint                    - rustfmt --check on the workspace"
+	@echo "  lint                    - rustfmt --check, clippy longfred-ui, variant-cfg guard"
 	@echo "  flash [VARIANT=...]     - cargo run (build + espflash) for VARIANT"
 	@echo "  flash-markwtech-v1-1    - flash v1.1 (TinyC6 USB Serial/JTAG, /dev/ttyACM0)"
 	@echo "  all                     - build + test (default)"
@@ -58,6 +64,7 @@ help:
 	@echo "VARIANT (default: $(VARIANT)): $(VARIANTS)"
 	@echo "ESPFLASH_PORT             - override serial device (default: /dev/ttyACM0)"
 	@echo "BATTERY_FACTOR            - optional ADC scale override (any variant)"
+	@echo "PACK_MAH                  - pack capacity in mAh (default 1200)"
 
 build:
 	$(CARGO) build -p $(PACKAGE) --target-dir $(TARGET_DIR) $(FEATURES)
@@ -99,6 +106,7 @@ test:
 lint:
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy -p longfred-ui --all-targets --target x86_64-unknown-linux-gnu -- --no-deps -D warnings
+	./scripts/check-variant-cfgs.sh
 
 flash:
 	ESPFLASH_PORT=$(ESPFLASH_PORT) $(CARGO) run -p $(PACKAGE) \

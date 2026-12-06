@@ -4,6 +4,7 @@
 pub const USE_BATTERY_TEST: bool = true;
 
 include!(concat!(env!("OUT_DIR"), "/battery_factor.rs"));
+include!(concat!(env!("OUT_DIR"), "/pack_mah.rs"));
 
 /// Default display mode: icon + percent (when `USE_BATTERY_TEST`).
 pub const USE_BATTERY_PERCENT_WITH_ICON: bool = false;
