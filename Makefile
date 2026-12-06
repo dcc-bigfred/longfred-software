@@ -9,6 +9,9 @@
 #   make size                          # flash/RAM report for all images
 #   make test                          # host tests (proto, ui, app, wpa, build-support)
 #   make build-v1b                     # LongFred v1b (LPC55S69, separate workspace)
+#   make build VARIANT=linux-amd64     # emulator for Linux (not an ESP image)
+#   make run VARIANT=linux-amd64 EMU_ARGS="--board longfred-v1a-rev2 --scale 6"
+#   make run VARIANT=linux-amd64 EMU_ARGS="--server localhost:12090"   # network needs passt
 
 CARGO ?= cargo
 PACKAGE := longfred-firmware-esp32c6
@@ -23,8 +26,14 @@ ifeq ($(VARIANT),longfred-v1a)
 $(error LongFred v1a needs a board revision: VARIANT=longfred-v1a-rev1 (first batch, mirrored J6 joystick) or VARIANT=longfred-v1a-rev2)
 endif
 
-ifeq ($(filter $(VARIANT),$(VARIANTS)),)
-$(error unknown VARIANT='$(VARIANT)'; choose one of: $(VARIANTS))
+# The emulator (crates/firmware-linux) is a variant of the Makefile only: it
+# has no Cargo feature and no image, and `--board` picks the emulated board.
+EMU_VARIANT := linux-amd64
+EMU_ARGS ?=
+EMU_PACKAGE := longfred-firmware-linux
+
+ifeq ($(filter $(VARIANT),$(VARIANTS) $(EMU_VARIANT)),)
+$(error unknown VARIANT='$(VARIANT)'; choose one of: $(VARIANTS) $(EMU_VARIANT))
 endif
 
 # Power source: empty = the board's own (v1a: Li-Po); `aaa` = 3xAAA on
@@ -76,7 +85,7 @@ endif
 .PHONY: all build build-release build-all build-all-release \
 	$(addprefix build-,$(IMAGES)) \
 	flash flash-markwtech-v1-1 \
-	size check-size check-size-only test lint help \
+	run debug-run-linux size check-size check-size-only test lint help \
 	build-v1b build-v1b-release flash-v1b size-v1b clippy-v1b \
 	bootloader-v1b flash-bootloader-v1b dist-v1b rtw89-tables
 
@@ -85,6 +94,8 @@ all: build test
 help:
 	@echo "Targets:"
 	@echo "  build [VARIANT=...]     - cargo build -p $(PACKAGE) (debug)"
+	@echo "  run VARIANT=$(EMU_VARIANT) [EMU_ARGS=...] - the Linux emulator (longfred-emu --help)"
+	@echo "  debug-run-linux [EMU_ARGS=...] - build and run the Linux emulator (any VARIANT)"
 	@echo "  build-release [VARIANT] - release build for one variant"
 	@echo "  build-all               - debug build for every image"
 	@echo "  build-all-release       - release build for every image"
@@ -92,8 +103,8 @@ help:
 	@echo "                            $(IMAGES)"
 	@echo "  size / check-size       - release-build all images + ESP32-C6 flash/RAM report"
 	@echo "  check-size-only         - check existing dist/*.elf (no cargo; used by CI)"
-	@echo "  test                    - cargo test -p longfred-proto and longfred-ui (host)"
-	@echo "  lint                    - rustfmt --check, clippy longfred-ui, variant-cfg guard"
+	@echo "  test                    - host tests (proto, app, ui, Wi-Fi crates, the emulator)"
+	@echo "  lint                    - rustfmt --check, clippy (ui, Wi-Fi crates, emulator), variant-cfg guard"
 	@echo "  flash [VARIANT=...]     - cargo run (build + espflash) for VARIANT"
 	@echo "  flash-markwtech-v1-1    - flash v1.1 (TinyC6 USB Serial/JTAG, /dev/ttyACM0)"
 	@echo "  build-v1b / -release    - LongFred v1b (LPC55S69, crates/firmware-lpc55);"
@@ -111,18 +122,35 @@ help:
 	@echo "                            dist/<image>.ovl (driver overlay for U2, D36)"
 	@echo "  all                     - build + test (default)"
 	@echo ""
-	@echo "VARIANT (default: $(VARIANT)): $(VARIANTS)"
+	@echo "VARIANT (default: $(VARIANT)): $(VARIANTS) $(EMU_VARIANT)"
 	@echo "POWER                     - empty (board default) or aaa (LongFred v1a on 3xAAA)"
 	@echo "WIFI_TX_LIMIT=1           - cap Wi-Fi TX power at the board limit (off by default)"
 	@echo "ESPFLASH_PORT             - override serial device (default: /dev/ttyACM0)"
 	@echo "BATTERY_FACTOR            - optional ADC scale override (any variant)"
 	@echo "PACK_MAH                  - pack capacity in mAh (default 1200)"
 
+ifeq ($(VARIANT),$(EMU_VARIANT))
+build:
+	$(CARGO) build -p $(EMU_PACKAGE) --target x86_64-unknown-linux-gnu
+
+run: debug-run-linux
+
+build-release:
+	$(CARGO) build -p $(EMU_PACKAGE) --release --target x86_64-unknown-linux-gnu
+else
 build:
 	$(CARGO) build -p $(PACKAGE) --target-dir $(TARGET_DIR) $(FEATURES)
 
+run:
+	@echo "run: only for VARIANT=$(EMU_VARIANT) (the ESP images are flashed: make flash; or make debug-run-linux)" >&2; exit 1
+
 build-release:
 	$(CARGO) build -p $(PACKAGE) --release --bin $(BIN) --target-dir $(TARGET_DIR) $(FEATURES)
+endif
+
+# The emulator, whatever VARIANT is: builds if needed and passes EMU_ARGS on.
+debug-run-linux:
+	$(CARGO) run -p $(EMU_PACKAGE) --target x86_64-unknown-linux-gnu -- $(EMU_ARGS)
 
 # Shell snippet: image name in $$i → make arguments (`<variant>-aaa` = POWER=aaa).
 IMAGE_ARGS = case $$i in *-aaa) echo "VARIANT=$${i%-aaa} POWER=aaa";; *) echo "VARIANT=$$i";; esac
@@ -166,6 +194,9 @@ test:
 	$(CARGO) test -p longfred-rtl8852b --target x86_64-unknown-linux-gnu
 	$(CARGO) test -p longfred-ui --target x86_64-unknown-linux-gnu
 	$(CARGO) test -p longfred-image-tool --target x86_64-unknown-linux-gnu
+	# The emulator: needs libsdl2-dev; its network tests need passt and user namespaces
+	# (they say so and pass without; LONGFRED_REQUIRE_NET_TESTS=1 makes that a failure).
+	$(CARGO) test -p $(EMU_PACKAGE) --target x86_64-unknown-linux-gnu
 	$(CARGO) test -p longfred-ui --target x86_64-unknown-linux-gnu --profile release-assertions
 
 lint:
@@ -176,11 +207,16 @@ lint:
 	# Wi-Fi driver crates of v1b (pedantic as errors; tests excluded like elsewhere).
 	$(CARGO) clippy -p longfred-wpa -p longfred-80211 -p longfred-aic8800 -p longfred-rtl8821a -p longfred-rtl8852b --target x86_64-unknown-linux-gnu -- -D warnings
 	$(CARGO) clippy -p longfred-image-tool --target x86_64-unknown-linux-gnu -- --no-deps -D warnings
+	$(CARGO) clippy -p $(EMU_PACKAGE) --all-targets --target x86_64-unknown-linux-gnu -- --no-deps -D warnings
 	./scripts/check-variant-cfgs.sh
 
 flash:
+ifeq ($(VARIANT),$(EMU_VARIANT))
+	@echo "flash: VARIANT=$(EMU_VARIANT) is the emulator, there is nothing to flash (make run)" >&2; exit 1
+else
 	ESPFLASH_PORT=$(ESPFLASH_PORT) $(CARGO) run -p $(PACKAGE) \
 	  --target-dir $(TARGET_DIR) $(FEATURES)
+endif
 
 # --- LongFred v1b (LPC55S69): own workspace, embassy-nxp from git ---
 V1B_DIR := crates/firmware-lpc55

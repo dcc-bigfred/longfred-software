@@ -2,6 +2,8 @@
 //! function keys with two shift layers + encoder + direction lever, and the
 //! TCA9555 pin map of both (same schematic sheets, plan v1a D40).
 
+pub mod markwtech;
+
 use embassy_time::Instant;
 use longfred_proto::model::Direction;
 

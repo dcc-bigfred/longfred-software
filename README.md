@@ -63,5 +63,12 @@ v1b settings and the Wi-Fi module firmware go over USB with the Web Serial page 
 ## Host tests
 
 ```bash
-make test   # build-support, proto, app, wpa, ui (incl. release-assertions)
+make test   # build-support, proto, app, wpa, ui (incl. release-assertions), the emulator
 ```
+
+## Emulator (Linux)
+
+The handset's firmware logic also runs on a PC, with a clickable picture of
+the handset: `make debug-run-linux` (needs `libsdl2-dev`; `passt` for the
+network). Keys, mouse, scripts and limits:
+[crates/firmware-linux/README.md](crates/firmware-linux/README.md).

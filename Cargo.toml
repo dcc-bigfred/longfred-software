@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/aic8800", "crates/app", "crates/ieee80211", "crates/rtl8821a", "crates/rtl8852b", "crates/build-support", "crates/firmware-esp32c6", "crates/image-tool", "crates/proto", "crates/ui", "crates/wpa"]
+members = ["crates/aic8800", "crates/app", "crates/ieee80211", "crates/rtl8821a", "crates/rtl8852b", "crates/build-support", "crates/firmware-esp32c6", "crates/firmware-linux", "crates/image-tool", "crates/proto", "crates/ui", "crates/wpa"]
 default-members = ["crates/aic8800", "crates/build-support", "crates/ieee80211", "crates/rtl8821a", "crates/rtl8852b", "crates/proto", "crates/ui", "crates/wpa"]
 # LongFred v1b (LPC55S69) is its own workspace: embassy-nxp comes from git and
 # the embassy crates are patched to the same revision, which must not leak into
@@ -43,6 +43,13 @@ opt-level = "s"
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+
+# Host only: the picture of the emulator's window (crates/firmware-linux).
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
 
 [profile.dev.package.esp-radio]
 opt-level = 3

@@ -34,6 +34,19 @@ jobs:
         with:
           workspaces: .
 
+      # The Linux emulator (crates/firmware-linux) links SDL2 and its network
+      # tests run `passt` in a network namespace of their own.
+      - name: Install SDL2 and passt for the emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsdl2-dev passt iproute2
+
+      - name: Allow user namespaces (Ubuntu 24.04 restricts them with AppArmor)
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       - name: Run tests
         run: cargo test -p longfred-proto --target x86_64-unknown-linux-gnu
       - name: build-support host tests
@@ -50,6 +63,14 @@ jobs:
           cargo test -p longfred-rtl8821a --target x86_64-unknown-linux-gnu
           cargo test -p longfred-rtl8852b --target x86_64-unknown-linux-gnu
 
+      - name: longfred-emu host tests (the emulator; network tests must run, not skip)
+        env:
+          LONGFRED_REQUIRE_NET_TESTS: "1"
+        run: cargo test -p longfred-firmware-linux --target x86_64-unknown-linux-gnu
+
+      - name: longfred-emu release build
+        run: cargo build -p longfred-firmware-linux --release --target x86_64-unknown-linux-gnu
+
       - name: rustfmt check
         run: cargo fmt --all -- --check
 
@@ -60,6 +81,11 @@ jobs:
           # gaps are tracked separately and must not block this PR.
           cargo clippy -p longfred-proto --target x86_64-unknown-linux-gnu -- \
             -A rustdoc::missing_docs -A missing_docs
+
+      - name: clippy (longfred-emu, host; warnings are errors)
+        run: |
+          cargo clippy -p longfred-firmware-linux --all-targets --target x86_64-unknown-linux-gnu -- \
+            --no-deps -D warnings
 
   clippy:
     name: Clippy firmware (${{ matrix.variant }})
