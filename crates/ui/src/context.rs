@@ -1,6 +1,7 @@
 //! Borrowed render / input context (no `DomainState`, no embassy).
 
 use longfred_proto::LocoSource;
+use longfred_proto::input_map::FN_LOGICAL_KEYS;
 use longfred_proto::model::{
     MAX_FOUND_SERVERS, MAX_FOUND_SSIDS, RosterEntry, ThrottleSlot, TrackPower,
 };
@@ -138,8 +139,8 @@ pub struct UiEnv {
     pub app_name: &'static str,
     /// Firmware version string.
     pub fw_version: &'static str,
-    /// Map of `LongFred` Fn keys to DCC function numbers.
-    pub fn_to_dcc: [u8; 11],
+    /// Map of `LongFred` logical Fn keys (all shift layers) to DCC function numbers.
+    pub fn_to_dcc: [u8; FN_LOGICAL_KEYS],
     /// `#` opens the function list on this variant.
     pub hash_shows_functions: bool,
     /// SSIDs compiled into firmware.

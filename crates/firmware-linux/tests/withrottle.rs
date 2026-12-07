@@ -662,6 +662,91 @@ fn the_second_run_reaches_the_server_and_the_last_loco_without_a_key() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Script that presses each of the 27 key and shift combinations of the
+/// shift-functions plan on the real buttons, in the order of the function
+/// numbers (plain F0..F8, with Shift1, with Shift2). A shift goes down just
+/// before its key and comes up just after it, or before it, in turn.
+fn function_keys_script() -> String {
+    let mut script = String::from("wait 12000\n");
+    for n in 0..27 {
+        let key = n % 9;
+        let shift = match n / 9 {
+            0 => None,
+            1 => Some("shift1"),
+            _ => Some("shift2"),
+        };
+        match shift {
+            None => {
+                let _ = writeln!(script, "tap f{key}");
+            }
+            Some(shift) => {
+                let _ = writeln!(script, "press {shift}");
+                let _ = writeln!(script, "press f{key}");
+                script.push_str("wait 150\n");
+                if key % 2 == 0 {
+                    let _ = writeln!(script, "release f{key}");
+                    let _ = writeln!(script, "release {shift}");
+                } else {
+                    let _ = writeln!(script, "release {shift}");
+                    let _ = writeln!(script, "release f{key}");
+                }
+            }
+        }
+        script.push_str("wait 300\n");
+    }
+    script.push_str("wait 1500\nquit\n");
+    script
+}
+
+#[test]
+fn shift1_and_shift2_with_f0_to_f8_toggle_functions_0_to_26_on_the_server() {
+    let test = "shift1_and_shift2_with_f0_to_f8_toggle_functions_0_to_26_on_the_server";
+    if !namespaced(test) {
+        return;
+    }
+    let passt = passt().expect("passt, checked outside");
+    let passt = passt.to_str().expect("utf-8 path");
+    let dir = scratch("shift-functions");
+    let server = WitServer::start();
+    first_run(&dir, passt, &server);
+    let _ = server.rest();
+
+    // The second run takes locomotive 3 by itself; then the buttons are
+    // pressed.
+    write(&dir.join("keys.script"), &function_keys_script());
+    let mut emulator = Emulator::start(&[
+        "--script",
+        dir.join("keys.script").to_str().expect("utf-8 path"),
+        "--state",
+        dir.join("state.bin").to_str().expect("utf-8 path"),
+        "--passt",
+        passt,
+    ]);
+    let mut seen = server
+        .wait_for("M0+S3<;>", Duration::from_secs(40))
+        .expect("the saved locomotive is acquired");
+    assert!(
+        emulator.finished(Duration::from_mins(1)),
+        "the script does not end"
+    );
+    seen.extend(server.rest());
+
+    // One "function on" per combination, in order, and no other function
+    // command (not an "off", not a forced one, not another function).
+    let acquired = seen
+        .iter()
+        .position(|l| l.starts_with("M0+S3<;>"))
+        .expect("the acquire is in the lines");
+    let commands: Vec<&str> = seen[acquired..]
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.contains("<;>F") || l.contains("<;>f"))
+        .collect();
+    let expected: Vec<String> = (0..27).map(|n| format!("M0A*<;>f1{n}")).collect();
+    assert_eq!(commands, expected, "all lines: {seen:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn stop_on_the_splash_while_connecting_enters_programming_mode() {
     let test = "stop_on_the_splash_while_connecting_enters_programming_mode";

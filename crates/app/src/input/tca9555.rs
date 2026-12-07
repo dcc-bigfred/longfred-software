@@ -86,6 +86,9 @@ pub struct ExpanderInputs {
     stable: [Option<u16>; 2],
     /// Candidate seen once, accepted when read again.
     candidate: [Option<u16>; 2],
+    /// Bits of buttons reported pressed and not yet reported released; kept
+    /// over [`Self::reset_chip`], so a release during an outage is not lost.
+    held: [u16; 2],
     lever: Option<u8>,
 }
 
@@ -96,6 +99,7 @@ impl ExpanderInputs {
             map,
             stable: [None, None],
             candidate: [None, None],
+            held: [0, 0],
             lever: None,
         }
     }
@@ -117,21 +121,38 @@ impl ExpanderInputs {
         self.stable[chip] = Some(bits);
         // Raw pins (low = contact closed): bring-up check of wiring.
         log::info!("tca9555 chip {chip}: inputs {bits:#06x}");
-        // First accepted read: report every pressed button and the lever.
+        // First accepted read: report every pressed button, the releases of
+        // buttons that were held before the reset, and the lever.
         let changed = prev.map_or(0xFFFF, |p| p ^ bits);
-        for m in self.map.iter().filter(|m| usize::from(m.chip) == chip) {
-            let mask = 1u16 << m.bit;
-            if let Some(id) = m.function.button()
-                && changed & mask != 0
-            {
-                let pressed = bits & mask == 0;
-                if prev.is_some() || pressed {
-                    log::info!(
-                        "input: {id:?} {}",
-                        if pressed { "pressed" } else { "released" }
-                    );
-                    out(RawEvent::Button(id, pressed));
+        // A shift pressed in the same read goes first, so that the keys of
+        // that read are taken in its layer.
+        for shifts_first in [true, false] {
+            for m in self.map.iter().filter(|m| usize::from(m.chip) == chip) {
+                let mask = 1u16 << m.bit;
+                let Some(id) = m.function.button() else {
+                    continue;
+                };
+                if changed & mask == 0 {
+                    continue;
                 }
+                let pressed = bits & mask == 0;
+                let is_shift = matches!(id, ButtonId::Shift1 | ButtonId::Shift2);
+                if (pressed && is_shift) != shifts_first {
+                    continue;
+                }
+                if prev.is_none() && !pressed && self.held[chip] & mask == 0 {
+                    continue;
+                }
+                log::info!(
+                    "input: {id:?} {}",
+                    if pressed { "pressed" } else { "released" }
+                );
+                if pressed {
+                    self.held[chip] |= mask;
+                } else {
+                    self.held[chip] &= !mask;
+                }
+                out(RawEvent::Button(id, pressed));
             }
         }
         self.update_lever(out);
@@ -582,6 +603,120 @@ mod tests {
         assert_eq!(
             feed(&mut i, 0, held),
             vec![RawEvent::Button(ButtonId::F0, true)]
+        );
+    }
+
+    /// Input word of chip 0 of the LongFred map with `pins` (`P0x` = x,
+    /// `P1x` = 8 + x) held low.
+    fn held_pins(pins: &[u8]) -> u16 {
+        pins.iter().fold(0xFFFF, |w, p| w & !(1u16 << p))
+    }
+
+    fn settle(i: &mut ExpanderInputs, chip: usize, bits: u16) -> std::vec::Vec<RawEvent> {
+        let mut v = feed(i, chip, bits);
+        v.extend(feed(i, chip, bits));
+        v
+    }
+
+    #[test]
+    fn a_shift_is_reported_before_the_keys_of_the_same_read() {
+        use crate::board::surfaces::LONGFRED_TCA9555;
+        // F7 = P00, F8 = P01, Shift1 = P02, Shift2 = P03.
+        for (pins, expected) in [
+            (
+                &[0u8, 2][..],
+                vec![
+                    RawEvent::Button(ButtonId::Shift1, true),
+                    RawEvent::Button(ButtonId::F7, true),
+                ],
+            ),
+            (
+                &[1, 3],
+                vec![
+                    RawEvent::Button(ButtonId::Shift2, true),
+                    RawEvent::Button(ButtonId::F8, true),
+                ],
+            ),
+            (
+                &[0, 1, 2, 3],
+                vec![
+                    RawEvent::Button(ButtonId::Shift1, true),
+                    RawEvent::Button(ButtonId::Shift2, true),
+                    RawEvent::Button(ButtonId::F7, true),
+                    RawEvent::Button(ButtonId::F8, true),
+                ],
+            ),
+            // No shift: the order of the map is kept.
+            (
+                &[0, 8, 4],
+                vec![
+                    RawEvent::Button(ButtonId::F7, true),
+                    RawEvent::Button(ButtonId::EStop, true),
+                    RawEvent::Button(ButtonId::F0, true),
+                ],
+            ),
+        ] {
+            let mut i = ExpanderInputs::new(&LONGFRED_TCA9555);
+            assert!(settle(&mut i, 0, 0xFFFF).is_empty());
+            assert_eq!(settle(&mut i, 0, held_pins(pins)), expected, "{pins:?}");
+        }
+    }
+
+    #[test]
+    fn a_shift_released_during_an_outage_is_reported_released() {
+        use crate::board::surfaces::LONGFRED_TCA9555;
+        let mut i = ExpanderInputs::new(&LONGFRED_TCA9555);
+        assert_eq!(
+            settle(&mut i, 0, held_pins(&[2])),
+            vec![RawEvent::Button(ButtonId::Shift1, true)]
+        );
+        i.reset_chip(0);
+        assert_eq!(
+            settle(&mut i, 0, 0xFFFF),
+            vec![RawEvent::Button(ButtonId::Shift1, false)]
+        );
+        // Reported once: later reads continue from the new state.
+        assert!(settle(&mut i, 0, 0xFFFF).is_empty());
+        assert_eq!(
+            settle(&mut i, 0, held_pins(&[2])),
+            vec![RawEvent::Button(ButtonId::Shift1, true)]
+        );
+    }
+
+    #[test]
+    fn after_an_outage_held_buttons_are_pressed_and_the_others_released() {
+        use crate::board::surfaces::LONGFRED_TCA9555;
+        let mut i = ExpanderInputs::new(&LONGFRED_TCA9555);
+        let _ = settle(&mut i, 0, held_pins(&[2, 8]));
+        i.reset_chip(0);
+        assert_eq!(
+            settle(&mut i, 0, held_pins(&[8])),
+            vec![
+                RawEvent::Button(ButtonId::Shift1, false),
+                RawEvent::Button(ButtonId::F0, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_button_released_before_the_outage_is_not_reported_again() {
+        use crate::board::surfaces::LONGFRED_TCA9555;
+        let mut i = ExpanderInputs::new(&LONGFRED_TCA9555);
+        let _ = settle(&mut i, 0, held_pins(&[2]));
+        let _ = settle(&mut i, 0, 0xFFFF);
+        i.reset_chip(0);
+        assert!(settle(&mut i, 0, 0xFFFF).is_empty());
+    }
+
+    #[test]
+    fn the_first_read_after_power_on_reports_only_presses() {
+        use crate::board::surfaces::LONGFRED_TCA9555;
+        let mut i = ExpanderInputs::new(&LONGFRED_TCA9555);
+        assert!(settle(&mut i, 0, 0xFFFF).is_empty());
+        let mut i = ExpanderInputs::new(&LONGFRED_TCA9555);
+        assert_eq!(
+            settle(&mut i, 0, held_pins(&[2])),
+            vec![RawEvent::Button(ButtonId::Shift1, true)]
         );
     }
 }
