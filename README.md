@@ -72,3 +72,15 @@ The handset's firmware logic also runs on a PC, with a clickable picture of
 the handset: `make debug-run-linux` (needs `libsdl2-dev`; `passt` for the
 network). Keys, mouse, scripts and limits:
 [crates/firmware-linux/README.md](crates/firmware-linux/README.md).
+
+## Licence
+
+LongFred is licensed under the GNU GPL v3 ([LICENSE](LICENSE)). Third-party material:
+
+- `crates/rtl8852b/tables/rtw8852b_tables.bin` and the generated sources
+  `crates/rtl8852b/src/tables_layout.rs` and `chip_tables.rs` are derived from the Linux
+  [`rtw89`](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/realtek/rtw89)
+  driver, Copyright (c) Realtek Corporation, licensed GPL-2.0 OR BSD-3-Clause and used here under
+  [BSD-3-Clause](https://spdx.org/licenses/BSD-3-Clause.html). `make rtw89-tables` regenerates them.
+- `crates/firmware-linux/assets/NotoSans-ascii.ttf` is a subset of Noto Sans under the
+  [SIL Open Font License 1.1](crates/firmware-linux/assets/OFL.txt).

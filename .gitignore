@@ -6,6 +6,9 @@
 # espflash / build artifacts
 .embuild/
 *.bin
+# needed by the tests and the v1b release
+!/crates/proto/tests/fixtures/lfab_webserial.bin
+!/crates/rtl8852b/tables/rtw8852b_tables.bin
 *.elf
 
 # logs / OS / editors
