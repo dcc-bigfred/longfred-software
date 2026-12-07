@@ -19,7 +19,7 @@ default = ["variant-longfred-v1a-rev1"]
 # capabilities, never by board names.
 # `print-auto` is UART-or-JTAG. TinyC6 logging is USB Serial/JTAG only
 # because UART0 (GPIO 16/17) is used for extra buttons.
-variant-longfred-v1a = ["print-auto", "expander-tca9555", "display-autodetect", "estop-pin", "power-lipo"]
+variant-longfred-v1a = ["print-auto", "expander-tca9555", "display-autodetect", "estop-pin", "power-lipo", "usb-webserial"]
 # LongFred v1a board revisions (select one; each pulls in the family above):
 # rev1 = first batch with the mirrored J6 joystick footprint, rev2 = corrected.
 variant-longfred-v1a-rev1 = ["variant-longfred-v1a"]
@@ -52,6 +52,14 @@ gpio-buttons = []
 # Optional: cap the Wi-Fi TX power at the board's `WIFI_MAX_TX_POWER`
 # (EIRP limit with the external antenna, plan v1a D50). Off by default.
 wifi-tx-limit = []
+
+# `webserial` settings/reboot link over USB-Serial-JTAG (service app plan F3).
+# Not on `print-jtag` boards (MarkWTech): esp-println's "auto" log printer
+# switches onto the same USB-Serial-JTAG peripheral the instant a host
+# connects (it detects the USB SOF interrupt), so a board whose console
+# already lives there would have log lines and protocol frames racing for
+# the same endpoint.
+usb-webserial = []
 
 print-auto = ["esp-println/auto"]
 print-jtag = ["esp-println/jtag-serial"]
@@ -86,6 +94,7 @@ heapless = "0.9"
 nb = "1.1"
 static_cell = "2.1"
 embedded-hal-async = "1.0"
+embedded-io-async = "0.7"
 critical-section = "1.2"
 
 [build-dependencies]

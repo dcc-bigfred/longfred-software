@@ -155,6 +155,12 @@ async fn main(spawner: Spawner) -> ! {
         storage::task(flash, boot_entropy),
         "storage"
     );
+    #[cfg(feature = "usb-webserial")]
+    longfred_firmware_esp32c6::spawn_or_reset!(
+        spawner,
+        longfred_firmware_esp32c6::usbcfg::task(peripherals.USB_DEVICE),
+        "usbcfg"
+    );
     longfred_firmware_esp32c6::spawn_or_reset!(
         spawner,
         power::sleep::task(peripherals.LPWR, peripherals.GPIO0),

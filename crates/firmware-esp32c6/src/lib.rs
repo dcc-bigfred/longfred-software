@@ -13,5 +13,6 @@ pub mod net;
 pub mod power;
 pub mod storage;
 pub mod ui;
+pub mod usbcfg;
 
 pub use longfred_app::{domain, spawn_or_reset, spawn_or_warn, system};
