@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[workspace.lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[package]
+name = "longfred-bootloader-lpc55"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "LongFred v1b bootloader (embassy-boot; application in internal flash, update in U2)."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "longfred-v1b-boot"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+longfred-proto = { path = "../proto" }
+embassy-boot = "0.7"
+embassy-sync = "0.8"
+embedded-storage = "0.3"
+nxp-pac = { version = "0.1.0", git = "https://github.com/embassy-rs/nxp-pac", rev = "98b09d2eae1f073804d6ded639c8dab583f614b0", features = ["lpc55s69_cm33_core0"] }
+cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
+cortex-m-rt = "0.7"
+
+# The same embassy revision as the application (STATE format of embassy-boot).
+[patch.crates-io]
+embassy-boot = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
+embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy.git", rev = "08923a1ad3a026965bf37db615af5a08651b71d8" }
+
+[profile.dev]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+debug = 2
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+debug = 2

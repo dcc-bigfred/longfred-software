@@ -4,7 +4,7 @@ use crate::caps::LocoSource;
 use crate::command::{LocoId, Protocol};
 
 pub const MAGIC: u32 = 0x4C46_5031; // "LFP1"
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 pub const MAX_CREDENTIALS: usize = 8;
 pub const MAX_SAVED_LOCOS: usize = 12;
 pub const MAX_DEVICE_NAME_LEN: usize = 32;
@@ -29,6 +29,17 @@ const TAG_BIGFRED: u8 = 8;
 const TAG_ROSTER: u8 = 9;
 const TAG_LANG_CHOSEN: u8 = 10;
 const TAG_SERVER: u8 = 11;
+/// First extension tag. Tags `>= TAG_EXT_FIRST` (added in v6) are TLV:
+/// `tag, len: u8, payload[len]`, so a decoder that does not know a tag skips it.
+const TAG_EXT_FIRST: u8 = 12;
+const TAG_AP_PSK: u8 = 12;
+const TAG_PMK_CACHE: u8 = 13;
+const TAG_DISPLAY: u8 = 14;
+
+/// Soft-AP WPA2 passphrase length (8 chars `[a-z0-9]`, generated on first boot).
+pub const AP_PSK_LEN: usize = 8;
+/// WPA PMK length (PBKDF2-SHA1 output).
+pub const PMK_LEN: usize = 32;
 
 /// UI language (stored in NVS).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -141,7 +152,7 @@ impl StaticRosterEntry {
 
 /// Sort static roster entries by DCC address ascending.
 pub fn sort_static_roster_by_dcc_addr(entries: &mut [StaticRosterEntry]) {
-    entries.sort_unstable_by(|a, b| {
+    crate::model::insertion_sort_by(entries, |a, b| {
         a.dcc_addr()
             .cmp(&b.dcc_addr())
             .then_with(|| a.addr.as_str().cmp(b.addr.as_str()))
@@ -177,6 +188,41 @@ impl Default for StaticIpConfig {
             dns: None,
         }
     }
+}
+
+/// Cached WPA PMK for one network (PBKDF2 with 4096 iterations is slow on MCUs).
+///
+/// `key` is [`pmk_cache_key`] of the SSID and passphrase the PMK was derived from;
+/// a mismatch means the cache is stale and the PMK must be recomputed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PmkCacheEntry {
+    pub key: u32,
+    pub pmk: [u8; PMK_LEN],
+}
+
+/// Cache key for [`PmkCacheEntry`]: CRC32 over `ssid`, a 0 separator and `passphrase`.
+///
+/// Not a security boundary (the PMK itself is stored next to it); it only detects
+/// that the SSID or passphrase changed since the PMK was derived.
+#[must_use]
+pub fn pmk_cache_key(ssid: &str, passphrase: &str) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in ssid
+        .as_bytes()
+        .iter()
+        .chain(&[0u8])
+        .chain(passphrase.as_bytes())
+    {
+        crc = crc32_step(crc, b);
+    }
+    !crc
+}
+
+/// Display options stored in NVS (`TAG_DISPLAY`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct DisplaySettings {
+    /// Panel mounted upside down (e.g. Waveshare module on J5).
+    pub rotate_180: bool,
 }
 
 /// WiThrottle client identity (`N{name}` / `HU{id}`).
@@ -231,6 +277,38 @@ pub fn wifi_hostname_from_entropy(entropy: u32) -> heapless::String<MAX_WIFI_HOS
     s
 }
 
+/// Soft-AP WPA2 passphrase: [`AP_PSK_LEN`] chars from `[a-z0-9]`.
+///
+/// Uses rejection sampling over `entropy` bytes (bytes `>= 252` are discarded so
+/// every character is equally likely). Returns `None` when `entropy` runs out
+/// before the passphrase is complete; pass at least 16 bytes from a hardware RNG.
+#[must_use]
+pub fn ap_psk_from_entropy(entropy: &[u8]) -> Option<heapless::String<AP_PSK_LEN>> {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    const LIMIT: u8 = 252; // 7 * 36
+    let mut s = heapless::String::new();
+    for &b in entropy {
+        if s.len() == AP_PSK_LEN {
+            break;
+        }
+        if b >= LIMIT {
+            continue;
+        }
+        s.push(ALPHABET[usize::from(b) % ALPHABET.len()] as char)
+            .ok()?;
+    }
+    (s.len() == AP_PSK_LEN).then_some(s)
+}
+
+/// `true` when `psk` is a valid Soft-AP passphrase ([`AP_PSK_LEN`] chars `[a-z0-9]`).
+#[must_use]
+pub fn is_valid_ap_psk(psk: &str) -> bool {
+    psk.len() == AP_PSK_LEN
+        && psk
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 fn push_u16(out: &mut heapless::String<8>, n: u16) {
     let mut buf = [0u8; 5];
     let mut len = 0usize;
@@ -270,6 +348,12 @@ pub struct PersistRecord {
     pub bigfred_pairing_code: heapless::String<MAX_BIGFRED_PAIRING_CODE_LEN>,
     pub static_roster: heapless::Vec<StaticRosterEntry, MAX_SAVED_LOCOS>,
     pub roster_mode: RosterMode,
+    /// Soft-AP WPA2 passphrase; empty until generated on first boot (v6).
+    pub ap_psk: heapless::String<AP_PSK_LEN>,
+    /// Cached PMK of the last joined WPA network (v6).
+    pub pmk_cache: Option<PmkCacheEntry>,
+    /// Display options (v6).
+    pub display: DisplaySettings,
 }
 
 impl Default for PersistRecord {
@@ -289,6 +373,9 @@ impl Default for PersistRecord {
             bigfred_pairing_code: heapless::String::new(),
             static_roster: heapless::Vec::new(),
             roster_mode: RosterMode::default(),
+            ap_psk: heapless::String::new(),
+            pmk_cache: None,
+            display: DisplaySettings::default(),
         }
     }
 }
@@ -433,6 +520,20 @@ impl PersistRecord {
             off = write_bytes(buf, off, e.name.as_bytes())?;
         }
 
+        if !self.ap_psk.is_empty() {
+            off = write_ext(buf, off, TAG_AP_PSK, self.ap_psk.as_bytes())?;
+        }
+        if let Some(p) = &self.pmk_cache {
+            let mut payload = [0u8; 4 + PMK_LEN];
+            payload[..4].copy_from_slice(&p.key.to_le_bytes());
+            payload[4..].copy_from_slice(&p.pmk);
+            off = write_ext(buf, off, TAG_PMK_CACHE, &payload)?;
+        }
+        if self.display != DisplaySettings::default() {
+            let flags = u8::from(self.display.rotate_180);
+            off = write_ext(buf, off, TAG_DISPLAY, &[flags])?;
+        }
+
         let crc = crc32(&buf[0..off]);
         off = write_u32(buf, off, crc)?;
         Some(off)
@@ -448,7 +549,9 @@ impl PersistRecord {
             return None;
         }
         let version = read_u16(buf, &mut off)?;
-        if version != 1 && version != 2 && version != 3 && version != 4 && version != 5 {
+        // Records from newer firmware decode too: legacy tags keep their layout and
+        // unknown extension tags are skipped by length (downgrade keeps settings).
+        if version == 0 {
             return None;
         }
         let cred_count = read_u16(buf, &mut off)? as usize;
@@ -566,8 +669,9 @@ impl PersistRecord {
                     let mut ip = [0u8; 4];
                     read_bytes_into(buf, &mut off, &mut ip)?;
                     let port = read_u16(buf, &mut off)?;
-                    let protocol = Protocol::from_u8(read_u8(buf, &mut off)?)?;
-                    rec.last_server = Some(SavedServer { ip, port, protocol });
+                    // Unknown protocol (newer firmware): drop the saved server only.
+                    rec.last_server = Protocol::from_u8(read_u8(buf, &mut off)?)
+                        .map(|protocol| SavedServer { ip, port, protocol });
                 }
                 TAG_PROG => {
                     rec.programming_mode = read_u8(buf, &mut off)? != 0;
@@ -616,8 +720,42 @@ impl PersistRecord {
                         let _ = rec.static_roster.push(entry);
                     }
                 }
+                tag if tag >= TAG_EXT_FIRST => {
+                    let len = read_u8(buf, &mut off)? as usize;
+                    let payload = read_slice(buf, &mut off, len)?;
+                    rec.apply_ext_tag(tag, payload);
+                }
                 _ => return None,
             }
+        }
+    }
+
+    /// Apply one v6+ extension tag. Malformed payloads leave the field at its default
+    /// so a damaged optional setting never discards the whole record.
+    fn apply_ext_tag(&mut self, tag: u8, payload: &[u8]) {
+        match tag {
+            TAG_AP_PSK => {
+                if let Ok(psk) = core::str::from_utf8(payload)
+                    && is_valid_ap_psk(psk)
+                {
+                    self.ap_psk.clear();
+                    let _ = self.ap_psk.push_str(psk);
+                }
+            }
+            TAG_PMK_CACHE => {
+                if payload.len() == 4 + PMK_LEN {
+                    let key = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    let mut pmk = [0u8; PMK_LEN];
+                    pmk.copy_from_slice(&payload[4..]);
+                    self.pmk_cache = Some(PmkCacheEntry { key, pmk });
+                }
+            }
+            TAG_DISPLAY => {
+                if let Some(&flags) = payload.first() {
+                    self.display.rotate_180 = flags & 1 != 0;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -625,16 +763,30 @@ impl PersistRecord {
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+        crc = crc32_step(crc, b);
     }
     !crc
+}
+
+const fn crc32_step(mut crc: u32, b: u8) -> u32 {
+    crc ^= b as u32;
+    let mut i = 0;
+    while i < 8 {
+        if crc & 1 != 0 {
+            crc = (crc >> 1) ^ 0xEDB8_8320;
+        } else {
+            crc >>= 1;
+        }
+        i += 1;
+    }
+    crc
+}
+
+fn write_ext(buf: &mut [u8], off: usize, tag: u8, payload: &[u8]) -> Option<usize> {
+    let len = u8::try_from(payload.len()).ok()?;
+    let off = write_u8(buf, off, tag)?;
+    let off = write_u8(buf, off, len)?;
+    write_bytes(buf, off, payload)
 }
 
 fn write_u8(buf: &mut [u8], off: usize, v: u8) -> Option<usize> {
@@ -1111,5 +1263,101 @@ mod tests {
         let mut buf = [0u8; 32];
         buf[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         assert!(PersistRecord::decode(&buf).is_none());
+    }
+
+    /// Encode `rec`, then rewrite the version field and re-append the CRC.
+    /// `extra` is inserted just before the CRC (raw tag bytes).
+    fn encode_patched(rec: &PersistRecord, version: u16, extra: &[u8]) -> heapless::Vec<u8, 1024> {
+        let mut buf = [0u8; 1024];
+        let n = rec.encode(&mut buf).unwrap();
+        let body = n - 4; // strip CRC
+        let mut out: heapless::Vec<u8, 1024> = heapless::Vec::new();
+        out.extend_from_slice(&buf[..body]).unwrap();
+        out[4..6].copy_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(extra).unwrap();
+        let crc = crc32(&out);
+        out.extend_from_slice(&crc.to_le_bytes()).unwrap();
+        out
+    }
+
+    #[test]
+    fn roundtrip_v6_extension_fields() {
+        let mut rec = PersistRecord::default();
+        let _ = rec.ap_psk.push_str("k3x9q0ab");
+        rec.pmk_cache = Some(PmkCacheEntry {
+            key: pmk_cache_key("HomeNet", "secret123"),
+            pmk: [0xA5; PMK_LEN],
+        });
+        rec.display.rotate_180 = true;
+        let mut buf = [0u8; 512];
+        let n = rec.encode(&mut buf).unwrap();
+        let decoded = PersistRecord::decode(&buf[..n]).unwrap();
+        assert_eq!(decoded, rec);
+    }
+
+    #[test]
+    fn decode_v5_record_defaults_v6_fields() {
+        let mut rec = PersistRecord::default();
+        rec.set_password("HomeNet", "secret123");
+        let bytes = encode_patched(&rec, 5, &[]);
+        let decoded = PersistRecord::decode(&bytes).unwrap();
+        assert_eq!(decoded.credentials, rec.credentials);
+        assert!(decoded.ap_psk.is_empty());
+        assert!(decoded.pmk_cache.is_none());
+        assert_eq!(decoded.display, DisplaySettings::default());
+    }
+
+    #[test]
+    fn decode_skips_unknown_extension_tag_from_newer_firmware() {
+        let mut rec = PersistRecord::default();
+        let _ = rec.ap_psk.push_str("abcd1234");
+        // Tag 200 from a future version: TLV with a 3-byte payload.
+        let bytes = encode_patched(&rec, VERSION + 1, &[200, 3, 1, 2, 3]);
+        let decoded = PersistRecord::decode(&bytes).unwrap();
+        assert_eq!(decoded.ap_psk.as_str(), "abcd1234");
+    }
+
+    #[test]
+    fn decode_malformed_extension_payload_keeps_default() {
+        let rec = PersistRecord::default();
+        // TAG_AP_PSK with an invalid passphrase, TAG_PMK_CACHE with a short payload.
+        let bytes = encode_patched(
+            &rec,
+            VERSION,
+            &[TAG_AP_PSK, 3, b'A', b'!', b'x', TAG_PMK_CACHE, 2, 0, 0],
+        );
+        let decoded = PersistRecord::decode(&bytes).unwrap();
+        assert!(decoded.ap_psk.is_empty());
+        assert!(decoded.pmk_cache.is_none());
+    }
+
+    #[test]
+    fn decode_unknown_server_protocol_drops_only_last_server() {
+        let mut rec = PersistRecord::default();
+        rec.set_password("HomeNet", "secret123");
+        let server = [TAG_SERVER, 10, 0, 0, 1, 0x30, 0x2F, 0xEE];
+        let bytes = encode_patched(&rec, VERSION, &server);
+        let decoded = PersistRecord::decode(&bytes).unwrap();
+        assert!(decoded.last_server.is_none());
+        assert_eq!(decoded.find_password("HomeNet"), Some("secret123"));
+    }
+
+    #[test]
+    fn ap_psk_from_entropy_is_valid_and_rejects_biased_bytes() {
+        let psk = ap_psk_from_entropy(&[0, 35, 36, 251, 252, 255, 10, 71, 1, 2]).unwrap();
+        // 252 and 255 are discarded; 36 → 'a', 251 % 36 = 35 → '9', 71 % 36 = 35 → '9'.
+        assert_eq!(psk.as_str(), "a9a9k9bc");
+        assert!(is_valid_ap_psk(psk.as_str()));
+        assert!(ap_psk_from_entropy(&[255; 32]).is_none());
+        assert!(ap_psk_from_entropy(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn pmk_cache_key_depends_on_ssid_and_passphrase() {
+        let a = pmk_cache_key("net", "password1");
+        assert_ne!(a, pmk_cache_key("net", "password2"));
+        assert_ne!(a, pmk_cache_key("net2", "password1"));
+        // Separator: ("ab","c") must differ from ("a","bc").
+        assert_ne!(pmk_cache_key("ab", "c"), pmk_cache_key("a", "bc"));
     }
 }

@@ -1,0 +1,3 @@
+# clippy.toml — longfred-proto.
+# Protocol names used in docs without backticks ("..": keep clippy's defaults).
+doc-valid-idents = ["LocoNet", "WiThrottle", "BigFred", "WiFi", ".."]

@@ -1,0 +1,25 @@
+[package]
+name = "longfred-aic8800"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "AIC8800 USB Wi-Fi dongle host protocol (frames, debug/boot messages, IDs), no_std, no alloc."
+
+[lints]
+workspace = true
+
+[dependencies]
+heapless = "0.9"
+longfred-80211 = { path = "../ieee80211" }
+longfred-wpa = { path = "../wpa" }
+embassy-net-driver = "0.2"
+embassy-sync = "0.8"
+critical-section = "1.2"
+embassy-time = "0.5.0"
+embassy-futures = "0.1"
+log = "0.4"
+
+[dev-dependencies]
+embassy-time = { version = "0.5.0", features = ["std", "generic-queue-8"] }
+critical-section = { version = "1.2", features = ["std"] }

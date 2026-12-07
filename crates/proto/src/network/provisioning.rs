@@ -131,6 +131,8 @@ pub struct SettingsGet<'a> {
     pub roster: RosterView<'a>,
     pub programming_mode: bool,
     pub firmware: FirmwareView<'a>,
+    /// Panel mounted upside down (applied after a restart).
+    pub display_rotate_180: bool,
 }
 
 /// Firmware identity in a GET settings response.
@@ -180,6 +182,7 @@ pub fn serialize_settings(
         firmware: FirmwareView {
             version: firmware_version,
         },
+        display_rotate_180: rec.display.rotate_180,
     };
     serde_json_core::to_slice(&view, buf)
 }
@@ -248,6 +251,8 @@ pub struct SettingsPut<'a> {
     pub bigfred: Option<BigfredPut<'a>>,
     #[serde(default)]
     pub programming_mode: Option<bool>,
+    #[serde(default)]
+    pub display_rotate_180: Option<bool>,
     #[serde(default)]
     pub roster_mode: Option<RosterModeName>,
     /// Up to [`MAX_SAVED_LOCOS`] entries; shorter JSON arrays are accepted.
@@ -368,6 +373,10 @@ pub fn apply_settings_put(
         rec.programming_mode = pm;
     }
 
+    if let Some(rotate) = put.display_rotate_180 {
+        rec.display.rotate_180 = rotate;
+    }
+
     if let Some(mode) = put.roster_mode {
         rec.roster_mode = mode.into();
     }
@@ -414,6 +423,18 @@ mod tests {
         assert!(s.contains("\"pin_set\":false"));
         assert!(s.contains("\"networks\":[]"));
         assert!(s.contains("\"entries\":[]"));
+        assert!(s.contains("\"display_rotate_180\":false"));
+    }
+
+    #[test]
+    fn put_display_rotation() {
+        let mut rec = PersistRecord::default();
+        let put = deserialize_settings_put(br#"{"display_rotate_180":true}"#).unwrap();
+        apply_settings_put(&mut rec, &put).unwrap();
+        assert!(rec.display.rotate_180);
+        let put = deserialize_settings_put(br#"{"programming_mode":false}"#).unwrap();
+        apply_settings_put(&mut rec, &put).unwrap();
+        assert!(rec.display.rotate_180, "missing key keeps the value");
     }
 
     #[test]

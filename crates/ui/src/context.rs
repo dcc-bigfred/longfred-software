@@ -38,6 +38,40 @@ pub struct DriveInfo<'a> {
     pub dead_man_switch_on: bool,
 }
 
+/// Link that carries the drive session (Wi-Fi or wired LocoNet, plan v1b §3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LinkMode {
+    /// IP session over Wi-Fi (all variants).
+    #[default]
+    Wifi,
+    /// Wired LocoNet bus (boards with a LocoNet port).
+    LocoNet,
+}
+
+/// Link state shown to screens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LinkView {
+    /// Active link.
+    pub mode: LinkMode,
+    /// LocoNet cable detected (line idle high for 250 ms).
+    pub cable_present: bool,
+}
+
+impl LinkView {
+    /// Drive session runs on LocoNet.
+    #[must_use]
+    pub const fn is_loconet(self) -> bool {
+        matches!(self.mode, LinkMode::LocoNet)
+    }
+
+    /// "Switch to WiFi" is offered only in LocoNet mode after the cable was
+    /// unplugged (D6, D21): while the cable is in, LocoNet always wins.
+    #[must_use]
+    pub const fn offers_switch_to_wifi(self) -> bool {
+        self.is_loconet() && !self.cable_present
+    }
+}
+
 /// Borrowed network snapshot.
 pub struct NetInfo<'a> {
     /// High-level Wi-Fi / server status.
@@ -62,6 +96,8 @@ pub struct NetInfo<'a> {
     pub http_ota: bool,
     /// HTTP OTA transfer in progress.
     pub http_ota_busy: bool,
+    /// Active link (Wi-Fi / LocoNet).
+    pub link: LinkView,
 }
 
 /// ADC / charge sample for the throttle icon and Diagnostics.

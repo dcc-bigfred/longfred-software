@@ -128,6 +128,9 @@ pub struct UiSession {
     pub choice: ChoiceKind,
     /// Scan opened from Server → Wi-Fi settings (Back returns there).
     pub wifi_from_settings: bool,
+    /// Take-over awaiting confirmation on [`crate::nav::ScreenId::StealConfirm`]:
+    /// `(throttle, loco)`.
+    pub pending_steal: Option<(u8, longfred_proto::command::LocoId)>,
 }
 
 impl UiSession {
@@ -154,6 +157,7 @@ impl UiSession {
             ip_field: NetField::Dhcp,
             addr: heapless::String::new(),
             server_digits: heapless::String::new(),
+            pending_steal: None,
         }
     }
 

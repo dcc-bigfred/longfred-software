@@ -29,20 +29,34 @@ historical designs in [`docs/plans/`](docs/plans/).
    `Protocol::info()`. Adapter construction in `net/session.rs` is the
    documented firmware identity boundary.
 5. **One NVS sector.** Persist is a tagged binary record (`MAGIC` +
-   version + tags) in a single flash sector. Unknown tags are skipped;
-   older versions decode with defaults.
+   version + tags) in a single flash sector. Older versions decode with
+   defaults. Since v6, tags `>= 12` are TLV (`tag, len, payload`): unknown
+   ones are skipped, so a downgrade keeps the settings it understands.
 6. **Hardware variants are compile-time features, queried as capabilities.**
-   `variant-longfred-v1` (default) and `variant-markwtech-v1-1`
-   (implies `variant-markwtech`) are mutually exclusive. Those feature
-   names appear only under `crates/firmware/src/board/variants/`.
-   Everywhere else asks `VariantDescriptor` (`has_keypad`, `has_oled()`)
-   or calls `board::spawn_inputs` / `variants::surface()`.
-7. **Closed protocol set, enum dispatch.** WiThrottle, Z21, and BigFred
-   are known at compile time. `Adapter` is an enum; no `dyn`, no `Box`
+   `variant-longfred-v1a-rev1` (default) / `variant-longfred-v1a-rev2`
+   (each implies the family feature `variant-longfred-v1a`) and
+   `variant-markwtech-v1-1` (implies `variant-markwtech`) are mutually
+   exclusive. A board revision only names itself and gives what differs
+   (`board/variants/longfred_v1a/rev*.rs`); everything else is the family's. Those feature
+   names appear only under `crates/firmware-*/src/board/variants/`. A
+   board feature enables capability features (`expander-tca9555`,
+   `display-autodetect`, `estop-pin`, `power-lipo`, …) and drivers are
+   gated by those, never by a board name; build options such as
+   `power-aaa` or `wifi-tx-limit` are capability features too.
+   The chip crate registers the board at boot
+   (`board::platform::register`); shared code in `longfred-app` asks
+   `board::platform::variant()` (`has_keypad`, `has_oled()`,
+   `encoder_detent_steps`) and never names a variant or a feature
+   (`scripts/check-variant-cfgs.sh`). Drivers shared by several boards
+   (TCA9555, SGM41511, panel transports, debounced buttons) live in
+   `longfred-app`, generic over embedded-hal.
+7. **Closed protocol set, enum dispatch.** WiThrottle, Z21, BigFred and
+   LocoNet are known at compile time. `Adapter` is an enum; no `dyn`, no `Box`
    ([CODING-GUIDELINES.md](CODING-GUIDELINES.md) §8.2).
-8. **Host-testable core.** `longfred-proto` and `longfred-ui` run unit
-   and integration tests on `x86_64-unknown-linux-gnu`. Firmware is
-   `cargo check` / clippy on `riscv32imac-unknown-none-elf`.
+8. **Host-testable core.** `longfred-proto`, `longfred-ui` and
+   `longfred-build-support` run unit and integration tests on
+   `x86_64-unknown-linux-gnu`. `longfred-app` and the chip crates are
+   `cargo check` / clippy on the MCU target.
 
 ### Reliability (connection and pairing)
 
@@ -114,7 +128,7 @@ flowchart TB
     subgraph Inputs["board input tasks"]
         Keypad["keypad / GPIO nav"]
         Enc["encoder"]
-        Exp["MCP23017 expander"]
+        Exp["TCA9555 expanders"]
         Extra["extra buttons"]
         Keypad --> Raw["RAW_CHANNEL"]
         Enc --> Raw
@@ -157,7 +171,7 @@ flowchart TB
     Cmds --> Sess
 ```
 
-Boot in `crates/firmware/src/bin/main.rs` initializes HAL, optionally
+Boot in `crates/firmware-esp32c6/src/bin/main.rs` initializes HAL, optionally
 enters Soft-AP programming mode, then spawns wifi, mDNS, session,
 pairing HTTP, ping, storage, power, input, domain, and display tasks.
 
@@ -187,10 +201,29 @@ longfred/
 │   └── plans/                 # historical designs
 ├── .github/workflows/{ci,release}.yml
 └── crates/
-    ├── proto/                 # wire + persist + catalogues (no I/O)
-    ├── ui/                    # screens, router, view (no HAL)
-    └── firmware/              # embassy, HAL, sockets, flash
+    ├── proto/                 # wire + persist + catalogues, LocoNet codec (no I/O)
+    ├── ui/                    # screens, router, view, OLED framebuffer, QR (no HAL)
+    ├── app/                   # shared firmware logic: domain, sessions, storage/power state (no HAL)
+    ├── build-support/         # build.rs helpers: validated LONGFRED_* overrides
+    ├── wpa/                   # WPA2-PSK handshakes (station + Soft-AP), no_std
+    ├── firmware-esp32c6/      # ESP32-C6 boards: HAL, esp-radio Wi-Fi, NVS, drivers
+    ├── firmware-linux/        # `longfred-emu`: the handset on Linux (modelled chips, SDL2 window, passt)
+    └── firmware-lpc55/        # LongFred v1b (LPC55S69): separate workspace, embassy-nxp from git
 ```
+
+`crates/firmware-lpc55` is excluded from the root workspace: it patches every
+embassy crate to the git revision of `embassy-nxp` (only one
+`embassy-time-driver` may exist per build graph), which must not affect the
+ESP32-C6 build. Build it with `make build-v1b` / `make size-v1b`. The USB0 device
+driver lives in `crates/firmware-lpc55/src/board/usb0.rs`; still to come for v1b:
+the USB1 host controller and the dongle driver on top of `longfred-aic8800` — see [docs/plans/v1b/software.md](docs/plans/v1b/software.md).
+
+`crates/firmware-linux` is in the workspace `members` but not in
+`default-members`, so a plain `cargo build` of the firmware does not need SDL2.
+It is not a `variant-*` of the ESP crate: it has its own `main`, boots in the
+order of `firmware-esp32c6/src/bin/main.rs` and chooses the board at run time
+(`--board`). Run it with `make debug-run-linux`; see
+[crates/firmware-linux/README.md](crates/firmware-linux/README.md).
 
 `crates/proto/src` groups protocol code by directory: `withrottle/`,
 `z21/`, `bigfred/`, `network/`. Shared types (`command`, `caps`,
@@ -202,13 +235,18 @@ longfred/
 
 | Crate | Role | I/O? |
 |---|---|---|
-| **longfred-proto** | `ClientCommand` / `ServerEvent`, `Protocol` + `ProtocolSpec`, adapters, catalogues, persist codec, mDNS PTR helpers, Soft-AP JSON DTOs, pairing HTTP DTOs. `#![no_std]`, host-testable. | none |
+| **longfred-proto** | `ClientCommand` / `ServerEvent`, `Protocol` + `ProtocolSpec`, adapters, catalogues, persist codec, mDNS PTR helpers, Soft-AP JSON DTOs, pairing HTTP DTOs, LocoNet codec/adapter, USB Web Serial frames (`webserial`). `#![no_std]`, host-testable. | none |
 | **longfred-ui** | Screens, router, `Intent` / `AppEvent`, i18n, nav profiles, OLED `UiView`. `#![no_std]`, `#![forbid(unsafe_code)]`. | none |
-| **longfred-firmware** | Embassy tasks: HAL, wifi, TCP/UDP session, mDNS, pairing HTTP, Soft-AP, NVS, input mapping, domain loop, OLED/LED. | sockets, I2C, GPIO, flash, ADC |
+| **longfred-app** | Shared firmware logic: domain loop, TCP/UDP session, mDNS, pairing HTTP, Wi-Fi state machine (`WifiControl`), storage task (`PersistBackend`), battery/sleep state, SGM41511 charger contract, LocoNet session, UI adapter, OLED renderer + SSD13xx driver over `PanelBus`, USB configuration link (`usbcfg`: settings, Wi-Fi blob store), driving lock-out after disturbances, `board::platform` registry, `system::reset`. `#![no_std]`, no HAL. | sockets (embassy-net) |
+| **longfred-firmware-esp32c6** | ESP32-C6 boards: HAL init, esp-radio Wi-Fi (`EspWifi`), NVS backend, ADC, deep sleep, GPIO/I²C drivers, Soft-AP provisioning and OTA, variants. | I2C, GPIO, flash, ADC, radio |
+| **longfred-firmware-linux** | The emulator `longfred-emu`: the same `longfred-app` on modelled chips instead of a HAL. Fake I²C (TCA9555 ×2, SSD1306, SGM41511) and pins that the real drivers talk to; a fake Wi-Fi (one network); a network through `passt` with an mDNS relay; programming mode's settings page on a loopback port; an SDL2 window with the handset and a script mode with PNG output. No chip-specific code of the ESP or LPC55 images runs in it. | window, files, `passt`, host sockets |
+| **longfred-aic8800** | AIC8800 USB dongle host protocol: VID/PID allow-list, command frames, bulk-IN split, `TASK_DBG` boot messages (findings: `docs/plans/v1b/aic8800.md`). `#![no_std]`, host-testable. | none |
+| **longfred-wpa** | WPA2-PSK key management: PMK/PTK, EAPOL-Key frames, 4-way and group handshakes for station and Soft-AP (v1b USB dongle). `#![no_std]`, host-testable. | none |
+| **longfred-build-support** | `build.rs` helpers (battery factor, pack capacity, charge rate 0.5–0.9 C). | none |
 
-**Dependency direction:** `proto` ← `ui` ← `firmware`. Proto depends on
-`heapless` and `serde`/`serde-json-core` only. Firmware is the only crate
-that talks to hardware or the network stack.
+**Dependency direction:** `proto` ← `ui` ← `app` ← `firmware-*`. Proto
+depends on `heapless` and `serde`/`serde-json-core` only. Only the chip
+crates talk to hardware.
 
 ---
 
@@ -228,7 +266,7 @@ Static embassy primitives in firmware. Depths are compile-time constants.
 | `DEVICE` | Watch | domain → session | `DeviceIdentity` |
 | `FOUND_SERVERS` | Signal | mDNS → domain/UI | `Vec<WitServer>` |
 | `MDNS_CTRL` | Channel | domain → mDNS | rescan token |
-| `WIFI_CTRL` | Channel | domain → wifi | scan / connect |
+| `WIFI_CTRL` | Channel | domain → wifi | scan / connect / disable / enable (LocoNet parks the radio) |
 | `WIFI_SCAN` | Signal | wifi → UI | `Vec<SsidInfo>` |
 | `WIFI_HOSTNAME` | Watch | boot → wifi | hostname |
 | `PAIRING_HTTP_CTRL` | Channel | domain → pairing HTTP | request |
@@ -238,6 +276,7 @@ Static embassy primitives in firmware. Depths are compile-time constants.
 | `PERSIST_LOADED` | Watch | storage → domain | `PersistRecord` |
 | `UI_VIEW` | Watch | domain → display | `UiView` |
 | `DISPLAY_ON` | Watch | domain / sleep → display | OLED panel on/off |
+| `DISTURBANCE` | Signal | drivers (I²C errors, later USB/BOD/LocoNet) → domain | time of the last disturbance; 100 ms speed/direction lock-out |
 | `BATTERY` | Watch | ADC → UI | sample |
 | `SLEEP_CTRL` | Signal | domain → sleep | reason |
 | `PING` | Watch | ping → UI | `PingStatus` |
@@ -342,18 +381,44 @@ workflow.
 
 | Feature | Display | Input |
 |---|---|---|
-| `variant-longfred-v1` (default) | OLED 0.91" 128×32 | MCP23017×2 (004 map) + encoder |
+| `variant-longfred-v1a-rev1` (default) | J10 / J9 OLED 128×64, SPI or I²C (autodetected) | TCA9555×2 + encoder + EStop pin + 3-position lever; J6 joystick mirrored (common on U6.P11, read as a switch common) |
+| `variant-longfred-v1a-rev2` | as rev1 | as rev1, corrected J6 footprint |
 | `variant-markwtech-v1-1` | 2.42" OLED | 3×4 keypad + extra tact cluster + encoder (TinyC6; implies `variant-markwtech`) |
+
+Capability features of `firmware-esp32c6` (enabled by the board feature):
+
+| Feature | Driver | Boards |
+|---|---|---|
+| `expander-tca9555` | `input/expanders.rs` → `longfred_app::input::tca9555` | v1a |
+| `estop-pin` | `input/estop.rs` → `longfred_app::input::buttons` | v1a |
+| `display-autodetect` | SPI2 / I²C probe in `ui/display.rs` → `longfred_app::ui::panel::AutoPanel` | v1a |
+| `keypad-matrix`, `gpio-buttons` | `input/keypad.rs`, `input/extra_buttons.rs` | MarkWTech |
+| `power-lipo` | `power/lipo.rs`: SGM41511 + USB-C CC | v1a |
+| `power-vbus-pin` | `power/vbus_pin.rs`: USB presence on a GPIO | MarkWTech |
+| `power-aaa` (build option) | `power/aaa.rs`: replaces the board's source | v1a (`POWER=aaa`) |
+| `wifi-tx-limit` (build option) | TX power cap in `net/wifi.rs` | any (`WIFI_TX_LIMIT=1`) |
+
+The power source is a `longfred_app::power::source::PowerSource`
+(curve + USB flag); each image links one. The board constants the drivers
+need (GPIO numbers, ADC pin types, maps, panel profile) are re-exported by
+`board::pins` from the active variant module.
+
+The chip-independent part of the MarkWTech board (`MarkwtechSurface`, its
+descriptor and the keypad / extra-button maps) is
+`longfred_app::board::surfaces::markwtech`; the ESP variant module re-exports
+it and keeps the pins and drivers. The Linux emulator uses the same surface
+and the LongFred one, so a button reaches `InputEvent` through the code that
+runs on the handset (`--board longfred-v1a-rev1|longfred-v1a-rev2|markwtech-v1-1`;
+MarkWTech has no expanders and no charger chip on the emulated bus).
 
 Nav profiles (`LONGFRED` / `MARKWTECH`) live in `longfred-ui` so host
 tests can drive both layouts. Firmware picks one from `has_keypad`
 (`HintSet`), not from the Cargo feature name.
 
-`cfg(feature = "variant-…")` is confined to `board/variants/`. Input
-drivers that exist on only one board are declared there (their source
-files stay under `input/`) so unused embassy tasks are not linked.
+`cfg(feature = "variant-…")` is confined to `board/variants/`.
 `scripts/check-variant-cfgs.sh` fails the build if a `variant-` name
-shows up anywhere else under `crates/firmware/src`.
+shows up anywhere else under `crates/firmware-*/src`, or if
+`crates/app` uses a Cargo feature other than `brief-log`.
 
 ---
 
@@ -362,16 +427,28 @@ shows up anywhere else under `crates/firmware/src`.
 Local:
 
 ```bash
-make lint          # rustfmt --check + clippy longfred-ui
-make test          # proto + ui host tests (incl. release-assertions)
+make lint          # rustfmt --check + clippy (ui, Wi-Fi crates, image tool, emulator) + variant-cfg guard
+make test          # host tests of every crate, incl. the emulator and ui release-assertions
 make build VARIANT=markwtech-v1-1
+make debug-run-linux EMU_ARGS="--board markwtech-v1-1"   # the emulator (needs libsdl2-dev)
 ```
 
-CI (`.github/workflows/ci.yml`): host tests for proto, rustfmt, clippy
-proto, a check that `variant-` feature names stay inside
-`board/variants/` (`scripts/check-variant-cfgs.sh`), then clippy +
-release build per variant, then ESP32-C6 flash/RAM budget
-(`scripts/check-esp32c6-size.sh`).
+CI (`.github/workflows/ci.yml`): host tests for proto, build-support, app and
+the Wi-Fi crates; the emulator's tests (`libsdl2-dev` and `passt` installed,
+user namespaces allowed, `LONGFRED_REQUIRE_NET_TESTS=1` so a skipped network
+test fails) and its release build; rustfmt; clippy for proto and for the
+emulator (`-D warnings`); a check that `variant-` feature names stay inside
+`board/variants/` (`scripts/check-variant-cfgs.sh`); then clippy +
+release build per image (`longfred-v1a-rev1`, `longfred-v1a-rev1-aaa`,
+`longfred-v1a-rev2`, `longfred-v1a-rev2-aaa`, `markwtech-v1-1`; clippy
+also `longfred-v1a-rev1` with `wifi-tx-limit`), then
+ESP32-C6 flash/RAM budget (`scripts/check-esp32c6-size.sh`).
+
+The emulator's tests drive the real `longfred-app` drivers against the
+modelled chips, and run whole scenarios from scripts (first boot, joining a
+network through `passt`, a WiThrottle handshake, programming mode's settings
+page). They cannot show radio, bus timing or MCU memory use; that stays with
+the boards.
 
 ---
 

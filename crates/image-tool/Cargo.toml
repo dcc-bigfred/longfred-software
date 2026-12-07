@@ -1,0 +1,21 @@
+[package]
+name = "longfred-image-tool"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Host tool: LongFred v1b images from ELF files (OTA .app.bin with footer, merged ISP image, driver overlay)."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "longfred-image"
+path = "src/main.rs"
+
+[dependencies]
+longfred-proto = { path = "../proto" }
+sha2 = "0.10"
+heapless = "0.9"
+object = { version = "0.37", default-features = false, features = ["read_core", "elf", "std"] }
+rustc-demangle = "0.1"

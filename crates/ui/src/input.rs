@@ -36,6 +36,8 @@ pub enum InputEvent {
     FnRelease(u8),
     /// Set loco direction.
     DirectionSet(Direction),
+    /// Three-position direction lever in the centre (STOP, D25).
+    DirectionNeutral,
     /// Toggle loco direction.
     DirectionToggle,
     /// Encoder clockwise.

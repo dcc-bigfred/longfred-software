@@ -53,8 +53,8 @@ impl Screen for SlotCountEditScreen {
 
     /// Prefill the current slot count as a single digit.
     fn on_enter(&mut self, cx: &mut ScreenCtx<'_>, _nav: &mut Nav<'_>) {
-        self.kbd.clear();
         const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        self.kbd.clear();
         let n = cx.drive.max_throttles.clamp(1, MAX_THROTTLES);
         self.kbd.load(DIGITS[n - 1]);
     }

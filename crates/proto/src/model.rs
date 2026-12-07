@@ -7,6 +7,21 @@ pub const MAX_FOUND_SSIDS: usize = 60;
 pub const MAX_FOUND_SERVERS: usize = 5;
 pub const MAX_ROSTER: usize = 70;
 
+/// Stable insertion sort (lists of at most [`MAX_ROSTER`]; `sort_unstable_by`
+/// costs ~1 KiB of code per element type on the MCU).
+pub(crate) fn insertion_sort_by<T>(
+    v: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> core::cmp::Ordering,
+) {
+    for i in 1..v.len() {
+        let mut j = i;
+        while j > 0 && cmp(&v[j - 1], &v[j]).is_gt() {
+            v.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
 pub const PROPERTY_SEPARATOR: &str = "<;>";
 pub const ENTRY_SEPARATOR: &str = "]\\[";
 pub const SEGMENT_SEPARATOR: &str = "}|{";

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Report flash + static RAM usage for each LongFred variant against ESP32-C6 limits.
+# Report flash + static RAM usage for each LongFred ESP32-C6 image against the chip limits.
+# Image = variant plus build option: `longfred-v1a-rev1-aaa` = variant-longfred-v1a-rev1 + power-aaa.
 #
 # Flash budget: dual-slot OTA app partition in partitions.csv (ota_0 / ota_1 = 0x3C0000).
 # RAM budget:   esp-hal esp32c6 memory.x RAM LENGTH (0x6E610) — linker already enforces
 #               this; we re-check sections and fail if anything looks over.
 #
 # Usage:
-#   ./scripts/check-esp32c6-size.sh              # build each variant, then check
+#   ./scripts/check-esp32c6-size.sh              # build each image, then check
 #   ./scripts/check-esp32c6-size.sh --check-only # check existing dist/*.elf (no cargo)
-#   VARIANTS="longfred-v1" ./scripts/check-esp32c6-size.sh --check-only
+#   VARIANTS="longfred-v1a-rev1" ./scripts/check-esp32c6-size.sh --check-only
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,7 +24,15 @@ DIST_DIR="${DIST_DIR:-dist}"
 RAM_LIMIT_BYTES="${RAM_LIMIT_BYTES:-$((0x6E610))}"
 OTA_SLOT_BYTES="${OTA_SLOT_BYTES:-$((0x3C0000))}"
 PARTITION_TABLE="${PARTITION_TABLE:-$ROOT/partitions.csv}"
-VARIANTS=(${VARIANTS:-longfred-v1 markwtech-v1-1})
+VARIANTS=(${VARIANTS:-longfred-v1a-rev1 longfred-v1a-rev1-aaa longfred-v1a-rev2 longfred-v1a-rev2-aaa markwtech-v1-1})
+
+# Cargo features of an image (same rule as Makefile IMAGE_ARGS).
+features_for_image() {
+  case "$1" in
+    *-aaa) printf 'variant-%s,power-aaa' "${1%-aaa}" ;;
+    *) printf 'variant-%s' "$1" ;;
+  esac
+}
 
 CHECK_ONLY=0
 for arg in "$@"; do
@@ -114,13 +123,13 @@ for variant in "${VARIANTS[@]}"; do
     target_dir="target/${variant}"
     built_elf="${target_dir}/${TARGET}/release/${BIN}"
 
-    echo "==> release build variant-${variant}" >&2
-    features="variant-${variant}"
-    if ! cargo build -p longfred-firmware --release --bin "$BIN" \
+    features="$(features_for_image "$variant")"
+    echo "==> release build ${variant} (${features})" >&2
+    if ! cargo build -p longfred-firmware-esp32c6 --release --bin "$BIN" \
         --target-dir "$target_dir" \
         --no-default-features --features "$features" \
         >"${tmpdir}/${variant}.cargo.log" 2>&1; then
-      echo "error: cargo build failed for variant-${variant}" >&2
+      echo "error: cargo build failed for ${variant}" >&2
       tail -n 40 "${tmpdir}/${variant}.cargo.log" >&2
       failed=1
       continue

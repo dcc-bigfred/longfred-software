@@ -30,14 +30,15 @@ pub enum ChartScale {
 }
 
 /// Input for [`build_chart`]. Screens fill this; they do not draw pixels.
+#[derive(Clone, Copy)]
 pub struct ChartData<'a> {
     /// Title row.
     pub title: &'static str,
     /// Sample series, oldest first.
     pub samples: &'a [i16],
-    /// Lower bound (and ExpandMax floor).
+    /// Lower bound (and `ExpandMax` floor).
     pub y_min: i16,
-    /// Upper bound (ExpandMax default; FitPad clamp).
+    /// Upper bound (`ExpandMax` default; `FitPad` clamp).
     pub y_max: i16,
     /// Optional horizontal threshold in sample units.
     pub threshold: Option<i16>,
@@ -213,7 +214,7 @@ fn format_pct(label: &str, value: Option<i16>, unit: &str) -> heapless::String<1
 }
 
 fn try_append(line: &mut Line, token: &str) -> bool {
-    let add = if line.is_empty() { 0 } else { 1 };
+    let add = usize::from(!line.is_empty());
     if line.len() + add + token.len() > LINE_LEN {
         return false;
     }
@@ -228,7 +229,7 @@ fn try_append(line: &mut Line, token: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn ping_data<'a>(samples: &'a [i16]) -> ChartData<'a> {
+    fn ping_data(samples: &[i16]) -> ChartData<'_> {
         ChartData {
             title: "Ping",
             samples,
@@ -242,7 +243,7 @@ mod tests {
         }
     }
 
-    fn rssi_data<'a>(samples: &'a [i16]) -> ChartData<'a> {
+    fn rssi_data(samples: &[i16]) -> ChartData<'_> {
         ChartData {
             title: "RSSI",
             samples,

@@ -1,0 +1,2 @@
+# clippy.toml — longfred-aic8800 (names from the vendor driver).
+doc-valid-idents = ["FullMAC", "LongFred", "RivieraWaves", "LMAC", ".."]

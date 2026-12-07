@@ -173,9 +173,26 @@ fn steal_needed() {
 fn roster_function_labels() {
     let line = "MTLL341<;>]\\[Headlight]\\[Bell";
     let events = collect(line);
-    if let ServerEvent::RosterFunctionLabels { labels, .. } = &events[0] {
+    assert_eq!(events.len(), 1, "two labels fit one chunk");
+    if let ServerEvent::RosterFunctionLabels { first, labels, .. } = &events[0] {
+        assert_eq!(*first, 0);
         assert_eq!(labels[0].as_str(), "Headlight");
         assert_eq!(labels[1].as_str(), "Bell");
+    } else {
+        panic!("expected function labels");
+    }
+}
+
+#[test]
+fn roster_function_labels_are_chunked() {
+    let line = "MTLL341<;>]\\[F0]\\[F1]\\[F2]\\[F3]\\[F4]\\[F5";
+    let events = collect(line);
+    assert_eq!(events.len(), 2);
+    if let ServerEvent::RosterFunctionLabels { first, labels, .. } = &events[1] {
+        assert_eq!(*first, 4);
+        assert_eq!(labels[0].as_str(), "F4");
+        assert_eq!(labels[1].as_str(), "F5");
+        assert!(labels[2].is_empty());
     } else {
         panic!("expected function labels");
     }

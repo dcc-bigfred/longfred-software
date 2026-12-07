@@ -263,7 +263,7 @@ fn roster_wire_addr(e: &RosterEntry) -> heapless::String<8> {
 
 /// Sort a live WiThrottle roster by DCC address ascending.
 pub fn sort_roster_by_dcc_addr(entries: &mut [RosterEntry]) {
-    entries.sort_unstable_by(|a, b| {
+    crate::model::insertion_sort_by(entries, |a, b| {
         a.address
             .cmp(&b.address)
             .then_with(|| a.name.as_str().cmp(b.name.as_str()))

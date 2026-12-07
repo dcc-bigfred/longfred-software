@@ -19,6 +19,7 @@ impl ProtocolSpec for WiThrottle {
         caps: ProtocolCaps {
             loco_sources: LocoSourceMask::ALL,
             steal: true,
+            steal_confirm: false,
             dead_man_switch: true,
             function_labels: true,
             pairing: false,

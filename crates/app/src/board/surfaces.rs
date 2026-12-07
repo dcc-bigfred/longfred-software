@@ -1,0 +1,407 @@
+//! Control surface shared by the LongFred boards (v1a, v1b): joystick +
+//! function keys with two shift layers + encoder + direction lever, and the
+//! TCA9555 pin map of both (same schematic sheets, plan v1a D40).
+
+pub mod markwtech;
+
+use embassy_time::Instant;
+use longfred_proto::model::Direction;
+
+use crate::board::ControlSurface;
+use crate::board::chord::{ChordDetector, PROGRAMMING_CHORD_MS};
+use crate::board::descriptor::VariantDescriptor;
+use crate::board::raw::{AnalogId, ButtonId, DIRECTION_NEUTRAL, RawEvent, SwitchId};
+use crate::board::shift_layers::map_fn;
+use crate::input::tca9555::{PinFn, PinMap};
+use crate::input::{InputEvent, NavDir};
+
+/// I²C addresses of U5 (buttons) and U6 (joystick, lever).
+pub const LONGFRED_EXPANDERS: [u8; 2] = [0x20, 0x21];
+
+const fn button(chip: u8, bit: u8, id: ButtonId) -> PinMap {
+    PinMap {
+        chip,
+        bit,
+        function: PinFn::Button(id),
+    }
+}
+
+/// TCA9555 pin map of LongFred v1a / v1b (`b2-tca9555.md`); bit = `P0x` → x,
+/// `P1x` → 8 + x. Back maps to [`ButtonId::Stop`] (screens treat it as Cancel /
+/// Back).
+pub static LONGFRED_TCA9555: [PinMap; 21] = [
+    // U5 port 0
+    button(0, 0, ButtonId::F7),
+    button(0, 1, ButtonId::F8),
+    button(0, 2, ButtonId::Shift1),
+    button(0, 3, ButtonId::Shift2),
+    button(0, 4, ButtonId::EStop),
+    button(0, 5, ButtonId::Menu),
+    button(0, 6, ButtonId::Stop),
+    // U5 port 1: F0..F6
+    button(0, 8, ButtonId::F0),
+    button(0, 9, ButtonId::F1),
+    button(0, 10, ButtonId::F2),
+    button(0, 11, ButtonId::F3),
+    button(0, 12, ButtonId::F4),
+    button(0, 13, ButtonId::F5),
+    button(0, 14, ButtonId::F6),
+    // U6 port 1: joystick and lever
+    button(1, 8, ButtonId::JoyUp),
+    button(1, 9, ButtonId::JoyDown),
+    button(1, 10, ButtonId::JoyLeft),
+    button(1, 11, ButtonId::JoyRight),
+    button(1, 12, ButtonId::JoyMenu),
+    PinMap {
+        chip: 1,
+        bit: 13,
+        function: PinFn::DirReverse,
+    },
+    PinMap {
+        chip: 1,
+        bit: 14,
+        function: PinFn::DirForward,
+    },
+];
+
+/// J6 joystick (SHOU HAN 10x10x9-6P, datasheet pins 1–6; pin 4 is the
+/// common): the button each contact is as the handset is held (J6 on B.Cu,
+/// rotated 180°). Verified on LongFred v1a rev1, 2026-12-05.
+const J6_CONTACTS: [(u8, ButtonId); 5] = [
+    (1, ButtonId::JoyLeft),  // F3
+    (2, ButtonId::JoyDown),  // F2
+    (3, ButtonId::JoyRight), // F4
+    (5, ButtonId::JoyUp),    // F5
+    (6, ButtonId::JoyMenu),  // F1, push
+];
+/// Datasheet pin of the J6 common.
+const J6_COMMON: u8 = 4;
+
+/// U6 bit behind a J6 pad (schematic nets `/JOY_U` … `/JOY_OK` on P10–P14);
+/// `None` for pad 4, which is GND.
+const fn j6_pad_bit(pad: u8) -> Option<u8> {
+    match pad {
+        1 => Some(8),
+        3 => Some(9),
+        2 => Some(10),
+        5 => Some(11),
+        6 => Some(12),
+        _ => None,
+    }
+}
+
+/// [`LONGFRED_TCA9555`] with the joystick entries derived from
+/// [`J6_CONTACTS`]. `mirrored`: the part sits on its pads with pin k on pad
+/// 7 − k (v1a rev1 footprint). A contact that lands on the GND pad is read
+/// through the pad of the common ([`PinFn::Common`]).
+const fn longfred_with_j6(mirrored: bool) -> [PinMap; 21] {
+    const fn pad_of(pin: u8, mirrored: bool) -> u8 {
+        if mirrored { 7 - pin } else { pin }
+    }
+    let mut m = LONGFRED_TCA9555;
+    let mut i = 0;
+    while i < J6_CONTACTS.len() {
+        let (pin, id) = J6_CONTACTS[i];
+        m[14 + i] = match j6_pad_bit(pad_of(pin, mirrored)) {
+            Some(bit) => button(1, bit, id),
+            None => match j6_pad_bit(pad_of(J6_COMMON, mirrored)) {
+                Some(bit) => PinMap {
+                    chip: 1,
+                    bit,
+                    function: PinFn::Common(id),
+                },
+                None => panic!("J6 common and a contact both on GND"),
+            },
+        };
+        i += 1;
+    }
+    m
+}
+
+/// LongFred v1a rev1 (first JLC batch, Nov 2026): the J6 footprint was
+/// mirrored (pin k on pad 7 − k), so the common is on pad 3 (`/JOY_D`,
+/// U6.P11) and contact F4 on pad 4 (GND). P11 is read as a switch common:
+/// plain read = F4, driven low = the other contacts.
+pub static LONGFRED_V1A_REV1_TCA9555: [PinMap; 21] = longfred_with_j6(true);
+
+/// LongFred v1a rev2: corrected J6 footprint (common on GND). The schematic
+/// net names `/JOY_U/D/L/R` do not follow the held orientation; the map goes
+/// by [`J6_CONTACTS`].
+pub static LONGFRED_V1A_REV2_TCA9555: [PinMap; 21] = longfred_with_j6(false);
+
+/// Maps raw LongFred hardware events to domain `InputEvent`s.
+pub struct LongFredSurface {
+    descriptor: &'static VariantDescriptor,
+    shift1: bool,
+    shift2: bool,
+    stop: bool,
+    chord: ChordDetector,
+}
+
+impl LongFredSurface {
+    /// Surface for a LongFred board described by `descriptor`.
+    #[must_use]
+    pub const fn new(descriptor: &'static VariantDescriptor) -> Self {
+        Self {
+            descriptor,
+            shift1: false,
+            shift2: false,
+            stop: false,
+            chord: ChordDetector::new(),
+        }
+    }
+
+    fn emit_fn(&self, key: u8, pressed: bool, out: &mut dyn FnMut(InputEvent)) {
+        let mapped = map_fn(key, self.shift1, self.shift2);
+        if pressed {
+            out(InputEvent::FnPress(mapped));
+        } else {
+            out(InputEvent::FnRelease(mapped));
+        }
+    }
+
+    fn on_button(&mut self, id: ButtonId, pressed: bool, out: &mut dyn FnMut(InputEvent)) {
+        match id {
+            ButtonId::Shift1 => {
+                let rising = pressed && !self.shift1;
+                self.shift1 = pressed;
+                if rising {
+                    out(InputEvent::CaseToggle);
+                }
+            }
+            ButtonId::Shift2 => self.shift2 = pressed,
+            ButtonId::Stop => {
+                self.stop = pressed;
+                if pressed {
+                    out(InputEvent::Stop);
+                }
+            }
+            ButtonId::EStop => {
+                if pressed {
+                    out(InputEvent::EStop);
+                }
+            }
+            ButtonId::JoyUp if pressed => out(InputEvent::Nav(NavDir::Up)),
+            ButtonId::JoyDown if pressed => out(InputEvent::Nav(NavDir::Down)),
+            ButtonId::JoyLeft if pressed => out(InputEvent::Nav(NavDir::Left)),
+            ButtonId::JoyRight if pressed => out(InputEvent::Nav(NavDir::Right)),
+            // Joystick push = OK; the nav profile opens the menu on the drive HUD.
+            ButtonId::JoyMenu if pressed => out(InputEvent::Ok),
+            ButtonId::Menu if pressed => out(InputEvent::Menu),
+            ButtonId::Direction if pressed => out(InputEvent::DirectionToggle),
+            ButtonId::F0 => self.emit_fn(0, pressed, out),
+            ButtonId::F1 => self.emit_fn(1, pressed, out),
+            ButtonId::F2 => self.emit_fn(2, pressed, out),
+            ButtonId::F3 => self.emit_fn(3, pressed, out),
+            ButtonId::F4 => self.emit_fn(4, pressed, out),
+            ButtonId::F5 => self.emit_fn(5, pressed, out),
+            ButtonId::F6 => self.emit_fn(6, pressed, out),
+            ButtonId::F7 => self.emit_fn(7, pressed, out),
+            ButtonId::F8 => self.emit_fn(8, pressed, out),
+            ButtonId::Extra(n) => {
+                // Transitional F9/F10 (and other extras) bypass shift layers.
+                if pressed {
+                    out(InputEvent::FnPress(n));
+                } else {
+                    out(InputEvent::FnRelease(n));
+                }
+            }
+            ButtonId::EncoderButton if pressed => out(InputEvent::EncoderButton),
+            ButtonId::KeypadDigit(d) if pressed && d <= 9 => {
+                out(InputEvent::Digit((b'0' + d) as char));
+            }
+            ButtonId::Hash if pressed => out(InputEvent::Digit('#')),
+            ButtonId::Star if pressed => out(InputEvent::Digit('*')),
+            ButtonId::JoyUp
+            | ButtonId::JoyDown
+            | ButtonId::JoyLeft
+            | ButtonId::JoyRight
+            | ButtonId::JoyMenu
+            | ButtonId::Menu
+            | ButtonId::Back
+            | ButtonId::Direction
+            | ButtonId::EncoderButton
+            | ButtonId::KeypadDigit(_)
+            | ButtonId::Hash
+            | ButtonId::Star => {}
+        }
+    }
+}
+
+impl ControlSurface for LongFredSurface {
+    fn descriptor(&self) -> &'static VariantDescriptor {
+        self.descriptor
+    }
+
+    fn on_raw(&mut self, ev: RawEvent, now: Instant, out: &mut dyn FnMut(InputEvent)) {
+        match ev {
+            RawEvent::Button(id, pressed) => self.on_button(id, pressed, out),
+            RawEvent::Encoder(delta) => {
+                if delta > 0 {
+                    out(InputEvent::EncoderClockwise);
+                } else if delta < 0 {
+                    out(InputEvent::EncoderCounterClockwise);
+                }
+            }
+            RawEvent::Analog(AnalogId::SpeedPot, value) => {
+                // 12-bit-ish → 0..=126 speed step.
+                let speed = ((u32::from(value) * 126) / 4095).min(126) as u8;
+                out(InputEvent::SpeedAbsolute(speed));
+            }
+            RawEvent::Analog(AnalogId::Battery, _) => {}
+            // 0 = reverse, 1 = forward; 2 = centre of the three-position lever (v1a, v1b).
+            RawEvent::Switch(SwitchId::Direction, v) => match v {
+                0 => out(InputEvent::DirectionSet(Direction::Reverse)),
+                DIRECTION_NEUTRAL => out(InputEvent::DirectionNeutral),
+                _ => out(InputEvent::DirectionSet(Direction::Forward)),
+            },
+            RawEvent::Switch(SwitchId::Loco(slot), v) => {
+                // Throttle slots are 1-indexed; ignore stray slot 0 events.
+                if slot >= 1 {
+                    out(InputEvent::LocoSlot(slot, v != 0));
+                }
+            }
+        }
+
+        let now_ms = now.as_millis();
+        if self
+            .chord
+            .update(self.shift1, self.stop, now_ms, PROGRAMMING_CHORD_MS)
+        {
+            out(InputEvent::EnterProgrammingMode);
+        }
+    }
+
+    fn tick(&mut self, now: Instant, out: &mut dyn FnMut(InputEvent)) {
+        let now_ms = now.as_millis();
+        if self
+            .chord
+            .update(self.shift1, self.stop, now_ms, PROGRAMMING_CHORD_MS)
+        {
+            out(InputEvent::EnterProgrammingMode);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    #[test]
+    fn tca9555_map_matches_schematic() {
+        let map = &LONGFRED_TCA9555;
+        for (i, a) in map.iter().enumerate() {
+            assert!(a.chip < 2 && a.bit < 16);
+            assert!(a.bit != 7 && a.bit != 15, "P07 / P17 are not connected");
+            for b in &map[i + 1..] {
+                assert!((a.chip, a.bit) != (b.chip, b.bit), "pin used twice");
+                assert!(a.function != b.function, "function mapped twice");
+            }
+        }
+        let at = |chip, bit| map.iter().find(|m| (m.chip, m.bit) == (chip, bit));
+        assert_eq!(
+            at(0, 4).map(|m| m.function),
+            Some(PinFn::Button(ButtonId::EStop))
+        );
+        assert_eq!(
+            at(0, 6).map(|m| m.function),
+            Some(PinFn::Button(ButtonId::Stop))
+        );
+        assert_eq!(
+            at(0, 8).map(|m| m.function),
+            Some(PinFn::Button(ButtonId::F0))
+        );
+        assert_eq!(at(1, 14).map(|m| m.function), Some(PinFn::DirForward));
+        assert_eq!(at(1, 13).map(|m| m.function), Some(PinFn::DirReverse));
+        assert!(
+            map.iter().all(|m| m.chip == 0 || m.bit >= 8),
+            "U6 port 0 unused"
+        );
+    }
+
+    #[test]
+    fn joystick_push_is_ok_and_the_menu_button_is_menu() {
+        static BOARD: VariantDescriptor = VariantDescriptor {
+            id: "test",
+            name: "test",
+            mcu: "test",
+            display: None,
+            has_expanders: true,
+            has_encoder: true,
+            has_keypad: false,
+            has_pot: false,
+            auto_pair_when_unconfigured: false,
+            encoder_detent_steps: crate::input::quadrature::DETENT_STEPS,
+        };
+        let mut surface = LongFredSurface::new(&BOARD);
+        let mut events = std::vec::Vec::new();
+        for id in [ButtonId::JoyMenu, ButtonId::Menu] {
+            for pressed in [true, false] {
+                surface.on_button(id, pressed, &mut |ev| events.push(ev));
+            }
+        }
+        assert_eq!(events, [InputEvent::Ok, InputEvent::Menu]);
+    }
+
+    fn joystick(map: &[PinMap]) -> std::vec::Vec<(u8, PinFn)> {
+        let mut v: std::vec::Vec<_> = map
+            .iter()
+            .filter(|m| m.chip == 1 && (8..=12).contains(&m.bit))
+            .map(|m| (m.bit, m.function))
+            .collect();
+        v.sort_by_key(|e| e.0);
+        v
+    }
+
+    fn assert_unique(map: &[PinMap]) {
+        for (i, a) in map.iter().enumerate() {
+            for b in &map[i + 1..] {
+                assert!((a.chip, a.bit) != (b.chip, b.bit), "pin used twice");
+                assert!(a.function != b.function, "function mapped twice");
+            }
+        }
+    }
+
+    /// The table verified on the rev1 hardware (all five contacts).
+    #[test]
+    fn v1a_rev1_joystick_common() {
+        let map = &LONGFRED_V1A_REV1_TCA9555;
+        assert_unique(map);
+        assert_eq!(crate::input::tca9555::common_pin(map, 1), Some(9));
+        assert_eq!(crate::input::tca9555::common_pin(map, 0), None);
+        assert_eq!(
+            joystick(map),
+            [
+                (8, PinFn::Button(ButtonId::JoyMenu)),
+                (9, PinFn::Common(ButtonId::JoyRight)),
+                (10, PinFn::Button(ButtonId::JoyUp)),
+                (11, PinFn::Button(ButtonId::JoyDown)),
+                (12, PinFn::Button(ButtonId::JoyLeft)),
+            ]
+        );
+        assert_eq!(map[..14], LONGFRED_TCA9555[..14], "U5 unchanged");
+        assert_eq!(map[19..], LONGFRED_TCA9555[19..], "lever unchanged");
+    }
+
+    /// Corrected footprint: no common pin, each contact on its own net.
+    #[test]
+    fn v1a_rev2_joystick_direct() {
+        let map = &LONGFRED_V1A_REV2_TCA9555;
+        assert_unique(map);
+        assert_eq!(crate::input::tca9555::common_pin(map, 1), None);
+        assert_eq!(
+            joystick(map),
+            [
+                (8, PinFn::Button(ButtonId::JoyLeft)),
+                (9, PinFn::Button(ButtonId::JoyRight)),
+                (10, PinFn::Button(ButtonId::JoyDown)),
+                (11, PinFn::Button(ButtonId::JoyUp)),
+                (12, PinFn::Button(ButtonId::JoyMenu)),
+            ]
+        );
+        assert_eq!(map[..14], LONGFRED_TCA9555[..14], "U5 unchanged");
+        assert_eq!(map[19..], LONGFRED_TCA9555[19..], "lever unchanged");
+    }
+}

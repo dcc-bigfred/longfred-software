@@ -175,6 +175,10 @@ impl Router {
             }
             AppEvent::PairingStarted => Some(NavCmd::Replace(ScreenId::PairingWait)),
             AppEvent::PairingSucceeded => Some(NavCmd::Root(ScreenId::Throttle)),
+            AppEvent::StealRequested { throttle, loco } => {
+                cx.session.pending_steal = Some((throttle, loco));
+                Some(NavCmd::Go(ScreenId::StealConfirm))
+            }
             AppEvent::WifiReady
             | AppEvent::ScanDone
             | AppEvent::ServerConnected
@@ -238,6 +242,13 @@ impl Router {
                 let _ = out.push(Intent::EnterProgrammingMode);
                 out
             }
+            InputEvent::DirectionNeutral if driving(cx) => {
+                // Lever centre = STOP (speed 0, not EStop); the domain blocks
+                // speed-up until the lever leaves the centre (D25).
+                let mut out = heapless::Vec::new();
+                let _ = out.push(Intent::Action(longfred_proto::action::Action::SpeedStop));
+                out
+            }
             InputEvent::DirectionToggle if driving(cx) => {
                 let mut out = heapless::Vec::new();
                 let _ = out.push(Intent::Action(
@@ -286,6 +297,10 @@ impl Router {
                 let mut out = heapless::Vec::new();
                 let _ = out.push(Intent::Action(longfred_proto::action::Action::SpeedSet(v)));
                 out
+            }
+            // LocoNet drives one loco: refuse switching throttle slots (D8, O1).
+            InputEvent::LocoSlot(_, true) if cx.net.link.is_loconet() => {
+                self.with_nav(cx, |_, cx, nav| nav.overlay(cx.s.overlay_ln_one_loco))
             }
             InputEvent::LocoSlot(slot, true) => {
                 let mut out = heapless::Vec::new();

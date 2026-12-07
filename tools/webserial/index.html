@@ -1,0 +1,344 @@
+<!doctype html>
+<!--
+  LongFred v1b — USB configuration over Web Serial (plan v1b §11.2, D24).
+  Single file, no build step. Chrome / Edge (Web Serial needs a secure context:
+  https:// or http://localhost).
+
+  Wire format: crates/proto/src/webserial.rs (keep in sync).
+  Wi-Fi module firmware container ("LFAB"): see buildContainer() below.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LongFred USB setup</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 1.5rem auto; padding: 0 1rem; color: #222; }
+  h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 1.8rem; border-bottom: 1px solid #ccc; }
+  label { display: block; margin: .5rem 0 .15rem; font-size: .9rem; }
+  input[type=text], input[type=password], select, textarea { width: 100%; box-sizing: border-box; padding: .35rem; }
+  textarea { font-family: ui-monospace, monospace; min-height: 6rem; }
+  button { margin: .6rem .4rem 0 0; padding: .4rem .9rem; }
+  .row { display: flex; gap: 1rem; } .row > div { flex: 1; }
+  #log { background: #111; color: #ddd; font: .8rem ui-monospace, monospace; padding: .5rem; height: 10rem; overflow: auto; white-space: pre-wrap; }
+  .muted { color: #666; font-size: .85rem; }
+  fieldset[disabled] { opacity: .5; }
+  progress { width: 100%; }
+</style>
+</head>
+<body>
+<h1>LongFred USB setup</h1>
+<p class="muted">Connect the handset with a USB-C data cable, then press <b>Connect</b> and choose the
+“LongFred” serial port.</p>
+
+<button id="connect">Connect</button>
+<button id="disconnect" disabled>Disconnect</button>
+<div id="info" class="muted"></div>
+
+<fieldset id="main" disabled>
+<h2>Settings</h2>
+<div class="row">
+  <div><label>Wi-Fi SSID</label><input id="ssid" type="text" maxlength="32"></div>
+  <div><label>Wi-Fi password</label><input id="wpass" type="password" maxlength="64"></div>
+</div>
+<p class="muted">Known networks: <span id="networks">—</span>. Leave SSID empty to keep them unchanged.</p>
+<label>Hostname</label><input id="hostname" type="text" maxlength="32">
+<div class="row">
+  <div><label>BigFred login</label><input id="login" type="text"></div>
+  <div><label>BigFred PIN</label><input id="pin" type="password"></div>
+  <div><label>Pairing code (6 digits)</label><input id="pairing" type="text" maxlength="6"></div>
+</div>
+<label>Locomotive list source</label>
+<select id="rostermode"><option value="auto">auto</option><option value="static">static</option><option value="address">address only</option></select>
+<label>Static locomotive list (one per line: <code>address name</code>)</label>
+<textarea id="roster"></textarea>
+<label><input id="rotate" type="checkbox"> Display rotated 180°</label>
+<button id="load">Reload</button>
+<button id="save">Save</button>
+<button id="appsk">New Soft-AP password</button>
+
+<h2>Wi-Fi module firmware (AIC8800, RTL8811AU)</h2>
+<p class="muted">Select the firmware files of the USB Wi-Fi module(s). The page packs them into one
+container and stores it in the handset flash; files of both modules may be stored together, so
+either dongle works without uploading again.
+State: <b id="blobstate">—</b></p>
+<p class="muted">For AIC8800DC/DW (TX1U Nano) select from <code>fw/aic8800DC/</code>:
+<code>fmacfw_patch_8800dc_u02.bin</code>, <code>fmacfw_patch_tbl_8800dc_u02.bin</code>,
+<code>fmacfw_calib_8800dc_u02.bin</code>, the same three with <code>_h_u02</code>, and optionally
+<code>aic_userconfig_8800dw.txt</code> (list: <code>crates/aic8800/src/boot.rs</code>).</p>
+<p class="muted">For RTL8811AU/8821AU (Archer T2U Nano) select <code>rtw8821a_fw.bin</code> from
+<code>linux-firmware</code> (<code>rtw88/rtw8821a_fw.bin</code>).</p>
+<p class="muted">For RTL8852BU/8832BU (Archer TX20U Nano, Wi-Fi 6) select <code>rtw89/rtw8852b_fw-2.bin</code>
+(or <code>-1.bin</code>) from <code>linux-firmware</code> — the page keeps only the two images the
+handset loads (~650 KB of 1.6 MB) — and <code>rtw8852b_tables.bin</code> (LongFred build artifact <code>firmware-longfred-v1b</code>,
+or <code>crates/rtl8852b/tables/</code> in the repository).</p>
+<label>Chip</label>
+<select id="chip"><option value="0">AIC8800DC</option><option value="1" selected>AIC8800DW (Archer TX1U Nano)</option><option value="2">AIC8800D80</option><option value="3">RTL8811AU/8821AU (Archer T2U Nano)</option><option value="5">RTL8852BU/8832BU (Archer TX20U Nano)</option><option value="4">Several modules (select the files of all of them)</option></select>
+<label>Files</label><input id="files" type="file" multiple>
+<button id="upload">Upload</button>
+<progress id="progress" value="0" max="1"></progress>
+
+<h2>Driver overlay (longfred-v1b-ax)</h2>
+<p class="muted">Part of the RTL8852BU driver runs from RAM and is kept in the handset flash
+(plan v1b D36). After flashing <code>longfred-v1b-ax</code> over ISP or SWD upload the
+<code>longfred-v1b-ax.ovl</code> of the same build (<code>make dist-v1b V1B_IMAGE=ax</code> or the
+release); an update over Wi-Fi brings its own. State: <b id="ovlstate">—</b></p>
+<label>File</label><input id="ovlfile" type="file" accept=".ovl">
+<button id="ovlupload">Upload overlay</button>
+
+<h2>Firmware update / maintenance</h2>
+<p class="muted"><b>Update mode</b> restarts the handset into the NXP ROM bootloader (USB HID);
+flash <code>longfred-v1b.bin</code> with <code>blhost</code> / SPSDK, see docs/hardware/longfred-v1b.md.</p>
+<button id="isp">Enter update mode</button>
+<button id="reboot">Restart</button>
+</fieldset>
+
+<h2>Log</h2>
+<div id="log"></div>
+
+<script>
+"use strict";
+const K = { HELLO: 0x01, GET: 0x02, PUT: 0x03, APPSK: 0x04, DISPLAY: 0x05,
+  BLOB_BEGIN: 0x10, BLOB_DATA: 0x11, BLOB_COMMIT: 0x12, BLOB_STATUS: 0x13, ISP: 0x20, REBOOT: 0x21 };
+const STATUS = ["ok", "bad request", "busy", "storage failed", "blob out of order", "blob hash mismatch",
+  "unsupported", "flash error", "too large", "invalid value"];
+const BLOB_STATES = ["empty", "receiving", "valid"];
+const CHUNK = 512;
+const $ = (id) => document.getElementById(id);
+const log = (m) => { const l = $("log"); l.textContent += m + "\n"; l.scrollTop = l.scrollHeight; };
+
+// ---- framing (crates/proto/src/webserial.rs) ----
+function crc16(b) {
+  let c = 0xFFFF;
+  for (const x of b) { c ^= x << 8; for (let i = 0; i < 8; i++) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF; }
+  return c;
+}
+function cobsEncode(src) {
+  const out = []; let codeAt = 0, code = 1; out.push(0);
+  for (const b of src) {
+    if (b === 0) { out[codeAt] = code; codeAt = out.length; out.push(0); code = 1; }
+    else { out.push(b); code++; if (code === 0xFF) { out[codeAt] = code; codeAt = out.length; out.push(0); code = 1; } }
+  }
+  out[codeAt] = code; out.push(0); return new Uint8Array(out);
+}
+function cobsDecode(src) {
+  const out = []; let i = 0;
+  while (i < src.length) {
+    const code = src[i++]; if (code === 0) return null;
+    for (let j = 1; j < code; j++) { if (i >= src.length) return null; out.push(src[i++]); }
+    if (code !== 0xFF && i < src.length) out.push(0);
+  }
+  return new Uint8Array(out);
+}
+function frame(kind, seq, body) {
+  const raw = new Uint8Array(3 + body.length + 2);
+  raw[0] = kind; raw[1] = seq & 0xFF; raw[2] = seq >> 8; raw.set(body, 3);
+  const c = crc16(raw.subarray(0, 3 + body.length));
+  raw[3 + body.length] = c & 0xFF; raw[4 + body.length] = c >> 8;
+  return cobsEncode(raw);
+}
+const le32 = (n) => new Uint8Array([n & 0xFF, (n >> 8) & 0xFF, (n >> 16) & 0xFF, (n >>> 24) & 0xFF]);
+const rd32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+const cat = (...parts) => { const n = parts.reduce((a, p) => a + p.length, 0); const o = new Uint8Array(n); let i = 0; for (const p of parts) { o.set(p, i); i += p.length; } return o; };
+
+// ---- link ----
+let port = null, reader = null, writer = null, seq = 1, pending = new Map(), acc = [];
+async function readLoop() {
+  try {
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      for (const b of value) {
+        if (b !== 0) { acc.push(b); continue; }
+        const raw = cobsDecode(new Uint8Array(acc)); acc = [];
+        if (!raw || raw.length < 6) continue;
+        const data = raw.subarray(0, raw.length - 2);
+        if (crc16(data) !== (raw[raw.length - 2] | (raw[raw.length - 1] << 8))) { log("CRC error"); continue; }
+        const s = data[1] | (data[2] << 8), p = pending.get(s);
+        if (p) { pending.delete(s); p.resolve({ status: data[3], payload: data.subarray(4) }); }
+      }
+    }
+  } catch (e) { log("read: " + e); }
+}
+async function request(kind, body = new Uint8Array(), { timeout = 3000, retries = 2 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const s = seq; seq = (seq + 1) & 0xFFFF || 1;
+    const p = new Promise((resolve, reject) => {
+      pending.set(s, { resolve });
+      setTimeout(() => { if (pending.delete(s)) reject(new Error("timeout")); }, timeout);
+    });
+    await writer.write(frame(kind, s, body));
+    try {
+      const r = await p;
+      if (r.status !== 0) throw new Error(STATUS[r.status] || ("status " + r.status));
+      return r.payload;
+    } catch (e) {
+      if (e.message !== "timeout" || attempt >= retries) throw e;
+      log("timeout, retrying");
+    }
+  }
+}
+const text = (b) => new TextDecoder().decode(b);
+const bytes = (s) => new TextEncoder().encode(s);
+
+// ---- UI actions ----
+async function hello() {
+  const info = JSON.parse(text(await request(K.HELLO)));
+  const image = info.image ? ` (${info.image}, Wi-Fi: ${info.drivers || "none"})` : "";
+  $("info").textContent = `${info.variant}, firmware ${info.firmware}${image}, device #${info.device_id}, protocol ${info.protocol}`;
+  $("rotate").checked = info.rotate_180;
+  $("blobstate").textContent = `${info.blob}${info.blob_len ? " (" + info.blob_len + " B)" : ""}`;
+  const OVL = { none: "not used by this firmware", missing: "missing — upload the .ovl of this build", valid: "stored" };
+  $("ovlstate").textContent = OVL[info.overlay] || info.overlay || "not used by this firmware";
+  $("ovlupload").disabled = info.overlay !== "missing" && info.overlay !== "valid";
+  return info;
+}
+async function loadSettings() {
+  const s = JSON.parse(text(await request(K.GET)));
+  $("networks").textContent = s.wifi.networks.length ? s.wifi.networks.join(", ") : "none";
+  $("hostname").value = s.wifi.hostname;
+  $("login").value = s.bigfred.login; $("pin").value = s.bigfred.pin; $("pairing").value = s.bigfred.pairingCode;
+  $("rostermode").value = s.roster.mode;
+  $("roster").value = s.roster.entries.map((e) => e.addr + (e.name ? " " + e.name : "")).join("\n");
+  log("settings loaded");
+}
+async function saveSettings() {
+  const put = { wifi: { hostname: $("hostname").value },
+    bigfred: { login: $("login").value, pin: $("pin").value, pairingCode: $("pairing").value },
+    roster_mode: $("rostermode").value };
+  if ($("ssid").value) { put.wifi.ssid = $("ssid").value; put.wifi.password = $("wpass").value; }
+  const roster = $("roster").value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+    const i = l.search(/\s/); return i < 0 ? { addr: l } : { addr: l.slice(0, i), name: l.slice(i + 1).trim() };
+  });
+  if (roster.length) put.roster = roster;
+  await request(K.PUT, bytes(JSON.stringify(put)), { timeout: 5000 });
+  await request(K.DISPLAY, new Uint8Array([$("rotate").checked ? 1 : 0]), { timeout: 5000 });
+  log("settings saved"); await loadSettings();
+}
+
+// Container "LFAB" v1 (parsed by the Wi-Fi drivers; chip 3 = RTL8821A, 4 = several):
+//   0: "LFAB", 4: version u8 = 1, 5: chip u8, 6: count u16,
+//   8: count × { name[32] NUL-padded, offset u32, len u32, crc32 u32, reserved u32 },
+//   then file data, each file 4-byte aligned. Offsets from the container start.
+function crc32(b) {
+  let c = 0xFFFFFFFF;
+  for (const x of b) { c ^= x; for (let i = 0; i < 8; i++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1)); }
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+async function buildContainer(files, chip) {
+  const ENTRY = 48, head = 8 + files.length * ENTRY;
+  let off = (head + 3) & ~3; const entries = [], datas = [];
+  for (const f of files) {
+    const d = new Uint8Array(await f.arrayBuffer());
+    const name = bytes(f.name); if (name.length > 31) throw new Error("file name too long: " + f.name);
+    entries.push({ name, off, len: d.length, crc: crc32(d) }); datas.push(d); off = (off + d.length + 3) & ~3;
+  }
+  const out = new Uint8Array(off);
+  out.set(bytes("LFAB"), 0); out[4] = 1; out[5] = chip; out[6] = files.length & 0xFF; out[7] = files.length >> 8;
+  entries.forEach((e, i) => {
+    const at = 8 + i * ENTRY; out.set(e.name, at);
+    out.set(le32(e.off), at + 32); out.set(le32(e.len), at + 36); out.set(le32(e.crc), at + 40);
+    out.set(datas[i], e.off);
+  });
+  return out;
+}
+// rtw89 firmware container (MFW, rtw89 fw.h): sig 0xFF, fw_nr, ver[4] at 4, entries of 16 B
+// from 16: cv, type, mp, rsvd, shift LE32, size LE32. Keep only NORMAL_CE (type 5, mp 0)
+// images, one file per chip cut, as the handset picks them (plan v1b D34), and the
+// firmware elements after them as rtw8852b_fw_elm.bin.
+function u32le(d, o) { return (d[o] | d[o + 1] << 8 | d[o + 2] << 16 | d[o + 3] << 24) >>> 0; }
+async function expandFiles(files) {
+  const out = [];
+  for (const f of files) {
+    if (!/^rtw8852b_fw(-\d)?\.bin$/.test(f.name)) { out.push(f); continue; }
+    const d = new Uint8Array(await f.arrayBuffer());
+    if (d[0] !== 0xFF) throw new Error(f.name + ": not an rtw89 MFW file");
+    let kept = 0;
+    for (let i = 0; i < d[1]; i++) {
+      const e = 16 + i * 16, cv = d[e], type = d[e + 1], mp = d[e + 2];
+      const shift = u32le(d, e + 4), size = u32le(d, e + 8);
+      if (type !== 5 || mp !== 0) continue;
+      if (shift + size > d.length) throw new Error(f.name + ": image outside the file");
+      const img = d.slice(shift, shift + size);
+      out.push({ name: `rtw8852b_fw_ce_cv${cv}.bin`, arrayBuffer: async () => img.buffer });
+      kept++;
+    }
+    if (!kept) throw new Error(f.name + ": no NORMAL_CE image");
+    // Firmware elements (BB / RF / NCTL tables, TX power, regulatory) after the
+    // last image, 16-byte aligned (rtw89_fw_recognize_elements): kept whole.
+    const lastE = 16 + (d[1] - 1) * 16;
+    const elm = (u32le(d, lastE + 4) + u32le(d, lastE + 8) + 15) & ~15;
+    if (elm < d.length) {
+      const tail = d.slice(elm);
+      out.push({ name: "rtw8852b_fw_elm.bin", arrayBuffer: async () => tail.buffer });
+    }
+    log(`${f.name}: ${kept} CE image(s) kept of ${d[1]}` + (elm < d.length ? `, elements ${d.length - elm} B` : ""));
+  }
+  return out;
+}
+
+// Send `data` to the blob area (`chip` 0-5: module firmware container) or the
+// driver overlay slot (`chip` 0x40).
+async function sendBlob(data, chip) {
+  const sha = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  await request(K.BLOB_BEGIN, cat(le32(data.length), sha, new Uint8Array([chip])), { timeout: 5000 });
+  $("progress").max = data.length;
+  for (let o = 0; o < data.length; o += CHUNK) {
+    await request(K.BLOB_DATA, cat(le32(o), data.subarray(o, Math.min(o + CHUNK, data.length))), { timeout: 3000, retries: 4 });
+    $("progress").value = Math.min(o + CHUNK, data.length);
+  }
+  await request(K.BLOB_COMMIT, new Uint8Array(), { timeout: 30000, retries: 0 });
+}
+
+const OVERLAY_CHIP = 0x40;
+async function uploadOverlay() {
+  const f = $("ovlfile").files[0]; if (!f) { log("choose the .ovl file first"); return; }
+  const data = new Uint8Array(await f.arrayBuffer());
+  log(`overlay: ${data.length} B`);
+  await sendBlob(data, OVERLAY_CHIP);
+  const info = await hello();
+  log(info.overlay === "valid" ? "overlay stored and verified"
+    : "overlay stored, but it is not the one of the running firmware (other build?)");
+}
+
+async function uploadBlob() {
+  const picked = [...$("files").files]; if (!picked.length) { log("choose the module firmware files first"); return; }
+  const files = await expandFiles(picked);
+  const chip = Number($("chip").value);
+  const blob = await buildContainer(files, chip);
+  log(`container: ${files.length} files, ${blob.length} B`);
+  await sendBlob(blob, chip);
+  log("module firmware stored and verified"); await hello();
+}
+
+async function connect() {
+  if (!("serial" in navigator)) { log("Web Serial is not available (use Chrome or Edge over https)"); return; }
+  port = await navigator.serial.requestPort();
+  await port.open({ baudRate: 115200 });
+  await port.setSignals({ dataTerminalReady: true });
+  reader = port.readable.getReader(); writer = port.writable.getWriter();
+  readLoop();
+  $("connect").disabled = true; $("disconnect").disabled = false;
+  try { await hello(); await loadSettings(); $("main").disabled = false; }
+  catch (e) { log("handshake failed: " + e.message); }
+}
+async function disconnect() {
+  $("main").disabled = true;
+  try { await reader.cancel(); reader.releaseLock(); writer.releaseLock(); await port.close(); } catch (e) { /* already gone */ }
+  port = null; $("connect").disabled = false; $("disconnect").disabled = true; log("disconnected");
+}
+const guard = (f) => async () => { try { await f(); } catch (e) { log("error: " + e.message); } };
+$("connect").onclick = guard(connect);
+$("disconnect").onclick = guard(disconnect);
+$("load").onclick = guard(loadSettings);
+$("save").onclick = guard(saveSettings);
+$("appsk").onclick = guard(async () => { await request(K.APPSK, new Uint8Array(), { timeout: 5000 }); log("new Soft-AP password generated (shown on the handset)"); });
+$("upload").onclick = guard(uploadBlob);
+$("ovlupload").onclick = guard(uploadOverlay);
+$("isp").onclick = guard(async () => {
+  if (!confirm("Restart into the ROM bootloader?")) return;
+  await request(K.ISP, new Uint8Array(), { retries: 0 }); log("handset is in update mode"); await disconnect();
+});
+$("reboot").onclick = guard(async () => { await request(K.REBOOT, new Uint8Array(), { retries: 0 }); log("restarting"); await disconnect(); });
+</script>
+</body>
+</html>

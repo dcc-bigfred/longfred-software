@@ -1,4 +1,7 @@
 //! Host tests for router, language, menu, keyboard idle commit, nav profiles.
+// Test assertions: a failed expectation must abort the test (workspace denies these in
+// production code only).
+#![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
 use longfred_proto::action::Action;
 use longfred_proto::command::Protocol;
@@ -15,8 +18,8 @@ use longfred_ui::screen::InputMode;
 use longfred_ui::view::UiView;
 use longfred_ui::widgets::{KeyboardMode, TextKeyboard};
 use longfred_ui::{
-    BatteryInfo, DriveInfo, LAYOUT_128X32, LAYOUT_128X64, NetField, NetInfo, Router, ScreenCtx,
-    UiEnv, UiSession,
+    AppEvent, BatteryInfo, DriveInfo, LAYOUT_128X32, LAYOUT_128X64, LinkMode, LinkView, NetField,
+    NetInfo, Router, ScreenCtx, UiEnv, UiSession,
 };
 
 struct Fixture {
@@ -31,6 +34,7 @@ struct Fixture {
     conn: ConnState,
     battery: Option<BatteryInfo>,
     battery_history: heapless::Vec<u8, 30>,
+    link: LinkView,
 }
 
 impl Fixture {
@@ -64,6 +68,7 @@ impl Fixture {
             conn: ConnState::Disconnected,
             battery: None,
             battery_history: heapless::Vec::new(),
+            link: LinkView::default(),
         }
     }
 
@@ -93,6 +98,7 @@ impl Fixture {
                 sta_ipv4: None,
                 http_ota: false,
                 http_ota_busy: false,
+                link: self.link,
             },
             env: &self.env,
             s: self.strings,
@@ -1584,4 +1590,249 @@ fn wifi_settings_address_opens_dhcp_static() {
     assert!(grid_line(&view, 0).contains("Address"));
     assert!(grid_line(&view, 1).contains("DHCP"));
     assert!(grid_line(&view, 2).contains("Static"));
+}
+
+// --- LongFred v1b: LocoNet link, steal confirmation, 3-position lever (plan v1b E4) ---
+
+fn loconet(cable_present: bool) -> LinkView {
+    LinkView {
+        mode: LinkMode::LocoNet,
+        cable_present,
+    }
+}
+
+fn with_loco(fx: &mut Fixture) {
+    let mut addr = heapless::String::new();
+    let _ = addr.push_str("S3");
+    let _ = fx.slots[0].consist.push(addr);
+}
+
+fn menu_labels(fx: &mut Fixture) -> heapless::Vec<heapless::String<32>, 8> {
+    let router = Router::new(&LONGFRED, ScreenId::Menu);
+    let cx = fx.ctx();
+    let view = router.view(&cx);
+    (0..8)
+        .map(|i| {
+            let mut line = heapless::String::new();
+            let _ = line.push_str(grid_line(&view, i));
+            line
+        })
+        .collect()
+}
+
+#[test]
+fn switch_to_wifi_row_only_in_loconet_without_cable() {
+    let mut fx = Fixture::new();
+    assert!(
+        !menu_labels(&mut fx)
+            .iter()
+            .any(|l| l.contains("Switch to WiFi"))
+    );
+    fx.link = loconet(true);
+    assert!(
+        !menu_labels(&mut fx)
+            .iter()
+            .any(|l| l.contains("Switch to WiFi")),
+        "cable in: LocoNet always wins (D6)"
+    );
+    fx.link = loconet(false);
+    let labels = menu_labels(&mut fx);
+    let row = labels.iter().position(|l| l.contains("Switch to WiFi"));
+    let first_item = labels
+        .iter()
+        .position(|l| l.starts_with('1') || l.contains("1."));
+    assert!(row.is_some(), "labels: {labels:?}");
+    assert_eq!(row, first_item, "Switch to WiFi is row 1 (D21): {labels:?}");
+}
+
+#[test]
+fn switch_to_wifi_digit_one_emits_intent_and_shifts_shortcuts() {
+    let mut fx = Fixture::new();
+    fx.link = loconet(false);
+    let mut router = Router::new(&LONGFRED, ScreenId::Menu);
+    let intents = {
+        let mut cx = fx.ctx();
+        router.handle(InputEvent::Digit('1'), &mut cx)
+    };
+    assert!(intents.contains(&Intent::SwitchToWifi));
+    assert_eq!(router.screen_id(), ScreenId::Throttle);
+
+    // Shortcuts move down by one: '2' is now Function, '7' Extras.
+    for (digit, want) in [('2', ScreenId::FunctionList), ('7', ScreenId::Extras)] {
+        let mut fx = Fixture::new();
+        fx.link = loconet(false);
+        let mut router = Router::new(&LONGFRED, ScreenId::Menu);
+        {
+            let mut cx = fx.ctx();
+            let _ = router.handle(InputEvent::Digit(digit), &mut cx);
+        }
+        assert_eq!(router.screen_id(), want, "digit {digit}");
+    }
+}
+
+#[test]
+fn server_menu_is_refused_in_loconet_mode() {
+    let mut fx = Fixture::new();
+    fx.link = loconet(true);
+    let mut router = Router::new(&LONGFRED, ScreenId::Menu);
+    let view = {
+        let mut cx = fx.ctx();
+        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
+        router.view(&cx)
+    };
+    assert_eq!(router.screen_id(), ScreenId::Menu);
+    assert_eq!(overlay_first_line(&view), "Not in LocoNet mode");
+}
+
+#[test]
+fn throttle_slot_switch_refused_in_loconet_mode() {
+    let mut fx = Fixture::new();
+    fx.link = loconet(true);
+    let mut router = Router::new(&LONGFRED, ScreenId::Throttle);
+    let (intents, view) = {
+        let mut cx = fx.ctx();
+        let i = router.handle(InputEvent::LocoSlot(1, true), &mut cx);
+        (i, router.view(&cx))
+    };
+    assert!(intents.is_empty());
+    assert_eq!(overlay_first_line(&view), "LocoNet: one loco");
+}
+
+#[test]
+fn steal_request_confirm_emits_steal() {
+    let mut fx = Fixture::new();
+    let mut router = Router::new(&LONGFRED, ScreenId::Throttle);
+    let loco = longfred_proto::command::LocoId {
+        addr: 3,
+        long: false,
+    };
+    {
+        let mut cx = fx.ctx();
+        let _ = router.on_app_event(AppEvent::StealRequested { throttle: 0, loco }, &mut cx);
+    }
+    assert_eq!(router.screen_id(), ScreenId::StealConfirm);
+    {
+        let cx = fx.ctx();
+        let view = router.view(&cx);
+        assert_eq!(grid_line(&view, 0), "Loco in use");
+        assert_eq!(grid_line(&view, 1), "S3");
+    }
+    let intents = {
+        let mut cx = fx.ctx();
+        router.handle(InputEvent::Menu, &mut cx)
+    };
+    assert!(intents.contains(&Intent::Steal { throttle: 0, loco }));
+    assert_eq!(router.screen_id(), ScreenId::Throttle);
+    assert!(fx.session.pending_steal.is_none());
+}
+
+#[test]
+fn steal_request_back_and_stop_decline() {
+    for ev in [InputEvent::Back, InputEvent::Stop] {
+        let mut fx = Fixture::new();
+        let mut router = Router::new(&LONGFRED, ScreenId::Throttle);
+        let loco = longfred_proto::command::LocoId {
+            addr: 3,
+            long: false,
+        };
+        let intents = {
+            let mut cx = fx.ctx();
+            let _ = router.on_app_event(AppEvent::StealRequested { throttle: 1, loco }, &mut cx);
+            router.handle(ev, &mut cx)
+        };
+        assert!(
+            intents.contains(&Intent::StealDecline { throttle: 1 }),
+            "{ev:?}: {intents:?}"
+        );
+        assert!(!intents.iter().any(|i| matches!(i, Intent::Steal { .. })));
+        assert_eq!(router.screen_id(), ScreenId::Throttle);
+    }
+}
+
+#[test]
+fn lever_centre_stops_the_loco() {
+    let mut fx = Fixture::new();
+    with_loco(&mut fx);
+    let mut router = Router::new(&LONGFRED, ScreenId::Throttle);
+    let intents = {
+        let mut cx = fx.ctx();
+        router.handle(InputEvent::DirectionNeutral, &mut cx)
+    };
+    assert_eq!(intents.as_slice(), &[Intent::Action(Action::SpeedStop)]);
+}
+
+#[test]
+fn v1b_layout_128x64_with_joystick_profile_renders_menu() {
+    let mut fx = Fixture::new();
+    fx.env.geometry = LAYOUT_128X64;
+    fx.env.has_keypad = false;
+    fx.link = loconet(false);
+    let labels = menu_labels(&mut fx);
+    // Seven rows page on 128x64; the first page starts with the new row.
+    assert!(
+        labels.iter().any(|l| l.contains("Switch to WiFi")),
+        "{labels:?}"
+    );
+    assert!(labels.iter().any(|l| l.contains("Function")), "{labels:?}");
+}
+
+#[test]
+fn joystick_push_confirms_rows_and_opens_the_menu_from_the_hud() {
+    let mut fx = Fixture::new();
+    with_loco(&mut fx);
+    let mut router = Router::new(&LONGFRED, ScreenId::Throttle);
+    let _ = handle(&mut router, &mut fx, InputEvent::Ok);
+    assert_eq!(router.screen_id(), ScreenId::Menu);
+    let _ = handle(&mut router, &mut fx, InputEvent::Nav(NavDir::Down));
+    let _ = handle(&mut router, &mut fx, InputEvent::Nav(NavDir::Down));
+    let _ = handle(&mut router, &mut fx, InputEvent::Ok);
+    assert_eq!(router.screen_id(), ScreenId::ServerMenu);
+}
+
+#[test]
+fn ok_on_server_confirm_connects() {
+    for profile in [&LONGFRED as &'static dyn NavProfile, &MARKWTECH] {
+        let mut fx = Fixture::new();
+        push_test_server(&mut fx, "BigFred #2", "bigfred", Protocol::BigFred);
+        let mut router = Router::new(profile, ScreenId::ServerList);
+        let _ = handle(&mut router, &mut fx, InputEvent::Ok);
+        assert_eq!(router.screen_id(), ScreenId::ServerConfirm);
+        let intents = handle(&mut router, &mut fx, InputEvent::Ok);
+        assert!(intents.contains(&Intent::ServerSelect(0)), "{intents:?}");
+        assert_eq!(router.screen_id(), ScreenId::Throttle);
+    }
+}
+
+#[test]
+fn language_fn_key_picks_the_number_on_the_label() {
+    for (k, lang) in [(0, Language::En), (1, Language::Pl), (2, Language::De)] {
+        let mut fx = Fixture::new();
+        fx.session.boot_language = true;
+        let mut router = Router::new(&LONGFRED, ScreenId::Language);
+        let intents = handle(&mut router, &mut fx, InputEvent::FnPress(k));
+        assert_eq!(intents.as_slice(), &[Intent::SetLanguage(lang)], "F{k}");
+    }
+}
+
+#[test]
+fn protocol_and_direct_fn_keys_pick_the_number_on_the_label() {
+    for (k, proto) in [(0, Protocol::WiThrottle), (1, Protocol::Z21)] {
+        let mut fx = Fixture::new();
+        let mut router = Router::new(&LONGFRED, ScreenId::ServerProto);
+        let _ = handle(&mut router, &mut fx, InputEvent::FnPress(k));
+        assert_eq!(router.screen_id(), ScreenId::ServerEntry, "F{k}");
+        assert_eq!(fx.session.manual_protocol, proto, "F{k}");
+    }
+    for (k, action) in [
+        (0, Action::Function(0)),
+        (5, Action::NextThrottle),
+        (6, Action::SpeedMultiplier),
+        (7, Action::DirectionReverse),
+        (8, Action::EStop),
+    ] {
+        let mut fx = Fixture::new();
+        let mut router = Router::new(&LONGFRED, ScreenId::DirectCommands);
+        let intents = handle(&mut router, &mut fx, InputEvent::FnPress(k));
+        assert_eq!(intents.as_slice(), &[Intent::Action(action)], "F{k}");
+    }
 }

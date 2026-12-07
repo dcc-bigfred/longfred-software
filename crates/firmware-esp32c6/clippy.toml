@@ -1,0 +1,4 @@
+# clippy.toml — longfred-firmware-esp32c6 (ESP32-C6 boards).
+
+# Names used in docs without backticks ("..": keep clippy's defaults).
+doc-valid-idents = ["WiThrottle", "LocoNet", "BigFred", "LongFred", "WiFi", "EStop", "SGM41511", "TCA9555", "SSD1306", "SSD1309", "MarkWTech", "TinyC6", "ControlSurface", ".."]

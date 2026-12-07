@@ -1,4 +1,4 @@
-use crate::events::ServerEvent;
+use crate::events::{LABEL_CHUNK, ServerEvent};
 use crate::model::*;
 
 /// Parses one line (without CR/LF). Lists call `emit` multiple times.
@@ -60,10 +60,14 @@ fn parse_heartbeat(s: &str, emit: &mut impl FnMut(ServerEvent)) {
     if s.is_empty() || s == "+" || s == "-" {
         return;
     }
-    let seconds = s
-        .parse::<u32>()
-        .ok()
-        .or_else(|| s.parse::<f32>().ok().map(|v| v as u32));
+    // "10" or "10.5" (fraction truncated); no float parser (its tables
+    // cost ~14 KiB of flash).
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    let seconds = if frac.bytes().all(|b| b.is_ascii_digit()) {
+        int.parse::<u32>().ok()
+    } else {
+        None
+    };
     if let Some(seconds) = seconds {
         if seconds > 0 {
             emit(ServerEvent::HeartbeatConfig { seconds });
@@ -169,7 +173,25 @@ fn parse_fn_labels(throttle: char, s: &str, emit: &mut impl FnMut(ServerEvent)) 
         start = end + ENTRY_SEPARATOR.len();
     }
 
-    emit(ServerEvent::RosterFunctionLabels { throttle, labels });
+    // At least one chunk so the receiver clears stale labels even when empty.
+    let mut first = 0usize;
+    loop {
+        let mut chunk = [const { ShortText::new() }; LABEL_CHUNK];
+        for (i, slot) in chunk.iter_mut().enumerate() {
+            if let Some(label) = labels.get(first + i) {
+                *slot = label.clone();
+            }
+        }
+        emit(ServerEvent::RosterFunctionLabels {
+            throttle,
+            first: first as u8,
+            labels: chunk,
+        });
+        first += LABEL_CHUNK;
+        if first >= count {
+            break;
+        }
+    }
 }
 
 fn parse_add_remove(throttle: char, s: &str, emit: &mut impl FnMut(ServerEvent)) {

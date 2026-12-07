@@ -1,0 +1,11 @@
+[build]
+target = "thumbv8m.main-none-eabihf"
+
+[target.thumbv8m.main-none-eabihf]
+# Development flashing over SWD (TC2030). Users flash through ROM ISP on USB0.
+# Image -ax (driver overlay, D36): `make flash-v1b V1B_IMAGE=ax` (seals the
+# image and leaves out the overlay segments, which probe-rs cannot write).
+runner = "probe-rs run --chip LPC55S69JBD100"
+# --emit-relocs: `longfred-image overlay-refs` checks the references into the
+# overlay (the relocations stay in the ELF only, not in any flash image).
+rustflags = ["-C", "link-arg=-Tlink.x", "-C", "link-arg=--emit-relocs"]

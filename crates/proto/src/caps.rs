@@ -60,11 +60,21 @@ impl LocoSourceMask {
     }
 }
 
-/// TCP vs UDP for the drive session.
+/// How the drive session reaches the command station.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Tcp,
     Udp,
+    /// Wired LocoNet bus (no IP endpoint); see `docs/plans/v1b/software.md` §3.3.
+    LocoNetBus,
+}
+
+impl Transport {
+    /// `true` for transports that run over the IP stack (Wi-Fi).
+    #[must_use]
+    pub const fn is_ip(self) -> bool {
+        matches!(self, Self::Tcp | Self::Udp)
+    }
 }
 
 /// What to send *before* the drive session is configured. Firmware executes it.
@@ -101,6 +111,9 @@ pub fn http_probe_matches(response: &[u8], expect: &[u8]) -> bool {
 pub struct ProtocolCaps {
     pub loco_sources: LocoSourceMask,
     pub steal: bool,
+    /// Ask the operator before taking over a locomotive owned by another throttle
+    /// (`ServerEvent::StealNeeded`). `false`: steal automatically when `steal`.
+    pub steal_confirm: bool,
     pub dead_man_switch: bool,
     pub function_labels: bool,
     pub pairing: bool,
@@ -142,7 +155,7 @@ pub trait ProtocolSpec {
 
 impl Protocol {
     /// Every known protocol. Used by the shared-source invariant test.
-    pub const ALL: [Self; 3] = [Self::WiThrottle, Self::Z21, Self::BigFred];
+    pub const ALL: [Self; 4] = [Self::WiThrottle, Self::Z21, Self::BigFred, Self::LocoNet];
 
     /// Sole `match` on protocol identity in this crate. Callers use the accessors.
     #[must_use]
@@ -151,6 +164,7 @@ impl Protocol {
             Self::WiThrottle => <crate::withrottle::WiThrottle as ProtocolSpec>::INFO,
             Self::Z21 => <crate::z21::Z21 as ProtocolSpec>::INFO,
             Self::BigFred => <crate::bigfred::BigFred as ProtocolSpec>::INFO,
+            Self::LocoNet => <crate::loconet::LocoNet as ProtocolSpec>::INFO,
         }
     }
 

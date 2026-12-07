@@ -1,0 +1,10 @@
+[package]
+name = "longfred-build-support"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Build-script helpers: validated LONGFRED_* environment overrides."
+
+[lints]
+workspace = true

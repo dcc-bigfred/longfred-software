@@ -490,6 +490,8 @@ pub enum UiView {
     PairingQr,
     /// Line chart (battery / diagnostics). Drawn only while this view is active.
     Chart(ChartView),
+    /// QR code with captions (Soft-AP join page).
+    Qr(crate::qr::QrView),
 }
 
 impl Default for UiView {

@@ -1,0 +1,2 @@
+# Names used in docs without backticks ("..": keep clippy's defaults).
+doc-valid-idents = ["LongFred", "EStop", "SSD1306", "TCA9555", "SGM41511", "SDL2", "GDDRAM", "WiFi", "OLED", "NVS", "WiThrottle", "BigFred", "MarkWTech", "TinyC6", ".."]

@@ -22,9 +22,7 @@ pub fn digit_key(c: char) -> Option<u8> {
 #[must_use]
 pub fn label_shortcut_digit(label: &str) -> Option<u8> {
     let trimmed = label.trim_start();
-    let Some(c) = trimmed.chars().next() else {
-        return None;
-    };
+    let c = trimmed.chars().next()?;
     if !c.is_ascii_digit() {
         return None;
     }
@@ -178,6 +176,7 @@ pub fn layout_protocol_mark(protocol: Protocol) -> &'static str {
         Protocol::BigFred => "B",
         Protocol::Z21 => "Z21",
         Protocol::WiThrottle => "W",
+        Protocol::LocoNet => "LN",
     }
 }
 

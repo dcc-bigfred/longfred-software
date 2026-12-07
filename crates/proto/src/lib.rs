@@ -7,17 +7,21 @@
 
 pub mod action;
 pub mod adapter;
+pub mod aic_blob;
 pub mod bigfred;
 pub mod caps;
 pub mod catalog;
 pub mod command;
 pub mod events;
+pub mod fmt;
 pub mod image;
 pub mod input_map;
+pub mod loconet;
 pub mod menu;
 pub mod model;
 pub mod network;
 pub mod persist;
+pub mod webserial;
 pub mod withrottle;
 pub mod z21;
 

@@ -237,6 +237,22 @@ pub struct Strings {
     pub diag_charging: &'static str,
     pub diag_yes: &'static str,
     pub diag_no: &'static str,
+    /// Main menu row: leave LocoNet mode (shown after the cable is unplugged).
+    pub menu_switch_to_wifi: &'static str,
+    /// Overlay: menu entry needs Wi-Fi (server, pairing, Wi-Fi settings).
+    pub overlay_ln_not_available: &'static str,
+    /// Overlay: LocoNet mode drives a single loco (throttle slot switch refused).
+    pub overlay_ln_one_loco: &'static str,
+    /// Steal confirmation title.
+    pub steal_title: &'static str,
+    /// Steal confirmation question.
+    pub steal_question: &'static str,
+    /// Steal confirmation footer.
+    pub hint_steal: &'static str,
+    /// Extras row: new Soft-AP password.
+    pub extras_ap_password: &'static str,
+    /// Overlay after the Soft-AP password changed.
+    pub overlay_ap_password_new: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -371,6 +387,14 @@ pub const EN: Strings = Strings {
     diag_charging: "Charge",
     diag_yes: "yes",
     diag_no: "no",
+    menu_switch_to_wifi: "Switch to WiFi",
+    overlay_ln_not_available: "Not in LocoNet mode",
+    overlay_ln_one_loco: "LocoNet: one loco",
+    steal_title: "Loco in use",
+    steal_question: "Take over?",
+    hint_steal: "Menu yes  Back no",
+    extras_ap_password: "New AP password",
+    overlay_ap_password_new: "AP password changed",
 };
 
 pub const PL: Strings = Strings {
@@ -505,6 +529,14 @@ pub const PL: Strings = Strings {
     diag_charging: "Ladowanie",
     diag_yes: "tak",
     diag_no: "nie",
+    menu_switch_to_wifi: "Przejdz na WiFi",
+    overlay_ln_not_available: "Niedostepne: LocoNet",
+    overlay_ln_one_loco: "LocoNet: jeden pojazd",
+    steal_title: "Lok zajety",
+    steal_question: "Przejac?",
+    hint_steal: "Menu tak  Wst nie",
+    extras_ap_password: "Nowe haslo AP",
+    overlay_ap_password_new: "Haslo AP zmienione",
 };
 
 pub const DE: Strings = Strings {
@@ -639,6 +671,14 @@ pub const DE: Strings = Strings {
     diag_charging: "Laden",
     diag_yes: "ja",
     diag_no: "nein",
+    menu_switch_to_wifi: "Zu WLAN wechseln",
+    overlay_ln_not_available: "Nicht bei LocoNet",
+    overlay_ln_one_loco: "LocoNet: eine Lok",
+    steal_title: "Lok belegt",
+    steal_question: "Uebernehmen?",
+    hint_steal: "Menu ja  Zur nein",
+    extras_ap_password: "Neues AP-Passwort",
+    overlay_ap_password_new: "AP-Passwort neu",
 };
 
 const fn with_hints(mut s: Strings, h: HintRow) -> Strings {

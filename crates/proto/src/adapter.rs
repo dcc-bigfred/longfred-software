@@ -1,4 +1,4 @@
-//! Protocol adapter dispatch (WiThrottle / Z21 / BigFred).
+//! Protocol adapter dispatch (WiThrottle / Z21 / BigFred / LocoNet).
 
 use crate::command::ClientCommand;
 use crate::events::ServerEvent;
@@ -10,6 +10,7 @@ pub enum Adapter {
     Wt(crate::withrottle::WtAdapter),
     Z21(crate::z21::Z21Adapter),
     BigFred(crate::bigfred::BigFredAdapter),
+    LocoNet(crate::loconet::LnAdapter),
 }
 
 impl Adapter {
@@ -19,6 +20,7 @@ impl Adapter {
             Adapter::Wt(a) => a.on_connect(out, emit),
             Adapter::Z21(a) => a.on_connect(out, emit),
             Adapter::BigFred(a) => a.on_connect(out, emit),
+            Adapter::LocoNet(a) => a.on_connect(out, emit),
         }
     }
 
@@ -27,6 +29,7 @@ impl Adapter {
         match self {
             Adapter::Wt(a) => a.on_disconnect(out),
             Adapter::BigFred(a) => a.on_disconnect(out),
+            Adapter::LocoNet(a) => a.on_disconnect(out),
             Adapter::Z21(_) => {}
         }
     }
@@ -36,6 +39,7 @@ impl Adapter {
         match self {
             Adapter::Wt(a) => a.on_unpair(out),
             Adapter::BigFred(a) => a.on_unpair(out),
+            Adapter::LocoNet(a) => a.on_disconnect(out),
             Adapter::Z21(_) => {}
         }
     }
@@ -51,6 +55,7 @@ impl Adapter {
             Adapter::Wt(a) => a.encode(cmd, out, emit),
             Adapter::Z21(a) => a.encode(cmd, out, emit),
             Adapter::BigFred(a) => a.encode(cmd, out, emit),
+            Adapter::LocoNet(a) => a.encode(cmd, out, emit),
         }
     }
 
@@ -60,6 +65,7 @@ impl Adapter {
             Adapter::Wt(a) => a.decode(data, emit),
             Adapter::Z21(a) => a.decode(data, emit),
             Adapter::BigFred(a) => a.decode(data, emit),
+            Adapter::LocoNet(a) => a.decode(data, emit),
         }
     }
 
@@ -67,6 +73,7 @@ impl Adapter {
     pub fn poll(&mut self, out: &mut WireBuf, emit: &mut dyn FnMut(ServerEvent)) -> bool {
         match self {
             Adapter::BigFred(a) => a.poll(out, emit),
+            Adapter::LocoNet(a) => a.poll(out, emit),
             Adapter::Wt(_) | Adapter::Z21(_) => false,
         }
     }
@@ -77,6 +84,7 @@ impl Adapter {
             Adapter::Wt(a) => a.on_tick(out),
             Adapter::Z21(a) => a.on_tick(out),
             Adapter::BigFred(a) => a.on_tick(out),
+            Adapter::LocoNet(a) => a.on_tick(out),
         }
     }
 
@@ -85,6 +93,7 @@ impl Adapter {
             Adapter::Wt(a) => a.heartbeat_period,
             Adapter::Z21(_) => 30,
             Adapter::BigFred(a) => a.tick_period_s(),
+            Adapter::LocoNet(a) => a.tick_period_s(),
         }
     }
 
@@ -92,7 +101,7 @@ impl Adapter {
         match self {
             Adapter::Wt(a) => a.heartbeat_period = seconds.max(1),
             Adapter::BigFred(a) => a.set_heartbeat_period(seconds),
-            Adapter::Z21(_) => {}
+            Adapter::Z21(_) | Adapter::LocoNet(_) => {}
         }
     }
 
@@ -104,6 +113,7 @@ impl Adapter {
             Adapter::Wt(_) => <crate::withrottle::WiThrottle as ProtocolSpec>::INFO.caps,
             Adapter::Z21(_) => <crate::z21::Z21 as ProtocolSpec>::INFO.caps,
             Adapter::BigFred(_) => <crate::bigfred::BigFred as ProtocolSpec>::INFO.caps,
+            Adapter::LocoNet(_) => <crate::loconet::LocoNet as ProtocolSpec>::INFO.caps,
         }
     }
 }

@@ -1,0 +1,92 @@
+[package]
+name = "longfred-firmware-esp32c6"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "longfred"
+path = "src/bin/main.rs"
+
+[features]
+default = ["variant-longfred-v1a-rev1"]
+
+# Boards (exactly one, named only in src/board/variants). A board feature
+# enables the capability features of its hardware; the code is gated by
+# capabilities, never by board names.
+# `print-auto` is UART-or-JTAG. TinyC6 logging is USB Serial/JTAG only
+# because UART0 (GPIO 16/17) is used for extra buttons.
+variant-longfred-v1a = ["print-auto", "expander-tca9555", "display-autodetect", "estop-pin", "power-lipo"]
+# LongFred v1a board revisions (select one; each pulls in the family above):
+# rev1 = first batch with the mirrored J6 joystick footprint, rev2 = corrected.
+variant-longfred-v1a-rev1 = ["variant-longfred-v1a"]
+variant-longfred-v1a-rev2 = ["variant-longfred-v1a"]
+variant-markwtech = ["keypad-matrix", "gpio-buttons"]
+variant-markwtech-v1-1 = ["variant-markwtech", "print-jtag", "power-vbus-pin"]
+
+# Power source of the board (one, set by the board feature):
+# Li-Po charged by the SGM41511; input current from the USB-C CC lines.
+power-lipo = []
+# Li-Po on a stand-alone charger, USB presence on a GPIO (TinyC6).
+power-vbus-pin = []
+# Build option: 3×AAA replaces the board's source (LongFred v1a with JP6 /
+# JP7 on AAA, Makefile `POWER=aaa`). No charger driver, AAA voltage curve.
+power-aaa = []
+
+# Hardware capabilities.
+# Two TCA9555 expanders (buttons, joystick, three-position lever), shared INT.
+expander-tca9555 = []
+# OLED on SPI2 or I²C, picked at start by probing I²C (v1a/oled.md §5);
+# without it: I²C only.
+display-autodetect = []
+# EStop on its own MCU pin.
+estop-pin = []
+# 3×4 matrix keypad.
+keypad-matrix = []
+# Extra tact switches on GPIO.
+gpio-buttons = []
+
+# Optional: cap the Wi-Fi TX power at the board's `WIFI_MAX_TX_POWER`
+# (EIRP limit with the external antenna, plan v1a D50). Off by default.
+wifi-tx-limit = []
+
+print-auto = ["esp-println/auto"]
+print-jtag = ["esp-println/jtag-serial"]
+
+[dependencies]
+longfred-proto = { path = "../proto" }
+longfred-ui = { path = "../ui" }
+longfred-app = { path = "../app" }
+
+esp-hal = { version = "1.1.0", features = ["esp32c6", "unstable", "log-04"] }
+esp-rtos = { version = "0.3.0", features = ["embassy", "esp32c6", "log-04", "esp-radio"] }
+esp-radio = { version = "1.0.0-beta.0", features = ["esp32c6", "wifi", "log-04", "unstable"] }
+esp-alloc = "0.10"
+esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c6", "log-04"] }
+esp-storage = { version = "0.9.0", features = ["esp32c6"] }
+embedded-storage = "0.3"
+esp-println = { version = "0.17.0", default-features = false, features = ["esp32c6", "log-04", "colors", "critical-section"] }
+esp-backtrace = { version = "0.19.0", features = ["esp32c6", "panic-handler", "println"] }
+
+embassy-executor = { version = "0.10.0", features = ["log"] }
+embassy-futures = "0.1"
+embassy-net = { version = "0.9", features = ["dhcpv4", "dhcpv4-hostname", "tcp", "udp", "dns", "medium-ethernet", "proto-ipv4", "multicast", "log", "auto-icmp-echo-reply", "icmp"] }
+embassy-sync = { version = "0.8", features = ["log"] }
+embassy-time = { version = "0.5.0", features = ["log"] }
+
+embedded-graphics = "0.8"
+embedded-hal = "1.0"
+embassy-embedded-hal = "0.6"
+
+log = "0.4"
+heapless = "0.9"
+nb = "1.1"
+static_cell = "2.1"
+embedded-hal-async = "1.0"
+critical-section = "1.2"
+
+[build-dependencies]
+longfred-build-support = { path = "../build-support" }
