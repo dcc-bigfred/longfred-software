@@ -480,7 +480,7 @@ Implementacja dla LPC55 jest w `firmware-lpc55`. Logika dostępu i detekcji kabl
                                    menu „Przejdź na WiFi” (tylko tu)
 ```
 
-- **Start (D7):** w czasie splasha (2 s) zadanie `link` próbkuje kabel. Kabel wpięty → `LocoNet{cable = 1}`: dongle się nie zasila, kreator Wi-Fi i ekran wyboru serwera są pomijane. Brak kabla → `Wifi` (dzisiejsza ścieżka `BootWait`).
+- **Start (D7):** w czasie splasha zadanie `link` próbkuje kabel. Okno startowe kończy się razem ze splashem: po 2 s albo wcześniej, gdy domena skończy splash (`LinkCmd::BootDone`, plan `common/fast-boot.md`). Kabel wpięty → `LocoNet{cable = 1}`: dongle się nie zasila, kreator Wi-Fi i ekran wyboru serwera są pomijane. Brak kabla → `Wifi`: zapamiętana sieć łączy się już w tle, a kabel wpięty po `BootDone` przechodzi przez bezpieczne zatrzymanie (D5).
 - **Wi-Fi + wpięcie kabla → LocoNet (D6):** zawsze, także zaraz po „Przejdź na WiFi”. Tryb Wi-Fi nie trwa, dopóki kabel jest wpięty.
 - **LocoNet + odpięcie kabla (D12):** nic się nie dzieje na ekranie. `CONN` przechodzi w `Disconnected`, co pokazuje dzisiejsza ikona połączenia w HUD 128×64. Wejścia jazdy ignoruje router, bo `driving(cx)` wymaga loka i połączenia (§8.3). Stan slotu zostaje w adapterze.
 - **LocoNet bez kabla + wpięcie:** płynny powrót (§7.4).

@@ -67,7 +67,8 @@ button, and `#` or Menu to accept.
 | `P` | PNG of the OLED to `longfred-emu-<time>.png` | same |
 
 Programming mode by hand: hold Shift1 + Back (v1a) or `*` + Stop (MarkWTech)
-for 8 seconds, or press EStop / Stop during the 2 second boot splash.
+for 8 seconds, or press EStop / Stop during the boot splash (1 to 2 seconds; it
+ends early once the handset is connected to its server).
 
 ### Mouse
 

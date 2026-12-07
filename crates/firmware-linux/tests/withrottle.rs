@@ -115,6 +115,34 @@ impl Emulator {
         Self { child, log }
     }
 
+    /// Every log line up to and including the first one that contains
+    /// `needle`; `None` when it does not come in time.
+    fn lines_until(&self, needle: &str, within: Duration) -> Option<Vec<String>> {
+        let end = Instant::now() + within;
+        let mut lines = Vec::new();
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            let line = self.log.recv_timeout(left).ok()?;
+            let found = line.contains(needle);
+            lines.push(line);
+            if found {
+                return Some(lines);
+            }
+        }
+        None
+    }
+
+    /// Wait for the emulator to end (a script's `quit`).
+    fn finished(&mut self, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        while Instant::now() < end {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
     /// The first log line that contains `needle`.
     fn wait_for(&self, needle: &str, within: Duration) -> Option<String> {
         let end = Instant::now() + within;
@@ -150,7 +178,7 @@ fn write(path: &Path, text: &str) {
 /// opens by itself, the joystick push takes `test`, the passphrase
 /// `12345678` is typed with the encoder (`1` is 28 steps from the first
 /// character, each next digit one more) and the push joins.
-const JOIN: &str = "\
+const JOIN_STEPS: &str = "\
 wait 3000
 tap f0
 wait 3000
@@ -173,7 +201,28 @@ tap right
 enc +1
 wait 300
 tap push
-wait 12000
+";
+
+/// The first start, then `tail`.
+fn join_then(tail: &str) -> String {
+    format!("{JOIN_STEPS}{tail}")
+}
+
+/// Menu, "Change DCC addr", the F3 digit and a push take locomotive 3 (the
+/// server of the test is selected by `--server`); the script then waits for
+/// the last-locomotive memory to be stored.
+const PICK_LOCO: &str = "\
+wait 9000
+tap menu
+wait 300
+tap down
+wait 300
+tap push
+wait 300
+tap f3
+wait 300
+tap push
+wait 4500
 quit
 ";
 
@@ -184,7 +233,7 @@ fn the_handset_sends_its_handshake_to_a_server_on_this_computer() {
     }
     let passt = passt().expect("passt, checked outside");
     let dir = scratch("withrottle");
-    write(&dir.join("join.script"), JOIN);
+    write(&dir.join("join.script"), &join_then("wait 12000\nquit\n"));
     // The page of the BigFred probe, on the same address, answers nothing
     // here: the namespace has only this server.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback listener");
@@ -477,5 +526,191 @@ fn the_markwtech_board_joins_wifi_opens_its_menu_and_enters_programming_mode() {
         png("menu.png") != png("after.png"),
         "`*` did not close the menu"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A WiThrottle server on this computer that accepts every connection and
+/// reports each line it reads. It never answers: the handset is connected
+/// as soon as the socket is.
+struct WitServer {
+    port: u16,
+    lines: Receiver<String>,
+}
+
+impl WitServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback listener");
+        let port = listener.local_addr().expect("an address").port();
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Self { port, lines }
+    }
+
+    /// The first line that starts with `prefix`, and every line before it.
+    fn wait_for(&self, prefix: &str, within: Duration) -> Option<Vec<String>> {
+        let end = Instant::now() + within;
+        let mut seen = Vec::new();
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            let line = self.lines.recv_timeout(left).ok()?;
+            let found = line.starts_with(prefix);
+            seen.push(line);
+            if found {
+                return Some(seen);
+            }
+        }
+        None
+    }
+
+    /// Whatever else has arrived by now.
+    fn rest(&self) -> Vec<String> {
+        self.lines.try_iter().collect()
+    }
+}
+
+/// The first run of a handset: joins `test`, takes the server of the test
+/// from `--server`, the user picks locomotive 3 and it is stored.
+fn first_run(dir: &Path, passt: &str, server: &WitServer) {
+    write(&dir.join("first.script"), &join_then(PICK_LOCO));
+    let mut emulator = Emulator::start(&[
+        "--script",
+        dir.join("first.script").to_str().expect("utf-8 path"),
+        "--state",
+        dir.join("state.bin").to_str().expect("utf-8 path"),
+        "--passt",
+        passt,
+        "--server",
+        &format!("127.0.0.1:{}", server.port),
+    ]);
+    assert!(
+        server
+            .wait_for("M0+S3<;>", Duration::from_mins(1))
+            .is_some(),
+        "the first run does not acquire locomotive 3"
+    );
+    assert!(
+        emulator.finished(Duration::from_secs(30)),
+        "the script of the first run does not end"
+    );
+}
+
+#[test]
+fn the_second_run_reaches_the_server_and_the_last_loco_without_a_key() {
+    let test = "the_second_run_reaches_the_server_and_the_last_loco_without_a_key";
+    if !namespaced(test) {
+        return;
+    }
+    let passt = passt().expect("passt, checked outside");
+    let passt = passt.to_str().expect("utf-8 path");
+    let dir = scratch("last-loco");
+    let server = WitServer::start();
+    first_run(&dir, passt, &server);
+    let _ = server.rest();
+
+    // No button is pressed and `--server` is not given: the handset itself
+    // joins the saved network, selects the saved server and takes the loco.
+    write(&dir.join("idle.script"), "wait 9000\nquit\n");
+    let mut emulator = Emulator::start(&[
+        "--script",
+        dir.join("idle.script").to_str().expect("utf-8 path"),
+        "--state",
+        dir.join("state.bin").to_str().expect("utf-8 path"),
+        "--passt",
+        passt,
+    ]);
+    let before_wifi = emulator
+        .lines_until("wifi connecting to SSID=test", Duration::from_secs(20))
+        .expect("the saved network is joined");
+    assert!(
+        !before_wifi.iter().any(|l| l.contains("splash done")),
+        "Wi-Fi starts only after the splash: {before_wifi:?}"
+    );
+    let splash = emulator
+        .wait_for("domain: splash done after", Duration::from_secs(20))
+        .expect("the splash ends");
+    eprintln!("{splash}");
+
+    let seen = server
+        .wait_for("M0+S3<;>", Duration::from_secs(20))
+        .expect("the saved locomotive is acquired");
+    assert!(
+        seen.iter().any(|l| l.starts_with("HU")),
+        "the handshake comes first: {seen:?}"
+    );
+    assert!(emulator.finished(Duration::from_secs(30)));
+    let mut all = seen;
+    all.extend(server.rest());
+    assert!(
+        !all.iter()
+            .any(|l| l.contains("<;>V") || l.starts_with("M0S")),
+        "no speed command and no steal on a restore: {all:?}"
+    );
+    assert!(
+        !all.iter().any(|l| l.starts_with("M0-")),
+        "nothing is released: {all:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_on_the_splash_while_connecting_enters_programming_mode() {
+    let test = "stop_on_the_splash_while_connecting_enters_programming_mode";
+    if !namespaced(test) {
+        return;
+    }
+    let passt = passt().expect("passt, checked outside");
+    let passt = passt.to_str().expect("utf-8 path");
+    let dir = scratch("splash-stop");
+    let server = WitServer::start();
+    first_run(&dir, passt, &server);
+
+    write(
+        &dir.join("stop.script"),
+        "wait 700\ntap stop\nwait 12000\nquit\n",
+    );
+    let emulator = Emulator::start(&[
+        "--script",
+        dir.join("stop.script").to_str().expect("utf-8 path"),
+        "--state",
+        dir.join("state.bin").to_str().expect("utf-8 path"),
+        "--passt",
+        passt,
+    ]);
+    let seen = emulator
+        .lines_until("splash STOP", Duration::from_secs(20))
+        .expect("STOP is taken on the splash");
+    assert!(
+        seen.iter()
+            .any(|l| l.contains("wifi connecting to SSID=test")),
+        "Wi-Fi is being joined behind the splash: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|l| l.contains("splash done")),
+        "the splash was still on: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|l| l.contains("wifi connected")),
+        "STOP came while the join was still running: {seen:?}"
+    );
+    assert!(
+        emulator
+            .wait_for(
+                "programming mode: http://127.0.0.1:",
+                Duration::from_secs(20)
+            )
+            .is_some(),
+        "the handset restarts into programming mode"
+    );
+    drop(emulator);
     let _ = std::fs::remove_dir_all(&dir);
 }

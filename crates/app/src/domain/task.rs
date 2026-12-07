@@ -16,6 +16,7 @@ use longfred_ui::{AppEvent, Intent, UiSession};
 
 use crate::config::{self, power, sizes};
 use crate::domain::actions::Action;
+use crate::domain::boot::{self, Boot};
 use crate::domain::state::{CMD_BUF, DomainState};
 use crate::input;
 use crate::net::pairing_http::{
@@ -357,8 +358,15 @@ fn persist_last_server(
         port: ep.port,
         protocol: ep.protocol,
     };
-    state.persist.last_server = Some(saved);
-    let _ = storage_tx.try_send(StorageCmd::SaveServer(saved));
+    if state.persist.last_server == Some(saved) {
+        return;
+    }
+    if storage_tx.try_send(StorageCmd::SaveServer(saved)).is_ok() {
+        state.persist.last_server = Some(saved);
+    } else {
+        // Left unsaved here too, so the next connect tries again.
+        warn!("domain: storage queue full, server not saved");
+    }
 }
 
 fn last_ssid_owned(state: &DomainState) -> Option<heapless::String<32>> {
@@ -367,16 +375,6 @@ fn last_ssid_owned(state: &DomainState) -> Option<heapless::String<32>> {
         let _ = s.push_str(c.ssid.as_str());
         s
     })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BootWait {
-    Splash,
-    Language,
-    WifiConnect,
-    WifiFailed,
-    ServerConnect,
-    Done,
 }
 
 fn endpoint_from_saved(s: SavedServer) -> ServerEndpoint {
@@ -478,6 +476,106 @@ fn request_device_sleep(
     sleep::begin_sleep(reason);
 }
 
+/// Carry out what [`Boot`] decided.
+#[allow(clippy::too_many_arguments)]
+fn run_boot(
+    ui: &mut adapter::UiWorld,
+    actions: boot::Actions,
+    spdt_direction: Direction,
+    boot_done_sent: &mut bool,
+    out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
+    wifi_tx: &embassy_sync::channel::Sender<
+        'static,
+        CriticalSectionRawMutex,
+        WifiCmd,
+        { net::WIFI_CTRL_DEPTH },
+    >,
+    srv_tx: &embassy_sync::watch::Sender<
+        'static,
+        CriticalSectionRawMutex,
+        Option<ServerEndpoint>,
+        2,
+    >,
+    storage_tx: &embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, StorageCmd, 4>,
+) {
+    for action in actions {
+        let now = Instant::now().as_millis();
+        let follow = match action {
+            boot::Action::ShowLanguage => {
+                ui.session.splash_done = true;
+                ui.session.boot_language = true;
+                let _ = ui.with_ctx(now, |router, cx| {
+                    router.replace_screen(ScreenId::Language, cx)
+                });
+                continue;
+            }
+            boot::Action::ShowThrottle => replace_screen(ui, ScreenId::Throttle, now, false),
+            boot::Action::ShowConnecting => replace_screen(ui, ScreenId::Connecting, now, false),
+            boot::Action::ShowWifiFailed => replace_screen(ui, ScreenId::WifiFailed, now, false),
+            boot::Action::ShowServerList => replace_screen(ui, ScreenId::ServerList, now, true),
+            boot::Action::ShowScanning => replace_screen(ui, ScreenId::SsidScanning, now, true),
+            boot::Action::BeginWifi => {
+                let ssid = last_ssid_owned(&ui.state);
+                ui.with_ctx(now, |router, cx| {
+                    adapter::begin_wifi_setup(router, cx, ssid.as_deref())
+                })
+            }
+            boot::Action::SelectSavedServer => {
+                if let Some(saved) = ui.state.persist.last_server {
+                    srv_tx.send(Some(endpoint_from_saved(saved)));
+                }
+                continue;
+            }
+            boot::Action::ServerSlow => {
+                info!("domain: server connect still pending");
+                ui.state.show_message(i18n::tr().msg_connect_slow);
+                continue;
+            }
+            boot::Action::SplashDone { ms, why } => {
+                info!("domain: splash done after {} ms ({})", ms, why);
+                ui.session.splash_done = true;
+                // Once per boot; boards without a link manager never drain it.
+                if !core::mem::replace(boot_done_sent, true)
+                    && crate::link::LINK_CTRL
+                        .try_send(crate::link::LinkCmd::BootDone)
+                        .is_err()
+                {
+                    warn!("domain: LINK_CTRL full, BootDone dropped");
+                }
+                continue;
+            }
+        };
+        run_intents(ui, follow, spdt_direction, out, wifi_tx, srv_tx, storage_tx);
+    }
+}
+
+/// Replace the screen; its follow-up intents are returned only when `keep`.
+fn replace_screen(
+    ui: &mut adapter::UiWorld,
+    id: ScreenId,
+    now_ms: u64,
+    keep: bool,
+) -> heapless::Vec<Intent, 4> {
+    let follow = ui.with_ctx(now_ms, |router, cx| router.replace_screen(id, cx));
+    if keep { follow } else { heapless::Vec::new() }
+}
+
+/// Lever position as the direction of the current slot's locomotive.
+fn apply_lever_direction(
+    state: &mut DomainState,
+    spdt_direction: Direction,
+    out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
+) {
+    if state.current_slot_has_loco() {
+        let action = if spdt_direction == Direction::Forward {
+            Action::DirectionForward
+        } else {
+            Action::DirectionReverse
+        };
+        let _ = state.apply_action(action, true, out);
+    }
+}
+
 fn has_oled() -> bool {
     crate::board::platform::variant().has_oled()
 }
@@ -565,25 +663,35 @@ pub async fn task() {
         warn!("domain: persist watch has no free receiver");
     }
 
-    let mut boot_wait = BootWait::Splash;
-    let mut phase_until = Some(Instant::now() + Duration::from_millis(config::network::SPLASH_MS));
-    let mut saw_wifi_connecting = false;
-
-    if !crate::board::platform::variant().has_oled() {
+    let mut boot_done_sent = false;
+    let mut boot;
+    if has_oled() {
+        boot = Boot::new(Instant::now().as_millis());
+        // Join the saved network behind the splash; the screen stays.
+        if ui.state.persist.language_chosen
+            && !crate::link::current().is_loconet()
+            && let Some(ssid) = last_ssid_owned(&ui.state)
+        {
+            adapter::prepare_saved_network(&mut ui.session, &ui.state.persist, ssid.as_str());
+            let mut intents = heapless::Vec::<Intent, 4>::new();
+            let _ = intents.push(Intent::WifiConnect);
+            run_intents(
+                &mut ui,
+                intents,
+                spdt_direction,
+                &mut out,
+                &wifi_tx,
+                &srv_tx,
+                &storage_tx,
+            );
+        }
+    } else {
         let ssid = last_ssid_owned(&ui.state);
         let intents = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
             adapter::begin_wifi_setup(router, cx, ssid.as_deref())
         });
         let follow_wifi = intents.iter().any(|i| *i == Intent::WifiConnect);
-        if follow_wifi {
-            boot_wait = BootWait::WifiConnect;
-            phase_until = Some(
-                Instant::now() + Duration::from_millis(config::network::SSID_CONNECTION_TIMEOUT_MS),
-            );
-        } else {
-            boot_wait = BootWait::Done;
-            phase_until = None;
-        }
+        boot = Boot::without_splash(Instant::now().as_millis(), follow_wifi);
         run_intents(
             &mut ui,
             intents,
@@ -674,7 +782,7 @@ pub async fn task() {
                     }
                 } else {
                     let splash_active =
-                        boot_wait == BootWait::Splash || ui.router.screen_id() == ScreenId::Splash;
+                        boot.on_splash() || ui.router.screen_id() == ScreenId::Splash;
                     if splash_active {
                         if matches!(
                             ev,
@@ -734,34 +842,20 @@ pub async fn task() {
                             &srv_tx,
                             &storage_tx,
                         );
-                        if ui.router.screen_id() == ScreenId::ServerList
-                            && boot_wait != BootWait::ServerConnect
-                        {
-                            boot_wait = BootWait::Done;
-                            phase_until = None;
+                        if ui.router.screen_id() == ScreenId::ServerList {
+                            boot.server_list_shown();
                         }
-                        if wifi_after_lang && !crate::link::current().is_loconet() {
-                            let ssid = last_ssid_owned(&ui.state);
-                            let follow = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
-                                adapter::begin_wifi_setup(router, cx, ssid.as_deref())
-                            });
-                            if follow.iter().any(|i| *i == Intent::WifiConnect) {
-                                boot_wait = BootWait::WifiConnect;
-                                saw_wifi_connecting = false;
-                                phase_until = Some(
-                                    Instant::now()
-                                        + Duration::from_millis(
-                                            config::network::SSID_CONNECTION_TIMEOUT_MS,
-                                        ),
-                                );
-                            } else {
-                                boot_wait = BootWait::Done;
-                                phase_until = None;
-                            }
-                            run_intents(
+                        if wifi_after_lang {
+                            let acts = boot.language_chosen(
+                                Instant::now().as_millis(),
+                                crate::link::current().is_loconet(),
+                                last_ssid_owned(&ui.state).is_some(),
+                            );
+                            run_boot(
                                 &mut ui,
-                                follow,
+                                acts,
                                 spdt_direction,
+                                &mut boot_done_sent,
                                 &mut out,
                                 &wifi_tx,
                                 &srv_tx,
@@ -818,7 +912,9 @@ pub async fn task() {
                         pairing_http_tried = false;
                         handset_session_paired = true;
                         ui.router.dismiss_overlay();
-                        ui.state.reacquire_session_locos(&mut out);
+                        if ui.state.reacquire_session_locos(&mut out) {
+                            apply_lever_direction(&mut ui.state, spdt_direction, &mut out);
+                        }
                         restored_this_session = true;
                         let app_event =
                             pairing_user_initiated.then_some(AppEvent::PairingSucceeded);
@@ -854,7 +950,7 @@ pub async fn task() {
                         }
                     }
                     longfred_proto::ServerEvent::StealNeeded { throttle, addr, .. }
-                        if ui.state.steal_needs_confirm() =>
+                        if ui.state.steal_question_needed(*throttle, addr.as_str()) =>
                     {
                         let throttle = longfred_proto::model::throttle_index(*throttle);
                         let loco = longfred_proto::command::LocoId::parse(addr.as_str());
@@ -885,92 +981,13 @@ pub async fn task() {
                 }
             }
             Either3::Third(_) => {
-                let now = Instant::now();
-                let timed_out = phase_until.is_some_and(|t| now >= t);
-                match boot_wait {
-                    BootWait::Splash if timed_out => {
-                        if !ui.state.persist.language_chosen {
-                            ui.session.splash_done = true;
-                            ui.session.boot_language = true;
-                            let _ = ui.with_ctx(now.as_millis(), |router, cx| {
-                                router.replace_screen(ScreenId::Language, cx)
-                            });
-                            boot_wait = BootWait::Language;
-                            phase_until = None;
-                        } else if crate::link::current().is_loconet() {
-                            // Started with the LocoNet cable (D7): no Wi-Fi wizard.
-                            let _ = ui.with_ctx(now.as_millis(), |router, cx| {
-                                router.replace_screen(ScreenId::Throttle, cx)
-                            });
-                            boot_wait = BootWait::Done;
-                            phase_until = None;
-                        } else {
-                            let ssid = last_ssid_owned(&ui.state);
-                            let follow = ui.with_ctx(now.as_millis(), |router, cx| {
-                                adapter::begin_wifi_setup(router, cx, ssid.as_deref())
-                            });
-                            if follow.iter().any(|i| *i == Intent::WifiConnect) {
-                                boot_wait = BootWait::WifiConnect;
-                                saw_wifi_connecting = false;
-                                phase_until = Some(
-                                    now + Duration::from_millis(
-                                        config::network::SSID_CONNECTION_TIMEOUT_MS,
-                                    ),
-                                );
-                            } else {
-                                boot_wait = BootWait::Done;
-                                phase_until = None;
-                            }
-                            run_intents(
-                                &mut ui,
-                                follow,
-                                spdt_direction,
-                                &mut out,
-                                &wifi_tx,
-                                &srv_tx,
-                                &storage_tx,
-                            );
-                        }
-                    }
-                    BootWait::WifiConnect if timed_out => {
-                        info!("domain: Wi-Fi connect timed out");
-                        let _ = ui.with_ctx(now.as_millis(), |router, cx| {
-                            router.replace_screen(ScreenId::WifiFailed, cx)
-                        });
-                        boot_wait = BootWait::WifiFailed;
-                        phase_until =
-                            Some(now + Duration::from_millis(config::network::WIFI_FAIL_MSG_MS));
-                    }
-                    BootWait::WifiFailed if timed_out => {
-                        let follow = ui.with_ctx(now.as_millis(), |router, cx| {
-                            router.replace_screen(ScreenId::SsidScanning, cx)
-                        });
-                        boot_wait = BootWait::Done;
-                        phase_until = None;
-                        run_intents(
-                            &mut ui,
-                            follow,
-                            spdt_direction,
-                            &mut out,
-                            &wifi_tx,
-                            &srv_tx,
-                            &storage_tx,
-                        );
-                    }
-                    BootWait::ServerConnect if timed_out => {
-                        info!("domain: server connect still pending");
-                        ui.state.show_message(i18n::tr().msg_connect_slow);
-                        phase_until = None;
-                    }
-                    _ => {}
-                }
                 let usb = usb_powered(ui.battery);
                 if usb && display_blanked {
                     crate::ui::DISPLAY_ON.sender().send(true);
                     display_blanked = false;
                 }
                 if !net::http_ota_busy()
-                    && boot_wait == BootWait::Done
+                    && boot.is_done()
                     && has_oled()
                     && !display_blanked
                     && !usb
@@ -983,7 +1000,7 @@ pub async fn task() {
                 }
                 if !net::http_ota_busy()
                     && power::AUTO_SLEEP_INACTIVITY_MS > 0
-                    && boot_wait == BootWait::Done
+                    && boot.is_done()
                     && !sleep_requested
                     && !usb
                     && !ui.state.any_loco_moving()
@@ -996,36 +1013,40 @@ pub async fn task() {
             }
         }
 
-        if let Some(s) = net_rx.as_mut().and_then(|r| r.try_get()) {
+        // The splash lasts at least SPLASH_MIN_MS (STOP window): Wi-Fi and
+        // session events are read afterwards, from the current values.
+        let boot_holds =
+            boot.holds_events(Instant::now().as_millis(), ui.state.persist.language_chosen);
+
+        if !boot_holds && let Some(s) = net_rx.as_mut().and_then(|r| r.try_get()) {
             if s != ui.net_status {
                 ui.net_status = s;
-                if s == NetStatus::Connecting {
-                    saw_wifi_connecting = true;
-                }
                 if s == NetStatus::Ready {
                     if let Some((ssid, pw)) = adapter::take_pending_password_save(&mut ui.session) {
                         let _ =
                             storage_tx.try_send(StorageCmd::SavePassword { ssid, password: pw });
                     }
-                    if on_wifi_wizard(ui.router.screen_id()) {
-                        if let Some(saved) = ui.state.persist.last_server {
-                            srv_tx.send(Some(endpoint_from_saved(saved)));
-                            let _ = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
-                                router.replace_screen(ScreenId::Connecting, cx)
-                            });
-                            boot_wait = BootWait::ServerConnect;
-                            phase_until = Some(
-                                Instant::now()
-                                    + Duration::from_millis(
-                                        config::network::SERVER_CONNECTION_TIMEOUT_MS,
-                                    ),
+                    // During the boot sequence `Boot::poll` follows Ready.
+                    if boot.leaves_ready_to_wizard() {
+                        if on_wifi_wizard(ui.router.screen_id()) {
+                            let acts = boot.wizard_ready(
+                                Instant::now().as_millis(),
+                                ui.state.persist.last_server.is_some(),
+                            );
+                            run_boot(
+                                &mut ui,
+                                acts,
+                                spdt_direction,
+                                &mut boot_done_sent,
+                                &mut out,
+                                &wifi_tx,
+                                &srv_tx,
+                                &storage_tx,
                             );
                         } else {
                             let follow = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
-                                router.replace_screen(ScreenId::ServerList, cx)
+                                router.on_app_event(AppEvent::WifiReady, cx)
                             });
-                            boot_wait = BootWait::Done;
-                            phase_until = None;
                             run_intents(
                                 &mut ui,
                                 follow,
@@ -1035,53 +1056,40 @@ pub async fn task() {
                                 &srv_tx,
                                 &storage_tx,
                             );
-                        }
-                    } else {
-                        let follow = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
-                            router.on_app_event(AppEvent::WifiReady, cx)
-                        });
-                        run_intents(
-                            &mut ui,
-                            follow,
-                            spdt_direction,
-                            &mut out,
-                            &wifi_tx,
-                            &srv_tx,
-                            &storage_tx,
-                        );
-                        if ui.router.screen_id() == ScreenId::ServerList {
-                            let _ = MDNS_CTRL.try_send(());
+                            if ui.router.screen_id() == ScreenId::ServerList {
+                                let _ = MDNS_CTRL.try_send(());
+                            }
                         }
                     }
-                } else if s == NetStatus::Disconnected
-                    && boot_wait == BootWait::WifiConnect
-                    && saw_wifi_connecting
-                {
-                    let _ = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
-                        router.replace_screen(ScreenId::WifiFailed, cx)
-                    });
-                    boot_wait = BootWait::WifiFailed;
-                    phase_until = Some(
-                        Instant::now() + Duration::from_millis(config::network::WIFI_FAIL_MSG_MS),
-                    );
                 }
             }
         }
 
-        // LocoNet link (plan v1b §7): leave the Wi-Fi boot wizard, run the
-        // Wi-Fi → LocoNet safe stop, reset the first-acquire flag on Wi-Fi.
-        if crate::link::current().is_loconet() {
-            if matches!(
-                boot_wait,
-                BootWait::WifiConnect | BootWait::WifiFailed | BootWait::ServerConnect
-            ) {
-                let _ = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
-                    router.replace_screen(ScreenId::Throttle, cx)
-                });
-                boot_wait = BootWait::Done;
-                phase_until = None;
-            }
-        } else {
+        // Boot sequence: from the current Wi-Fi / LocoNet / server state.
+        {
+            let facts = boot::Inputs {
+                net: ui.net_status,
+                loconet: crate::link::current().is_loconet(),
+                language_chosen: ui.state.persist.language_chosen,
+                has_network: ui.state.persist.last_credential().is_some(),
+                has_server: ui.state.persist.last_server.is_some(),
+            };
+            let acts = boot.poll(Instant::now().as_millis(), facts);
+            run_boot(
+                &mut ui,
+                acts,
+                spdt_direction,
+                &mut boot_done_sent,
+                &mut out,
+                &wifi_tx,
+                &srv_tx,
+                &storage_tx,
+            );
+        }
+
+        // LocoNet link (plan v1b §7): run the Wi-Fi → LocoNet safe stop,
+        // reset the first-acquire flag on Wi-Fi.
+        if !crate::link::current().is_loconet() {
             ln_started = false;
         }
         if crate::link::HANDOVER_REQUEST.try_take().is_some() {
@@ -1098,14 +1106,23 @@ pub async fn task() {
             }
         }
 
-        if let Some(w) = conn_rx.as_mut().and_then(|r| r.try_get()) {
+        if !boot_holds && let Some(w) = conn_rx.as_mut().and_then(|r| r.try_get()) {
             if w != ui.conn {
                 let prev = ui.conn;
                 ui.conn = w;
                 if w == ConnState::Connected {
                     last_activity = Instant::now();
-                    boot_wait = BootWait::Done;
-                    phase_until = None;
+                    let acts = boot.connected(Instant::now().as_millis());
+                    run_boot(
+                        &mut ui,
+                        acts,
+                        spdt_direction,
+                        &mut boot_done_sent,
+                        &mut out,
+                        &wifi_tx,
+                        &srv_tx,
+                        &storage_tx,
+                    );
                     let follow = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
                         router.on_app_event(AppEvent::ServerConnected, cx)
                     });
@@ -1146,7 +1163,9 @@ pub async fn task() {
                             pairing_active = true;
                         } else if !restored_this_session {
                             out.clear();
-                            ui.state.reacquire_session_locos(&mut out);
+                            if ui.state.reacquire_session_locos(&mut out) {
+                                apply_lever_direction(&mut ui.state, spdt_direction, &mut out);
+                            }
                             restored_this_session = true;
                         }
                     }
@@ -1226,7 +1245,9 @@ pub async fn task() {
                         handset_session_paired = true;
                         ui.router.dismiss_overlay();
                         if !restored_this_session {
-                            ui.state.reacquire_session_locos(&mut out);
+                            if ui.state.reacquire_session_locos(&mut out) {
+                                apply_lever_direction(&mut ui.state, spdt_direction, &mut out);
+                            }
                             restored_this_session = true;
                         }
                         None
@@ -1289,6 +1310,16 @@ pub async fn task() {
         }
 
         ui.state.flush_pending_speed(&mut out);
+
+        // Last locomotive: stored once it stayed selected; a full queue
+        // means another try on the next tick.
+        if let Some(loco) = ui.state.loco_to_save(Instant::now().as_millis()) {
+            let mut locos = heapless::Vec::new();
+            let _ = locos.push(loco.clone());
+            if storage_tx.try_send(StorageCmd::SaveLocos(locos)).is_ok() {
+                ui.state.loco_saved(&loco);
+            }
+        }
 
         net::set_ping_enabled(ui.router.screen_id() == ScreenId::Diagnostics);
 

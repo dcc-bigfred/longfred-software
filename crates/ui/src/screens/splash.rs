@@ -1,6 +1,7 @@
 //! Boot splash.
 
 use crate::context::ScreenCtx;
+use crate::intent::AppEvent;
 use crate::nav::{Nav, ScreenId};
 use crate::screen::Screen;
 use crate::view::UiView;
@@ -39,6 +40,14 @@ impl Screen for SplashScreen {
             nav.replace(ScreenId::Language);
         } else {
             nav.replace(ScreenId::Connecting);
+        }
+    }
+
+    /// `ServerConnected` (the link came up in the background) → throttle.
+    fn on_app_event(&mut self, e: AppEvent, cx: &mut ScreenCtx<'_>, nav: &mut Nav<'_>) {
+        if e == AppEvent::ServerConnected {
+            cx.session.splash_done = true;
+            nav.root(ScreenId::Throttle);
         }
     }
 

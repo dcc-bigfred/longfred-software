@@ -10,15 +10,13 @@ use longfred_proto::catalog::{
 use longfred_proto::command::{ClientCommand, LocoId};
 use longfred_proto::events::ServerEvent;
 use longfred_proto::model::{Direction, LocoAddr, LongText, ShortText, TrackPower};
-use longfred_proto::persist::{
-    MAX_SAVED_LOCOS, PersistRecord, SavedLoco, sort_static_roster_by_dcc_addr,
-};
+use longfred_proto::persist::{PersistRecord, SavedLoco, sort_static_roster_by_dcc_addr};
 
 use crate::config::{self, buttons, network, sizes};
 use crate::domain::actions::Action;
+use crate::domain::last_loco::LastLoco;
 use crate::domain::model::{
-    self, MAX_SPEED, RosterEntry, SHORT_DCC_ADDRESS_LIMIT, ThrottleSlot, throttle_char,
-    throttle_index,
+    self, MAX_SPEED, RosterEntry, SHORT_DCC_ADDRESS_LIMIT, ThrottleSlot, throttle_index,
 };
 use crate::ui::i18n;
 
@@ -55,6 +53,8 @@ pub struct DomainState {
     lever_present: bool,
     /// Driving lock-out after electrical disturbances (§8.5).
     pub disturbance: super::disturbance::Gate,
+    /// Last selected locomotive: what to store, what to restore.
+    last: LastLoco,
 }
 
 impl DomainState {
@@ -83,6 +83,7 @@ impl DomainState {
             lever_neutral: false,
             lever_present: false,
             disturbance: super::disturbance::Gate::default(),
+            last: LastLoco::default(),
         }
     }
 
@@ -249,6 +250,8 @@ impl DomainState {
     ) -> bool {
         let current = self.current;
         let addr = loco.to_wire();
+        // The operator's own choice (the restore sets its marker afterwards).
+        self.last.clear_restoring(current);
         let slot = self.current_slot_mut();
         let was_empty = slot.consist.is_empty();
         if !slot
@@ -369,6 +372,16 @@ impl DomainState {
             .is_some_and(|c| c.supports_steal() && c.steal_confirm)
     }
 
+    /// The operator must be asked before taking `addr` on `throttle`: the
+    /// protocol always asks, or the locomotive comes from the restore at
+    /// start-up, which never takes a locomotive from another operator.
+    #[must_use]
+    pub fn steal_question_needed(&self, throttle: char, addr: &str) -> bool {
+        self.steal_needs_confirm()
+            || (self.session_caps.is_some_and(|c| c.supports_steal())
+                && throttle_index(throttle).is_some_and(|t| self.last.is_restoring(t, addr)))
+    }
+
     /// Operator confirmed the take-over of `loco` on `throttle`.
     pub fn steal(
         &mut self,
@@ -377,6 +390,7 @@ impl DomainState {
         out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
     ) {
         if usize::from(throttle) < self.throttles.len() {
+            self.last.clear_restoring(usize::from(throttle));
             push_cmd(out, ClientCommand::Steal { throttle, loco });
         }
     }
@@ -484,6 +498,7 @@ impl DomainState {
 
     pub fn load_persist(&mut self, rec: PersistRecord) {
         self.persist = rec;
+        self.last.loaded(&self.persist.locos);
         sort_static_roster_by_dcc_addr(&mut self.persist.static_roster);
         self.refresh_effective_source();
     }
@@ -548,55 +563,51 @@ impl DomainState {
         self.refresh_effective_source();
     }
 
-    pub fn collect_saved_locos(&self) -> heapless::Vec<SavedLoco, MAX_SAVED_LOCOS> {
-        let mut out = heapless::Vec::new();
-        for (ti, slot) in self.throttles.iter().enumerate().take(self.max_throttles) {
-            for (si, loco) in slot.consist.iter().enumerate() {
-                let mut entry = SavedLoco {
-                    throttle: throttle_char(ti) as u8,
-                    slot: si as u8,
-                    addr: heapless::String::new(),
-                };
-                let s = loco.as_str();
-                let digits = if s.len() > 1 && (s.starts_with('S') || s.starts_with('L')) {
-                    &s[1..]
-                } else {
-                    s
-                };
-                let _ = entry.addr.push_str(digits);
-                let _ = out.push(entry);
-            }
-        }
-        out
+    /// The locomotive to store now: the lead of the current slot, selected
+    /// for a while, not stored yet, session up, no take-over undecided.
+    pub fn loco_to_save(&mut self, now_ms: u64) -> Option<SavedLoco> {
+        let lead = self.throttles[self.current]
+            .consist
+            .first()
+            .map(LocoAddr::as_str);
+        self.last
+            .track(lead, self.current, self.session_caps.is_some(), now_ms)
     }
 
-    pub fn restore_locos(&mut self, out: &mut heapless::Vec<ClientCommand, CMD_BUF>) {
-        if !network::RESTORE_ACQUIRED_LOCOS {
-            return;
+    /// `loco` was handed to the storage task.
+    pub fn loco_saved(&mut self, loco: &SavedLoco) {
+        self.last.stored(loco);
+    }
+
+    /// The saved locomotive to acquire, once per run and only while no slot
+    /// has one.
+    fn take_restore(&mut self) -> Option<LocoId> {
+        if !network::RESTORE_ACQUIRED_LOCOS || !self.last.begin_restore() {
+            return None;
         }
-        for loco in &self.persist.locos {
-            let idx = (loco.throttle as u8).saturating_sub(b'0') as usize;
-            if idx >= config::sizes::MAX_THROTTLES {
-                continue;
-            }
-            if let Some(addr) = build_loco_addr(loco.addr.as_str()) {
-                let Some(loco_id) = LocoId::parse(addr.as_str()) else {
-                    continue;
-                };
-                let a = addr.as_str();
-                let mut name = ShortText::new();
-                let _ = name.push_str(a);
-                push_cmd(
-                    out,
-                    ClientCommand::AddLoco {
-                        throttle: idx as u8,
-                        loco: loco_id,
-                        name,
-                    },
-                );
-            }
+        if self
+            .throttles
+            .iter()
+            .take(self.max_throttles)
+            .any(ThrottleSlot::has_loco)
+        {
+            return None;
         }
-        self.current = 0;
+        LastLoco::saved_loco(&self.persist.locos)
+    }
+
+    /// First connection: acquire the saved locomotive on the current slot
+    /// like a manual pick (no speed command). It is never taken over from
+    /// another operator without asking. `true` when one was acquired.
+    pub fn restore_locos(&mut self, out: &mut heapless::Vec<ClientCommand, CMD_BUF>) -> bool {
+        let Some(loco) = self.take_restore() else {
+            return false;
+        };
+        let ok = self.acquire_loco(loco, ShortText::new(), out);
+        if ok {
+            self.last.set_restoring(self.current, loco);
+        }
+        ok
     }
 
     /// Recreate the live MultiThrottle state after a transport reconnect.
@@ -634,6 +645,9 @@ impl DomainState {
         lever: Direction,
         out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
     ) {
+        // Nothing on any slot: bring back the last locomotive first. The
+        // `AddLoco` below is the one that reaches the adapter.
+        let _ = self.restore_locos(&mut heapless::Vec::new());
         let throttle = self.current;
         let slot = &mut self.throttles[throttle];
         let Some(addr) = slot.consist.first() else {
@@ -672,9 +686,15 @@ impl DomainState {
         );
     }
 
-    pub fn reacquire_session_locos(&mut self, out: &mut heapless::Vec<ClientCommand, CMD_BUF>) {
+    /// Acquire the locomotives again after a (re)connect. With no
+    /// locomotive on any slot it restores the saved one instead (first
+    /// connection only); `true` then, so the caller sets the direction.
+    pub fn reacquire_session_locos(
+        &mut self,
+        out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
+    ) -> bool {
         if !network::RESTORE_ACQUIRED_LOCOS {
-            return;
+            return false;
         }
         if !self
             .throttles
@@ -682,8 +702,7 @@ impl DomainState {
             .take(self.max_throttles)
             .any(ThrottleSlot::has_loco)
         {
-            self.restore_locos(out);
-            return;
+            return self.restore_locos(out);
         }
         for (throttle, slot) in self.throttles.iter().enumerate().take(self.max_throttles) {
             if slot.consist.is_empty() {
@@ -731,6 +750,7 @@ impl DomainState {
                 },
             );
         }
+        false
     }
 
     pub fn apply_event(
@@ -780,15 +800,23 @@ impl DomainState {
             } => {
                 let changed = self.on_roster_entry(index, name, address, length);
                 self.note_roster_progress();
-                changed
+                self.fill_empty_names() || changed
             }
             ServerEvent::Message(text) => self.on_broadcast(text),
             ServerEvent::Alert(text) => self.on_alert(text),
             // The task opens the confirmation dialog instead (plan v1b D11).
-            ServerEvent::StealNeeded { .. } if self.steal_needs_confirm() => false,
+            ServerEvent::StealNeeded { throttle, addr, .. }
+                if self.steal_question_needed(throttle, addr.as_str()) =>
+            {
+                if let Some(idx) = throttle_index(throttle) {
+                    self.last.open_steal(idx);
+                }
+                false
+            }
             ServerEvent::StealNeeded { throttle, addr, .. } => {
                 if self.session_caps.is_some_and(|c| c.supports_steal()) {
                     let idx = throttle_index(throttle).unwrap_or(self.current);
+                    self.last.open_steal(idx);
                     push_cmd(
                         out,
                         ClientCommand::Steal {
@@ -800,6 +828,9 @@ impl DomainState {
                         },
                     );
                 } else {
+                    if let Some(idx) = throttle_index(throttle) {
+                        self.last.clear_restoring(idx);
+                    }
                     self.show_message(i18n::tr().overlay_loco_busy);
                 }
                 false
@@ -853,6 +884,8 @@ impl DomainState {
     }
 
     fn clear_consist(&mut self, index: usize) {
+        self.last.clear_restoring(index);
+        self.last.close_steal(index);
         let slot = &mut self.throttles[index];
         slot.consist.clear();
         slot.facing.clear();
@@ -864,6 +897,9 @@ impl DomainState {
         let Some(idx) = throttle_index(throttle) else {
             return false;
         };
+        // Acquired: nothing is undecided any more.
+        self.last.clear_restoring(idx);
+        self.last.close_steal(idx);
         let name = self.name_for_address(&addr, entry.as_str());
         let slot = &mut self.throttles[idx];
         if slot.consist.iter().any(|known| known == &addr) {
@@ -888,6 +924,24 @@ impl DomainState {
         true
     }
 
+    /// A locomotive acquired before the roster arrived gets its name from the
+    /// roster entry. `true` when a name was filled in.
+    fn fill_empty_names(&mut self) -> bool {
+        let mut filled = false;
+        for idx in 0..self.max_throttles {
+            let slot = &self.throttles[idx];
+            let Some(lead) = slot.consist.first().filter(|_| slot.name.is_empty()) else {
+                continue;
+            };
+            let name = self.name_for_address(lead, "");
+            if !name.is_empty() {
+                self.throttles[idx].name = name;
+                filled = true;
+            }
+        }
+        filled
+    }
+
     fn name_for_address(&self, addr: &LocoAddr, event_entry: &str) -> ShortText {
         let mut name = ShortText::new();
         if !event_entry.is_empty() && event_entry != addr.as_str() {
@@ -907,6 +961,8 @@ impl DomainState {
         let Some(idx) = throttle_index(throttle) else {
             return false;
         };
+        self.last.clear_restoring(idx);
+        self.last.close_steal(idx);
         if addr.as_str() == "*" {
             self.clear_consist(idx);
             self.throttles[idx].speed = 0;
@@ -1291,7 +1347,7 @@ fn opposite_slot_direction(dir: Direction) -> Direction {
     model::opposite(dir)
 }
 
-fn parse_acquire_addr(digits: &str) -> Option<LocoId> {
+pub(super) fn parse_acquire_addr(digits: &str) -> Option<LocoId> {
     match digits.as_bytes().first() {
         Some(b'S' | b's' | b'L' | b'l') => LocoId::parse(digits),
         _ => LocoId::parse(build_loco_addr(digits)?.as_str()),
@@ -1532,5 +1588,282 @@ mod tests {
             v
         };
         assert_eq!(released.as_slice(), &[2, 1]);
+    }
+
+    // --- Last locomotive (plan fast-boot B6-B10) ---
+
+    use longfred_proto::command::Protocol;
+
+    fn saved_loco(addr: &str) -> SavedLoco {
+        let mut a = heapless::String::new();
+        let _ = a.push_str(addr);
+        SavedLoco {
+            throttle: b'0',
+            slot: 0,
+            addr: a,
+        }
+    }
+
+    /// Fresh state with one saved locomotive and a live session.
+    fn with_saved(addr: &str, protocol: Protocol) -> DomainState {
+        let mut state = DomainState::new();
+        let mut rec = PersistRecord::default();
+        let _ = rec.locos.push(saved_loco(addr));
+        state.load_persist(rec);
+        state.ensure_session(protocol.caps());
+        state
+    }
+
+    fn has_speed(out: &[ClientCommand]) -> bool {
+        out.iter()
+            .any(|c| matches!(c, ClientCommand::SetSpeed { .. }))
+    }
+
+    fn has_steal(out: &[ClientCommand]) -> bool {
+        out.iter().any(|c| matches!(c, ClientCommand::Steal { .. }))
+    }
+
+    fn steal_needed(addr: &str) -> ServerEvent {
+        let mut a = LocoAddr::new();
+        let _ = a.push_str(addr);
+        ServerEvent::StealNeeded {
+            throttle: '0',
+            addr: a,
+            entry: LongText::new(),
+        }
+    }
+
+    fn address_added(addr: &str) -> ServerEvent {
+        let mut a = LocoAddr::new();
+        let _ = a.push_str(addr);
+        ServerEvent::AddressAdded {
+            throttle: '0',
+            addr: a,
+            entry: LongText::new(),
+        }
+    }
+
+    #[test]
+    fn restore_acquires_the_saved_loco_without_a_speed_command() {
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        assert_eq!(consist_addrs(&state).as_slice(), ["S3"]);
+        assert_eq!(last_add_addr(&out), Some(3));
+        assert!(!has_speed(&out));
+        assert!(!has_release(&out));
+    }
+
+    #[test]
+    fn restore_keeps_the_long_flag_of_low_addresses() {
+        let mut state = with_saved("L10", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        assert_eq!(consist_addrs(&state).as_slice(), ["L10"]);
+        // The stored entry carries the letter too.
+        let mut state = DomainState::new();
+        state.ensure_session(Protocol::WiThrottle.caps());
+        assert!(state.acquire_addr("L10", &mut out));
+        let _ = state.loco_to_save(0);
+        let saved = state.loco_to_save(2_000);
+        assert_eq!(saved.map(|s| s.addr.as_str() == "L10"), Some(true));
+    }
+
+    #[test]
+    fn restore_reads_old_entries_with_digits_only() {
+        for (text, want) in [("3", "S3"), ("1234", "L1234")] {
+            let mut state = with_saved(text, Protocol::WiThrottle);
+            let mut out = heapless::Vec::new();
+            assert!(state.reacquire_session_locos(&mut out));
+            assert_eq!(consist_addrs(&state).as_slice(), [want]);
+        }
+    }
+
+    #[test]
+    fn restore_runs_once_per_run() {
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        let _ = state.release_all(&mut out);
+        state.end_session();
+        state.ensure_session(Protocol::WiThrottle.caps());
+        out.clear();
+        assert!(!state.reacquire_session_locos(&mut out));
+        assert!(out.is_empty());
+        assert!(!state.current_slot_has_loco());
+    }
+
+    #[test]
+    fn restore_needs_empty_slots() {
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.acquire_addr("8", &mut out));
+        out.clear();
+        assert!(!state.reacquire_session_locos(&mut out));
+        assert_eq!(consist_addrs(&state).as_slice(), ["S8"]);
+    }
+
+    #[test]
+    fn manual_pick_during_restore_releases_the_throttle() {
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        out.clear();
+        assert!(state.acquire_addr("9", &mut out));
+        assert!(has_release(&out));
+        assert_eq!(consist_addrs(&state).as_slice(), ["S9"]);
+        assert_eq!(last_add_addr(&out), Some(9));
+    }
+
+    #[test]
+    fn a_busy_restored_loco_asks_instead_of_stealing() {
+        // WiThrottle steals by itself for a manual pick.
+        let mut state = DomainState::new();
+        state.ensure_session(Protocol::WiThrottle.caps());
+        let mut out = heapless::Vec::new();
+        assert!(state.acquire_addr("3", &mut out));
+        out.clear();
+        let _ = state.apply_event(steal_needed("S3"), &mut out);
+        assert!(has_steal(&out), "manual pick: automatic steal");
+
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        out.clear();
+        assert!(state.steal_question_needed('0', "S3"));
+        let _ = state.apply_event(steal_needed("S3"), &mut out);
+        assert!(!has_steal(&out), "restored: ask first");
+        // The operator's decision goes through `steal`.
+        let loco = LocoId::parse("S3").unwrap();
+        state.steal(0, loco, &mut out);
+        assert!(has_steal(&out));
+        assert!(!state.steal_question_needed('0', "S3"));
+    }
+
+    #[test]
+    fn declining_a_restored_loco_empties_the_slot_and_the_question_ends() {
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        let _ = state.apply_event(steal_needed("S3"), &mut out);
+        out.clear();
+        state.decline_steal(0, &mut out);
+        assert!(has_release(&out));
+        assert!(!state.current_slot_has_loco());
+        assert!(!state.steal_question_needed('0', "S3"));
+    }
+
+    #[test]
+    fn the_restore_marker_ends_with_the_acquisition() {
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        let _ = state.apply_event(address_added("S3"), &mut out);
+        assert!(!state.steal_question_needed('0', "S3"));
+    }
+
+    #[test]
+    fn restore_and_ask_also_on_protocols_without_steal() {
+        // No steal capability: nothing to ask, nothing to steal.
+        let mut state = with_saved("S3", Protocol::Z21);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        assert!(!state.steal_question_needed('0', "S3"));
+        out.clear();
+        let _ = state.apply_event(steal_needed("S3"), &mut out);
+        assert!(!has_steal(&out));
+    }
+
+    #[test]
+    fn loconet_restores_through_the_current_slot_from_speed_zero() {
+        let mut state = with_saved("L1234", Protocol::LocoNet);
+        let mut out = heapless::Vec::new();
+        state.acquire_current_for_loconet(Direction::Reverse, &mut out);
+        assert_eq!(consist_addrs(&state).as_slice(), ["L1234"]);
+        assert_eq!(last_add_addr(&out), Some(1234));
+        assert_eq!(speeds(&out).as_slice(), [0]);
+        assert_eq!(directions(&out).as_slice(), [Direction::Reverse]);
+        assert_eq!(
+            out.iter()
+                .filter(|c| matches!(c, ClientCommand::AddLoco { .. }))
+                .count(),
+            1
+        );
+        assert!(state.steal_needs_confirm(), "LocoNet always asks");
+    }
+
+    #[test]
+    fn a_loco_acquired_before_the_roster_gets_its_name() {
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        assert!(state.current_slot().name.is_empty());
+        let mut name = ShortText::new();
+        let _ = name.push_str("Vectron");
+        let _ = state.apply_event(ServerEvent::RosterEntriesCount(1), &mut out);
+        let _ = state.apply_event(
+            ServerEvent::RosterEntry {
+                index: 0,
+                name,
+                address: 3,
+                length: 'S',
+            },
+            &mut out,
+        );
+        assert_eq!(state.current_slot().name.as_str(), "Vectron");
+    }
+
+    #[test]
+    fn the_selection_is_stored_after_two_seconds_without_a_change() {
+        let mut state = DomainState::new();
+        state.ensure_session(Protocol::WiThrottle.caps());
+        let mut out = heapless::Vec::new();
+        assert!(state.acquire_addr("3", &mut out));
+        assert!(state.loco_to_save(10_000).is_none());
+        assert!(state.loco_to_save(11_999).is_none());
+        let saved = state.loco_to_save(12_000).unwrap();
+        assert_eq!(saved.addr.as_str(), "S3");
+        assert_eq!(saved.throttle, b'0');
+        state.loco_saved(&saved);
+        assert!(state.loco_to_save(30_000).is_none(), "same address twice");
+    }
+
+    #[test]
+    fn scrolling_the_list_stores_nothing_until_it_settles() {
+        let mut state = DomainState::new();
+        state.ensure_session(Protocol::WiThrottle.caps());
+        let mut out = heapless::Vec::new();
+        for (t, addr) in [(0, "3"), (500, "4"), (1_000, "5"), (1_500, "6")] {
+            assert!(state.acquire_addr(addr, &mut out));
+            assert!(state.loco_to_save(t).is_none());
+        }
+        assert!(state.loco_to_save(3_000).is_none());
+        let saved = state.loco_to_save(3_500);
+        assert_eq!(saved.map(|s| s.addr.as_str() == "S6"), Some(true));
+    }
+
+    #[test]
+    fn nothing_is_stored_without_a_session_or_during_a_steal_question() {
+        let mut state = DomainState::new();
+        let mut out = heapless::Vec::new();
+        assert!(state.acquire_addr("3", &mut out));
+        assert!(state.loco_to_save(0).is_none());
+        assert!(state.loco_to_save(5_000).is_none(), "no session");
+        state.ensure_session(Protocol::LocoNet.caps());
+        let _ = state.apply_event(steal_needed("S3"), &mut out);
+        assert!(state.loco_to_save(6_000).is_none(), "question open");
+        let _ = state.apply_event(address_added("S3"), &mut out);
+        assert!(state.loco_to_save(6_050).is_some());
+    }
+
+    #[test]
+    fn losing_the_loco_does_not_clear_the_stored_one() {
+        let mut state = with_saved("S3", Protocol::WiThrottle);
+        let mut out = heapless::Vec::new();
+        assert!(state.reacquire_session_locos(&mut out));
+        let _ = state.release_all(&mut out);
+        state.end_session();
+        assert!(state.loco_to_save(60_000).is_none());
+        assert_eq!(state.persist.locos.len(), 1);
     }
 }

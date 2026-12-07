@@ -171,6 +171,71 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_connect_does_not_tear_down_the_fresh_join() {
+        scenario(async || {
+            // The second request is queued while the first join runs.
+            WIFI_CTRL.send(connect("test", "12345678")).await;
+            WIFI_CTRL.send(connect("test", "12345678")).await;
+            // A torn-down join would need a second join time to come back up.
+            let one_join = JOIN_TIME + Duration::from_millis(500);
+            assert!(
+                with_timeout(one_join, until(true)).await.is_ok(),
+                "the repeat restarted the join"
+            );
+            let outcome = with_timeout(Duration::from_millis(500), until(false)).await;
+            assert!(outcome.is_err(), "the link went down after the repeat");
+        });
+    }
+
+    /// A radio that is not there (v1b before the dongle is up).
+    struct NoRadio<'a>(&'a core::cell::Cell<u32>);
+
+    impl WifiControl for NoRadio<'_> {
+        type Error = JoinError;
+        fn configure_station(&mut self, _: &str, _: &str) -> Result<(), JoinError> {
+            Ok(())
+        }
+        async fn connect(&mut self) -> Result<(), JoinError> {
+            self.0.set(self.0.get() + 1);
+            Err(JoinError::NotFound)
+        }
+        async fn disconnect(&mut self) {}
+        async fn wait_for_disconnect(&mut self) {}
+        async fn scan(&mut self, _: &mut ScanList) -> Result<(), JoinError> {
+            Ok(())
+        }
+        fn link_info(&mut self) -> Option<WifiLink> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_new_connect_starts_the_retry_interval_over() {
+        let _turn = serial();
+        let tries = core::cell::Cell::new(0);
+        block_on(select(run_connection(NoRadio(&tries)), async {
+            // Tries at 0, 0.5 and 1.5 s; the next would be at 3.5 s.
+            WIFI_CTRL.send(connect("test", "12345678")).await;
+            Timer::after(Duration::from_millis(2_000)).await;
+            assert_eq!(tries.get(), 3);
+            // At once, then again after the shortest interval.
+            WIFI_CTRL.send(connect("test", "12345678")).await;
+            Timer::after(Duration::from_millis(900)).await;
+            assert_eq!(tries.get(), 5);
+        }));
+    }
+
+    #[test]
+    fn a_connect_to_other_credentials_still_replaces_the_join() {
+        scenario(async || {
+            WIFI_CTRL.send(connect("test", "12345678")).await;
+            until(true).await;
+            WIFI_CTRL.send(connect("test", "wrong-passphrase")).await;
+            until(false).await;
+        });
+    }
+
+    #[test]
     fn a_failed_join_to_new_credentials_leaves_no_link() {
         // The driver alone: the state machine of the app disconnects first,
         // and this must not depend on it.

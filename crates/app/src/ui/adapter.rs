@@ -3,6 +3,7 @@
 use longfred_proto::model::{MAX_FOUND_SERVERS, MAX_FOUND_SSIDS};
 use longfred_proto::network::SsidInfo;
 use longfred_proto::network::WitServer;
+use longfred_proto::persist::PersistRecord;
 use longfred_ui::i18n::{HintSet, Strings, strings};
 use longfred_ui::nav::ScreenId;
 use longfred_ui::nav_profile::NavProfile;
@@ -306,6 +307,18 @@ pub fn screen_ctx<'a>(
     }
 }
 
+/// Make the saved network the one a following `Intent::WifiConnect` joins:
+/// its SSID and stored password go to the session. The screen is untouched.
+pub fn prepare_saved_network(session: &mut UiSession, persist: &PersistRecord, ssid: &str) {
+    session.selected_ssid.clear();
+    let _ = session.selected_ssid.push_str(ssid);
+    session.selected_from_scan = false;
+    session.password.clear();
+    let _ = session
+        .password
+        .push_str(persist.find_password(ssid).unwrap_or(""));
+}
+
 /// Auto-connect with last SSID, or open a live scan.
 pub fn begin_wifi_setup(
     router: &mut Router,
@@ -316,17 +329,7 @@ pub fn begin_wifi_setup(
     cx.session.boot_language = false;
     cx.session.wifi_from_settings = false;
     if let Some(ssid) = last_ssid {
-        cx.session.selected_ssid.clear();
-        let _ = cx.session.selected_ssid.push_str(ssid);
-        cx.session.selected_from_scan = false;
-        let stored = {
-            let s = cx.drive.persist.find_password(ssid).unwrap_or("");
-            let mut buf = heapless::String::<64>::new();
-            let _ = buf.push_str(s);
-            buf
-        };
-        cx.session.password.clear();
-        let _ = cx.session.password.push_str(stored.as_str());
+        prepare_saved_network(cx.session, cx.drive.persist, ssid);
         let mut intents = router.replace_screen(ScreenId::Connecting, cx);
         let _ = intents.push(longfred_ui::Intent::WifiConnect);
         intents

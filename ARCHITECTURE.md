@@ -175,6 +175,21 @@ Boot in `crates/firmware-esp32c6/src/bin/main.rs` initializes HAL, optionally
 enters Soft-AP programming mode, then spawns wifi, mDNS, session,
 pairing HTTP, ping, storage, power, input, domain, and display tasks.
 
+Start-up in the domain task is `domain/boot.rs` (`Boot`, I/O-free like
+`LinkFsm`): the saved Wi-Fi network is joined behind the splash, and the saved
+server is selected from the current state once the Wi-Fi is ready, never before
+`SPLASH_MIN_MS` (1 s, the window to press STOP for programming mode). The
+splash ends on the first session (or LocoNet) and lasts at most `SPLASH_MS`
+(2 s); `domain::task` only carries out the `Boot` actions and tells the link
+manager (`LinkCmd::BootDone`) when the splash is over.
+
+The last locomotive is kept in NVS (`StorageCmd::SaveLocos`): the lead loco of
+the current throttle slot, stored after it stayed selected for 2 s and only
+with a session (`domain/last_loco.rs`). On the first session of a run it is
+acquired like a manual pick (no speed command; on LocoNet through
+`acquire_current_for_loconet`). A busy restored loco always asks before the
+take-over, also on protocols that steal on their own.
+
 Idle: after 5 min without input, if no acquired loco is moving, the
 domain sets `DISPLAY_ON` false (OLED `DisplayOff` on variants that have
 a panel). A later input wakes the panel without routing the event,
@@ -271,7 +286,7 @@ Static embassy primitives in firmware. Depths are compile-time constants.
 | `WIFI_HOSTNAME` | Watch | boot → wifi | hostname |
 | `PAIRING_HTTP_CTRL` | Channel | domain → pairing HTTP | request |
 | `PAIRING_HTTP_RESULT` | Channel | pairing HTTP → domain | result |
-| `STORAGE_CTRL` | Channel | domain → storage | `StorageCmd` |
+| `STORAGE_CTRL` | Channel | domain → storage | `StorageCmd` (settings, last loco `SaveLocos`) |
 | `STORAGE_ACK` | Signal | storage → domain | persist ok |
 | `PERSIST_LOADED` | Watch | storage → domain | `PersistRecord` |
 | `UI_VIEW` | Watch | domain → display | `UiView` |

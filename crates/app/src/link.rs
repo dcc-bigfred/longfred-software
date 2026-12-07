@@ -32,6 +32,8 @@ pub enum LinkCmd {
     SwitchToWifi,
     /// Domain finished the safe stop on Wi-Fi (§7.2 step 3).
     HandoverDone,
+    /// The domain left the splash: the boot window ends now (ignored once it has).
+    BootDone,
 }
 
 pub static LINK_CTRL: Channel<CriticalSectionRawMutex, LinkCmd, 4> = Channel::new();
@@ -138,6 +140,10 @@ impl LinkFsm {
         let mut out = Actions::new();
         match (cmd, self.state) {
             (LinkCmd::HandoverDone, State::Handover { .. }) => self.enter_loconet(&mut out),
+            (LinkCmd::BootDone, State::Booting { .. }) => {
+                self.state = State::Wifi;
+                let _ = out.push(LinkAction::Publish(self.view()));
+            }
             // D21: offered only with the cable unplugged.
             (LinkCmd::SwitchToWifi, State::LocoNet) if !self.cable => {
                 self.state = State::Wifi;
@@ -323,6 +329,29 @@ mod tests {
             f.on_cable(true, 2_000).as_slice(),
             &[LinkAction::RequestSafeStop]
         );
+    }
+
+    #[test]
+    fn boot_done_then_cable_runs_safe_stop() {
+        let mut f = LinkFsm::new(0, 2_000);
+        let a = f.on_cmd(LinkCmd::BootDone);
+        assert_eq!(modes(&a).map(|v| v.mode), Some(LinkMode::Wifi));
+        assert_eq!(
+            f.on_cable(true, 1_000).as_slice(),
+            &[LinkAction::RequestSafeStop],
+            "cable before the window ran out still stops safely"
+        );
+    }
+
+    #[test]
+    fn boot_done_is_ignored_outside_the_window() {
+        let mut f = LinkFsm::new(0, 2_000);
+        let _ = f.on_cable(true, 100);
+        assert!(f.on_cmd(LinkCmd::BootDone).is_empty(), "LocoNet");
+        assert_eq!(f.view().mode, LinkMode::LocoNet);
+        let mut f = LinkFsm::new(0, 0);
+        let _ = f.on_tick(0);
+        assert!(f.on_cmd(LinkCmd::BootDone).is_empty(), "Wi-Fi");
     }
 
     #[test]

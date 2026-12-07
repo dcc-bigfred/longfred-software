@@ -148,6 +148,30 @@ fn splash_select_goes_to_connecting() {
 }
 
 #[test]
+fn splash_server_connected_goes_to_throttle() {
+    let mut fx = Fixture::new();
+    let mut router = Router::new(&LONGFRED, ScreenId::Splash);
+    {
+        let mut cx = fx.ctx();
+        let _ = router.on_app_event(AppEvent::ServerConnected, &mut cx);
+    }
+    assert_eq!(router.screen_id(), ScreenId::Throttle);
+    assert!(fx.session.splash_done);
+}
+
+#[test]
+fn splash_ignores_wifi_events() {
+    let mut fx = Fixture::new();
+    let mut router = Router::new(&LONGFRED, ScreenId::Splash);
+    {
+        let mut cx = fx.ctx();
+        let _ = router.on_app_event(AppEvent::WifiReady, &mut cx);
+        let _ = router.on_app_event(AppEvent::WifiFailed, &mut cx);
+    }
+    assert_eq!(router.screen_id(), ScreenId::Splash);
+}
+
+#[test]
 fn language_select_emits_and_leaves_boot_wizard() {
     let mut fx = Fixture::new();
     fx.session.boot_language = true;

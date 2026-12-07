@@ -117,7 +117,6 @@ pub async fn run_connection(mut wifi: impl WifiControl) -> ! {
     let ctrl_rx = WIFI_CTRL.receiver();
     let mut pending: Option<WifiCmd> = None;
     let mut last: Option<Credentials> = None;
-    let mut rejoin_fails: u32 = 0;
 
     loop {
         let cmd = match pending.take() {
@@ -129,22 +128,13 @@ pub async fn run_connection(mut wifi: impl WifiControl) -> ! {
             WifiCmd::Enable => wifi.power_up().await,
             WifiCmd::Disable => {
                 pending = park(&mut wifi, &ctrl_rx, &mut last).await;
-                rejoin_fails = 0;
             }
             WifiCmd::Connect { ssid, password } => {
                 last = Some(Credentials {
                     ssid: ssid.clone(),
                     password: password.clone(),
                 });
-                pending = stay_connected(
-                    &mut wifi,
-                    &ctrl_rx,
-                    ssid,
-                    password,
-                    &mut last,
-                    &mut rejoin_fails,
-                )
-                .await;
+                pending = stay_connected(&mut wifi, &ctrl_rx, ssid, password, &mut last).await;
             }
         }
     }
@@ -188,15 +178,16 @@ async fn stay_connected(
     mut ssid: String<32>,
     mut password: String<64>,
     last: &mut Option<Credentials>,
-    rejoin_fails: &mut u32,
 ) -> Option<WifiCmd> {
     let state_tx = STATE.sender();
+    // Per request: a new `Connect` retries at the shortest interval again.
+    let mut rejoin_fails: u32 = 0;
     loop {
         state_tx.send(NetStatus::Connecting);
         if let Err(e) = wifi.configure_station(ssid.as_str(), password.as_str()) {
             warn!("wifi configure error: {:?}", Brief(&e));
             state_tx.send(NetStatus::Disconnected);
-            if let Some(next) = backoff_or_cmd(ctrl_rx, rejoin_fails).await {
+            if let Some(next) = backoff_or_cmd(ctrl_rx, &mut rejoin_fails).await {
                 return Some(next);
             }
             continue;
@@ -212,6 +203,14 @@ async fn stay_connected(
                 WifiCmd::Connect {
                     ssid: next_ssid,
                     password: next_password,
+                } if associated && next_ssid == ssid && next_password == password => {
+                    // The domain asked for the network we just joined (the
+                    // boot-time request raced the first attempt): keep it.
+                    info!("wifi: repeated Connect ignored (already associated)");
+                }
+                WifiCmd::Connect {
+                    ssid: next_ssid,
+                    password: next_password,
                 } => {
                     if associated {
                         wifi.disconnect().await;
@@ -222,7 +221,7 @@ async fn stay_connected(
                     });
                     ssid = next_ssid;
                     password = next_password;
-                    *rejoin_fails = 0;
+                    rejoin_fails = 0;
                     continue;
                 }
                 WifiCmd::Enable => {}
@@ -230,13 +229,13 @@ async fn stay_connected(
             }
         }
         if !associated {
-            if let Some(next) = backoff_or_cmd(ctrl_rx, rejoin_fails).await {
+            if let Some(next) = backoff_or_cmd(ctrl_rx, &mut rejoin_fails).await {
                 return Some(next);
             }
             continue;
         }
         info!("wifi connected");
-        *rejoin_fails = 0;
+        rejoin_fails = 0;
         state_tx.send(NetStatus::WifiConnected);
         publish_link(wifi);
         loop {
@@ -259,7 +258,7 @@ async fn stay_connected(
             }
         }
         // Dropped: rejoin after backoff unless a command arrives.
-        if let Some(next) = backoff_or_cmd(ctrl_rx, rejoin_fails).await {
+        if let Some(next) = backoff_or_cmd(ctrl_rx, &mut rejoin_fails).await {
             return Some(next);
         }
     }

@@ -12,7 +12,10 @@ pub const COUNTRY_CODE: &str = "01";
 
 pub const SSID_CONNECTION_TIMEOUT_MS: u64 = 5_000;
 pub const WIFI_FAIL_MSG_MS: u64 = 1_500;
+/// Longest splash. It ends sooner when the handset connects to a server.
 pub const SPLASH_MS: u64 = 2_000;
+/// Shortest splash: long enough to press STOP for programming mode.
+pub const SPLASH_MIN_MS: u64 = 1_000;
 pub const SERVER_CONNECTION_TIMEOUT_MS: u64 = 5_000;
 #[allow(dead_code)]
 pub const AUTO_CONNECT_TO_FIRST_DEFINED_SERVER: bool = false;
