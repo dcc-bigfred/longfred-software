@@ -12,6 +12,8 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use embassy_nxp::gpio::Output;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use longfred_80211::files::FirmwareFiles;
 use longfred_80211::net::NetBridge;
@@ -64,6 +66,9 @@ pub fn active_chip() -> Option<Chip> {
     }
 }
 
+/// Signalled when a dongle comes up ([`wait_for_chip`]).
+static CHIP_UP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
 fn set_active(chip: Option<Chip>) {
     let v = match chip {
         None => 0,
@@ -72,6 +77,25 @@ fn set_active(chip: Option<Chip>) {
         Some(Chip::Rtl8852b) => 3,
     };
     ACTIVE_CHIP.store(v, Ordering::Release);
+    if chip.is_some() {
+        CHIP_UP.signal(());
+    }
+}
+
+/// The chip of the dongle, waiting up to `limit` for one to come up (the
+/// dongle needs seconds after power-on: enumeration, firmware). One waiter
+/// (the Wi-Fi connection task).
+pub async fn wait_for_chip(limit: Duration) -> Option<Chip> {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(c) = active_chip() {
+            return Some(c);
+        }
+        let left = end.checked_duration_since(Instant::now())?;
+        if with_timeout(left, CHIP_UP.wait()).await.is_err() {
+            return active_chip();
+        }
+    }
 }
 
 /// Device address given to the dongle.

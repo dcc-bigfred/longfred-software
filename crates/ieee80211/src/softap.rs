@@ -129,7 +129,11 @@ impl<R: FnMut() -> u32> SoftAp<R> {
             bssid: [0; 6],
             channel: channel.clamp(1, 13),
             pmk,
-            gtk: Gtk { index: 1, key },
+            gtk: Gtk {
+                index: 1,
+                key,
+                rsc: 0,
+            },
             clients: Vec::new(),
             rng,
         })

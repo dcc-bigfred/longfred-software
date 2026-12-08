@@ -54,9 +54,11 @@ impl From<CryptoError> for HandshakeError {
 /// Supplicant output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SuppEvent {
-    /// Send `out` (message 2).
+    /// Send `out`: message 2, or message 4 again for a retransmitted
+    /// message 3 of the keys already in (nothing to install).
     Reply,
-    /// Send `out` (message 4), then install the keys.
+    /// Send `out` (message 4), then install the keys (a new PTK: after
+    /// the first 4-way handshake also a PTK rekey by the AP).
     Completed {
         /// Pairwise temporal key.
         tk: [u8; TK_LEN],
@@ -100,8 +102,14 @@ pub struct Supplicant {
     /// its beacon (checked in message 3); SAE H2E.
     rsnxe: Option<(heapless::Vec<u8, 8>, heapless::Vec<u8, 16>)>,
     snonce: [u8; 32],
+    /// `ANonce` of the PTK in use.
     anonce: Option<[u8; 32]>,
+    /// PTK in use: set only by a MIC-verified message 3.
     ptk: Option<Ptk>,
+    /// Temporary PTK of the last message 1 and its `ANonce` (TPTK,
+    /// §12.7.6.2): message 1 carries no MIC, so it changes nothing else.
+    tptk: Option<(Ptk, [u8; 32])>,
+    /// Replay counter of the last MIC-verified frame.
     last_replay: Option<u64>,
     akm: Akm,
     /// Own MFPC (PMF negotiated when the AP has it too).
@@ -154,6 +162,7 @@ impl Supplicant {
             snonce,
             anonce: None,
             ptk: None,
+            tptk: None,
             last_replay: None,
             akm,
             mfpc,
@@ -193,6 +202,7 @@ impl Supplicant {
     pub fn after_ft(&mut self, aa: [u8; 6], ptk: Ptk) {
         self.aa = aa;
         self.ptk = Some(ptk);
+        self.tptk = None;
         self.last_replay = None;
         self.anonce = None;
     }
@@ -209,24 +219,30 @@ impl Supplicant {
         self.pmk = pmk;
     }
 
-    /// RSNXE we sent in the association request (`own`, repeated in
-    /// message 2) and the AP's from its beacon (`ap`, empty = none; message 3
-    /// must carry the same, downgrade protection of SAE H2E).
+    /// RSNXE we sent in the association request (`own`, empty = none;
+    /// repeated in message 2) and the AP's from its beacon (`ap`, empty =
+    /// none): message 3 must carry the same as the beacon, also none for
+    /// none (downgrade protection, as `wpa_supplicant`). An `ap` too long to
+    /// keep fails message 3 (never a skipped check).
     pub fn set_rsnxe(&mut self, own: &[u8], ap: &[u8]) {
-        if let (Ok(o), Ok(a)) = (
-            heapless::Vec::from_slice(own),
-            heapless::Vec::from_slice(ap),
-        ) {
-            self.rsnxe = Some((o, a));
-        }
+        let o = heapless::Vec::from_slice(own).unwrap_or_default();
+        let a = heapless::Vec::from_slice(ap).unwrap_or_else(|_| {
+            // No RSNXE has this length: never equal to message 3's.
+            let mut bad = heapless::Vec::new();
+            let _ = bad.extend_from_slice(&[0, 0xFF]);
+            bad
+        });
+        self.rsnxe = Some((o, a));
     }
 
     /// RSNE advertised by the AP (enables the downgrade check on message 3).
+    /// One too long to keep fails message 3 (never a skipped check).
     pub fn expect_ap_rsne(&mut self, rsne: &[u8]) {
         let mut r = Rsne::new();
-        if r.extend_from_slice(rsne).is_ok() {
-            self.ap_rsne = Some(r);
+        if r.extend_from_slice(rsne).is_err() {
+            r.clear();
         }
+        self.ap_rsne = Some(r);
     }
 
     /// Handle one EAPOL-Key frame from the AP; the reply (if any) is in `out`.
@@ -238,6 +254,8 @@ impl Supplicant {
         if !k.has(info::ACK) || k.info & info::VER_MASK != self.akm.descriptor_version() {
             return Err(HandshakeError::UnexpectedMessage);
         }
+        // Against the last MIC-verified counter only: an unauthenticated
+        // message 1 must not block the AP's next frames.
         if self.last_replay.is_some_and(|r| k.replay <= r) {
             return Err(HandshakeError::Replay);
         }
@@ -245,14 +263,15 @@ impl Supplicant {
         if pairwise && !k.has(info::MIC) {
             return self.on_msg1(&k, out);
         }
-        // Everything else carries a MIC under our PTK.
+        if pairwise && k.has(info::INSTALL) {
+            return self.on_msg3(frame, &k, out);
+        }
+        // Everything else carries a MIC under the PTK in use.
         let ptk = self.ptk.as_ref().ok_or(HandshakeError::UnexpectedMessage)?;
         if !eapol::verify(frame, &ptk.kck) {
             return Err(HandshakeError::Mic);
         }
-        if pairwise && k.has(info::INSTALL) {
-            self.on_msg3(&k, out)
-        } else if !pairwise && k.has(info::SECURE) {
+        if !pairwise && k.has(info::SECURE) {
             self.on_group1(&k, out)
         } else {
             Err(HandshakeError::UnexpectedMessage)
@@ -317,21 +336,41 @@ impl Supplicant {
         )
         .ok_or(HandshakeError::Buffer)?;
         eapol::sign(out, &ptk.kck);
-        self.anonce = Some(anonce);
-        self.ptk = Some(ptk);
-        self.last_replay = Some(k.replay);
+        // Only a tentative key: the PTK in use, its `ANonce` and the replay
+        // counter change with a MIC-verified message 3 (`wpa_supplicant`
+        // TPTK).
+        self.tptk = Some((ptk, anonce));
         Ok(SuppEvent::Reply)
     }
 
+    /// Message 3: a new PTK when the MIC verifies under the TPTK of the last
+    /// message 1 with the same `ANonce`, else a retransmission for the PTK
+    /// in use (message 4 again, nothing to install).
     fn on_msg3(
         &mut self,
+        frame: &[u8],
         k: &eapol::KeyFrame<'_>,
         out: &mut Frame,
     ) -> Result<SuppEvent, HandshakeError> {
-        if self.anonce.as_ref() != Some(k.nonce) {
+        let tptk = self
+            .tptk
+            .as_ref()
+            .filter(|(_, a)| a == k.nonce)
+            .map(|(p, _)| p);
+        let current = self
+            .ptk
+            .as_ref()
+            .filter(|_| self.anonce.as_ref() == Some(k.nonce));
+        if tptk.is_none() && current.is_none() {
             return Err(HandshakeError::UnexpectedMessage);
         }
-        let ptk = self.ptk.as_ref().ok_or(HandshakeError::UnexpectedMessage)?;
+        let (ptk, fresh) = if let Some(p) = tptk.filter(|p| eapol::verify(frame, &p.kck)) {
+            (p, true)
+        } else if let Some(p) = current.filter(|p| eapol::verify(frame, &p.kck)) {
+            (p, false)
+        } else {
+            return Err(HandshakeError::Mic);
+        };
         if !k.has(info::ENC_DATA) {
             return Err(HandshakeError::Decrypt);
         }
@@ -359,7 +398,8 @@ impl Supplicant {
         {
             return Err(HandshakeError::RsneMismatch);
         }
-        let gtk = find_gtk(&kd).ok_or(HandshakeError::NoGtk)?;
+        let mut gtk = find_gtk(&kd).ok_or(HandshakeError::NoGtk)?;
+        gtk.rsc = k.rsc;
         let igtk = find_igtk(&kd);
         if self.pmf() && igtk.is_none() {
             return Err(HandshakeError::NoIgtk);
@@ -374,12 +414,16 @@ impl Supplicant {
         )
         .ok_or(HandshakeError::Buffer)?;
         eapol::sign(out, &ptk.kck);
+        let tk = ptk.tk;
+        let ptk = ptk.clone();
         self.last_replay = Some(k.replay);
-        Ok(SuppEvent::Completed {
-            tk: ptk.tk,
-            gtk,
-            igtk,
-        })
+        if !fresh {
+            return Ok(SuppEvent::Reply);
+        }
+        self.ptk = Some(ptk);
+        self.anonce = Some(*k.nonce);
+        self.tptk = None;
+        Ok(SuppEvent::Completed { tk, gtk, igtk })
     }
 
     fn on_group1(
@@ -389,7 +433,8 @@ impl Supplicant {
     ) -> Result<SuppEvent, HandshakeError> {
         let ptk = self.ptk.as_ref().ok_or(HandshakeError::UnexpectedMessage)?;
         let kd = unwrap_key_data(&ptk.kek, k.key_data)?;
-        let gtk = find_gtk(&kd).ok_or(HandshakeError::NoGtk)?;
+        let mut gtk = find_gtk(&kd).ok_or(HandshakeError::NoGtk)?;
+        gtk.rsc = k.rsc;
         let igtk = find_igtk(&kd);
         eapol::build(
             out,
@@ -444,6 +489,9 @@ pub struct Authenticator {
     /// Own RSNXE (to message 3) and the station's of its association
     /// request (required in message 2), as hostapd.
     rsnxe: Option<(heapless::Vec<u8, 16>, heapless::Vec<u8, 8>)>,
+    /// The station's RSNE of its association request when it differs from
+    /// ours (a PMKID: PMKSA caching); message 2 must repeat it.
+    sta_rsne: Option<Rsne>,
 }
 
 /// FT parameters of the authenticator.
@@ -482,7 +530,17 @@ impl Authenticator {
             igtk: None,
             ft: None,
             rsnxe: None,
+            sta_rsne: None,
         }
+    }
+
+    /// The station's RSNE from its association request (with a PMKID under
+    /// PMKSA caching), which message 2 must repeat (hostapd compares it with
+    /// the request, not with its own RSNE). Default: our own RSNE.
+    #[must_use]
+    pub fn with_sta_rsne(mut self, rsne: &[u8]) -> Self {
+        self.sta_rsne = Rsne::from_slice(rsne).ok();
+        self
     }
 
     /// RSN extension elements: `own` in message 3, `sta` (the station's from
@@ -593,7 +651,8 @@ impl Authenticator {
         if !eapol::verify(frame, &ptk.kck) {
             return Err(HandshakeError::Mic);
         }
-        if find_rsne(k.key_data) != Some(rsne.as_slice()) {
+        let sta_rsne = self.sta_rsne.as_ref().unwrap_or(&rsne);
+        if find_rsne(k.key_data) != Some(sta_rsne.as_slice()) {
             return Err(HandshakeError::RsneMismatch);
         }
         if let Some((_, sta)) = &self.rsnxe
@@ -627,10 +686,49 @@ impl Authenticator {
             | info::ENC_DATA;
         eapol::build(out, bits, 16, self.replay, &self.anonce, &wrapped[..wlen])
             .ok_or(HandshakeError::Buffer)?;
+        eapol::set_rsc(out, self.gtk.rsc);
         eapol::sign(out, &ptk.kck);
         self.ptk = Some(ptk);
         self.state = AuthState::SentMsg3;
         Ok(AuthEvent::Send)
+    }
+
+    /// PTK rekey: a new `ANonce` (hardware RNG), then [`Authenticator::start`]
+    /// sends message 1 again.
+    pub fn renew_anonce(&mut self, anonce: [u8; 32]) {
+        self.anonce = anonce;
+    }
+
+    /// Group message 1 with `gtk` (its RSC in the frame) under the PTK of
+    /// the completed handshake (group rekey).
+    ///
+    /// # Errors
+    /// [`HandshakeError::UnexpectedMessage`] before message 2; buffer
+    /// overflow.
+    pub fn group_rekey(&mut self, gtk: &Gtk, out: &mut Frame) -> Result<(), HandshakeError> {
+        let ptk = self.ptk.as_ref().ok_or(HandshakeError::UnexpectedMessage)?;
+        let mut kd = KeyData::new();
+        push_gtk_kde(&mut kd, gtk).ok_or(HandshakeError::Buffer)?;
+        if let Some(i) = &self.igtk {
+            push_igtk_kde(&mut kd, i).ok_or(HandshakeError::Buffer)?;
+        }
+        pad_key_data(&mut kd).ok_or(HandshakeError::Buffer)?;
+        let mut wrapped = [0u8; 296];
+        let wlen = kd.len() + 8;
+        let wbuf = wrapped.get_mut(..wlen).ok_or(HandshakeError::Buffer)?;
+        aes_wrap(&ptk.kek, &kd, wbuf)?;
+        self.replay += 1;
+        let bits = self.akm.descriptor_version()
+            | info::ACK
+            | info::MIC
+            | info::SECURE
+            | info::ENC_DATA
+            | u16::from(gtk.index & 3) << 4;
+        eapol::build(out, bits, 0, self.replay, &ZERO_NONCE, &wrapped[..wlen])
+            .ok_or(HandshakeError::Buffer)?;
+        eapol::set_rsc(out, gtk.rsc);
+        eapol::sign(out, &ptk.kck);
+        Ok(())
     }
 }
 
@@ -646,7 +744,11 @@ mod tests {
     fn gtk() -> Gtk {
         let mut key = heapless::Vec::new();
         let _ = key.extend_from_slice(&[0x42; 16]);
-        Gtk { index: 1, key }
+        Gtk {
+            index: 1,
+            key,
+            rsc: 0,
+        }
     }
 
     fn pair(sta_pass: &[u8]) -> (Supplicant, Authenticator) {
@@ -682,6 +784,153 @@ mod tests {
             ap.on_eapol(&m4, &mut unused),
             Ok(AuthEvent::Completed { tk: sta_tk })
         );
+    }
+
+    /// Messages 1–4 between `sta` and `ap`; the station's TK.
+    fn complete(sta: &mut Supplicant, ap: &mut Authenticator) -> [u8; TK_LEN] {
+        let (mut m1, mut m2, mut m3, mut m4) =
+            (Frame::new(), Frame::new(), Frame::new(), Frame::new());
+        assert!(ap.start(&mut m1).is_ok());
+        assert_eq!(sta.on_eapol(&m1, &mut m2), Ok(SuppEvent::Reply));
+        assert_eq!(ap.on_eapol(&m2, &mut m3), Ok(AuthEvent::Send));
+        let Ok(SuppEvent::Completed { tk, .. }) = sta.on_eapol(&m3, &mut m4) else {
+            panic!("message 3");
+        };
+        let mut unused = Frame::new();
+        assert_eq!(
+            ap.on_eapol(&m4, &mut unused),
+            Ok(AuthEvent::Completed { tk })
+        );
+        tk
+    }
+
+    /// Message 1 as anybody can forge it: no MIC.
+    fn forged_message_1(replay: u64, anonce: &[u8; 32]) -> Frame {
+        let mut f = Frame::new();
+        let bits = Akm::Psk.descriptor_version() | info::PAIRWISE | info::ACK;
+        assert!(eapol::build(&mut f, bits, 16, replay, anonce, &[]).is_some());
+        f
+    }
+
+    fn other_gtk() -> Gtk {
+        let mut key = heapless::Vec::new();
+        let _ = key.extend_from_slice(&[0x77; 16]);
+        Gtk {
+            index: 2,
+            key,
+            rsc: 0x0102_0304,
+        }
+    }
+
+    /// W2: after the 4-way handshake an injected message 1 with a huge
+    /// replay counter and a random `ANonce` changes nothing: the genuine
+    /// group message 1 (real KCK) is still accepted, with its RSC.
+    #[test]
+    fn forged_message_1_does_not_block_the_group_rekey() {
+        let (mut sta, mut ap) = pair(b"k3x9q0ab");
+        complete(&mut sta, &mut ap);
+        let mut scratch = Frame::new();
+        let forged = forged_message_1(u64::MAX - 7, &[0x5E; 32]);
+        // Answered under a TPTK (as `wpa_supplicant`), nothing else moves.
+        assert_eq!(sta.on_eapol(&forged, &mut scratch), Ok(SuppEvent::Reply));
+        let mut g1 = Frame::new();
+        assert!(ap.group_rekey(&other_gtk(), &mut g1).is_ok());
+        assert_eq!(
+            sta.on_eapol(&g1, &mut scratch),
+            Ok(SuppEvent::GroupRekey {
+                gtk: other_gtk(),
+                igtk: None
+            })
+        );
+        // The replay counter moved with the verified frame only.
+        assert_eq!(sta.on_eapol(&g1, &mut scratch), Err(HandshakeError::Replay));
+    }
+
+    /// A forged message 1 between the AP's message 1 and 3 cannot replace
+    /// the PTK in use either; a later genuine PTK rekey still works.
+    #[test]
+    fn forged_message_1_cannot_replace_the_ptk_and_rekey_still_works() {
+        let (mut sta, mut ap) = pair(b"k3x9q0ab");
+        let tk = complete(&mut sta, &mut ap);
+        let mut scratch = Frame::new();
+        let forged = forged_message_1(1000, &[0x5E; 32]);
+        assert_eq!(sta.on_eapol(&forged, &mut scratch), Ok(SuppEvent::Reply));
+        // PTK rekey by the AP: new ANonce, messages 1-4 under the old PTK's
+        // replay counter.
+        ap.renew_anonce([0x99; 32]);
+        let new = complete(&mut sta, &mut ap);
+        assert_ne!(new, tk, "new PTK installed");
+    }
+
+    /// A retransmitted message 1 (the AP's, next counter, same `ANonce`) and
+    /// a retransmitted message 3 after completion: message 4 again, nothing
+    /// to install (no TK reinstallation).
+    #[test]
+    fn retransmissions_of_the_real_ap_keep_working() {
+        let (mut sta, mut ap) = pair(b"k3x9q0ab");
+        let (mut m1, mut m2, mut m3, mut m4) =
+            (Frame::new(), Frame::new(), Frame::new(), Frame::new());
+        assert!(ap.start(&mut m1).is_ok());
+        assert_eq!(sta.on_eapol(&m1, &mut m2), Ok(SuppEvent::Reply));
+        // Message 2 lost: the AP sends message 1 again.
+        assert!(ap.start(&mut m1).is_ok());
+        assert_eq!(sta.on_eapol(&m1, &mut m2), Ok(SuppEvent::Reply));
+        assert_eq!(ap.on_eapol(&m2, &mut m3), Ok(AuthEvent::Send));
+        assert!(matches!(
+            sta.on_eapol(&m3, &mut m4),
+            Ok(SuppEvent::Completed { .. })
+        ));
+        // Message 4 lost: message 3 again with the next replay counter.
+        let mut again = m3.clone();
+        // (messages 1, 1 again, 3 used counters 1–3)
+        again[9..17].copy_from_slice(&4u64.to_be_bytes());
+        let kck = sta.ptk.as_ref().map(|p| p.kck).unwrap_or_default();
+        eapol::sign(&mut again, &kck);
+        let mut m4b = Frame::new();
+        assert_eq!(sta.on_eapol(&again, &mut m4b), Ok(SuppEvent::Reply));
+        assert_eq!(eapol::parse(&m4b).map(|k| k.replay), Some(4));
+    }
+
+    #[test]
+    fn group_key_rsc_of_message_3_is_kept() {
+        let (mut sta, _) = pair(b"k3x9q0ab");
+        let pmk = pmk_from_passphrase(b"k3x9q0ab", b"longfred_prog_a1b2c3");
+        let mut g = gtk();
+        g.rsc = 0x00AB_CDEF_0123;
+        let mut ap = Authenticator::new(pmk, AA, SPA, &RSNE_WPA2_PSK_CCMP, g.clone(), [0x22; 32]);
+        let (mut m1, mut m2, mut m3, mut m4) =
+            (Frame::new(), Frame::new(), Frame::new(), Frame::new());
+        assert!(ap.start(&mut m1).is_ok());
+        assert!(sta.on_eapol(&m1, &mut m2).is_ok());
+        assert!(ap.on_eapol(&m2, &mut m3).is_ok());
+        let Ok(SuppEvent::Completed { gtk: got, .. }) = sta.on_eapol(&m3, &mut m4) else {
+            panic!("message 3");
+        };
+        assert_eq!(got, g);
+    }
+
+    /// W5: the RSNXE of message 3 is compared with the beacon's also
+    /// without SAE H2E: one removed from the beacon (or added in message
+    /// 3) fails.
+    #[test]
+    fn rsnxe_of_message_3_must_match_the_beacon() {
+        let rsnxe = [244u8, 1, 0x20];
+        for (beacon, msg3) in [(&rsnxe[..], &[][..]), (&[][..], &rsnxe[..])] {
+            let (mut sta, _) = pair(b"k3x9q0ab");
+            sta.set_rsnxe(&[], beacon);
+            let pmk = pmk_from_passphrase(b"k3x9q0ab", b"longfred_prog_a1b2c3");
+            let mut ap = Authenticator::new(pmk, AA, SPA, &RSNE_WPA2_PSK_CCMP, gtk(), [0x22; 32])
+                .with_rsnxe(msg3, &[]);
+            let (mut m1, mut m2, mut m3, mut m4) =
+                (Frame::new(), Frame::new(), Frame::new(), Frame::new());
+            assert!(ap.start(&mut m1).is_ok());
+            assert!(sta.on_eapol(&m1, &mut m2).is_ok());
+            assert!(ap.on_eapol(&m2, &mut m3).is_ok());
+            assert_eq!(
+                sta.on_eapol(&m3, &mut m4),
+                Err(HandshakeError::RsneMismatch)
+            );
+        }
     }
 
     #[test]
@@ -745,9 +994,11 @@ mod tests {
         assert!(ap.start(&mut m1).is_ok());
         let mut m2 = Frame::new();
         assert!(sta.on_eapol(&m1, &mut m2).is_ok());
-        // Replayed message 1 (same counter) is ignored.
+        // A repeated message 1 (no MIC: it changes nothing but the TPTK) is
+        // answered with the same message 2.
         let mut scratch = Frame::new();
-        assert_eq!(sta.on_eapol(&m1, &mut scratch), Err(HandshakeError::Replay));
+        assert_eq!(sta.on_eapol(&m1, &mut scratch), Ok(SuppEvent::Reply));
+        assert_eq!(scratch, m2);
         let mut m3 = Frame::new();
         assert!(ap.on_eapol(&m2, &mut m3).is_ok());
         let mut bad = m3.clone();

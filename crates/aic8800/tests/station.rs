@@ -36,6 +36,7 @@ const AP_WPA: [u8; 6] = [0x02, 0, 0, 0, 0, 0xAA];
 const AP_OPEN: [u8; 6] = [0x02, 0, 0, 0, 0, 0xBB];
 /// Second AP of the WPA network (roaming).
 const AP_WPA2: [u8; 6] = [0x02, 0, 0, 0, 0, 0xCC];
+const AP_TWIN: [u8; 6] = [0x02, 0, 0, 0, 0, 0xDD];
 const SSID_WPA: &str = "layout";
 const SSID_OPEN: &str = "open-net";
 const PASS: &str = "layout-pass";
@@ -115,6 +116,12 @@ struct Sim {
     /// `SM_EXTERNAL_AUTH_REQUIRED_RSP` statuses.
     ext_rsp: Vec<u16>,
     sae_frames: usize,
+    /// An open AP with the WPA network's SSID, stronger (W1).
+    open_twin: bool,
+    /// Refuse the association with this AP only (status 17, AP full).
+    refuse_bssid: Option<[u8; 6]>,
+    /// AP 2 is WPA2-PSK only (next to a WPA3 AP 1).
+    ap2_wpa2_only: bool,
 }
 
 impl Sim {
@@ -136,7 +143,11 @@ impl Sim {
         let pmk = pmk_from_passphrase(PASS.as_bytes(), SSID_WPA.as_bytes());
         let mut gtk = heapless::Vec::new();
         gtk.extend_from_slice(&[0x5A; 16]).unwrap();
-        let g = Gtk { index: 1, key: gtk };
+        let g = Gtk {
+            index: 1,
+            key: gtk,
+            rsc: 0,
+        };
         let mut ap = Authenticator::new(pmk, AP_WPA, ME, rsne, g.clone(), [0x11; 32]);
         if let Some(i) = igtk {
             ap = ap.with_igtk(i);
@@ -155,6 +166,9 @@ impl Sim {
             sae_pmk: None,
             ext_rsp: Vec::new(),
             sae_frames: 0,
+            open_twin: false,
+            refuse_bssid: None,
+            ap2_wpa2_only: false,
         }
     }
 
@@ -234,35 +248,49 @@ fn answer(sim: &RefCell<Sim>, frame: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     s.log.cmds.push(id);
     let out = match id {
         m::SCANU_START_REQ => {
+            // Results only from the channels asked for.
+            let n = usize::from(params[367]);
+            let asked: Vec<u16> = (0..n)
+                .map(|i| u16::from_le_bytes([params[i * 6], params[i * 6 + 1]]))
+                .collect();
+            let mut found = vec![
+                (AP_OPEN, SSID_OPEN.to_string(), 2412, -60, None),
+                (
+                    AP_WPA,
+                    SSID_WPA.to_string(),
+                    2437,
+                    s.ap1_rssi,
+                    Some(s.beacon_ies()),
+                ),
+            ];
+            s.log.scans.push(params.to_vec());
+            if s.open_twin {
+                found.push((AP_TWIN, SSID_WPA.to_string(), 2412, -30, None));
+            }
+            if s.ap2_visible {
+                let rsne = if s.ap2_wpa2_only {
+                    RSNE_WPA2_PSK_CCMP.to_vec()
+                } else {
+                    s.ap_rsne.clone()
+                };
+                found.push((AP_WPA2, SSID_WPA.to_string(), 2462, -55, Some(rsne)));
+            }
+            for i in 0..s.extra_aps {
+                found.push(([2, 0, 0, 0, 1, i], format!("ap{i}"), 2462, -80, None));
+            }
             let mut t = [
                 e2a(m::SCANU_START_CFM_ADDTIONAL, &[0; 4]),
                 // Firmware chatter the station does not want.
                 e2a(m::ME_TX_CREDITS_UPDATE_IND, &[0, 1]),
-                e2a(
-                    m::SCANU_RESULT_IND,
-                    &scan_result(AP_OPEN, SSID_OPEN, 2412, -60, None),
-                ),
-                e2a(
-                    m::SCANU_RESULT_IND,
-                    &scan_result(AP_WPA, SSID_WPA, 2437, s.ap1_rssi, Some(&s.beacon_ies())),
-                ),
             ]
             .concat();
-            s.log.scans.push(params.to_vec());
-            if s.ap2_visible {
-                let rsne = s.ap_rsne.clone();
-                t.extend(e2a(
-                    m::SCANU_RESULT_IND,
-                    &scan_result(AP_WPA2, SSID_WPA, 2462, -55, Some(&rsne)),
-                ));
-            }
-            for i in 0..s.extra_aps {
-                let name = format!("ap{i}");
-                let bssid = [2, 0, 0, 0, 1, i];
-                t.extend(e2a(
-                    m::SCANU_RESULT_IND,
-                    &scan_result(bssid, &name, 2462, -80, None),
-                ));
+            for (bssid, ssid, freq, rssi, rsne) in found {
+                if asked.contains(&freq) {
+                    t.extend(e2a(
+                        m::SCANU_RESULT_IND,
+                        &scan_result(bssid, &ssid, freq, rssi, rsne.as_deref()),
+                    ));
+                }
             }
             t.extend(e2a(m::SCANU_START_CFM, &[0; 4]));
             t
@@ -272,7 +300,7 @@ fn answer(sim: &RefCell<Sim>, frame: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
             let bssid: [u8; 6] = params[34..40].try_into().unwrap();
             let freq = u16::from_le_bytes([params[40], params[41]]);
             let ap_idx = if bssid == AP_WPA2 { 2 } else { 1 };
-            if s.sae_h2e.is_some() {
+            if s.sae_h2e.is_some() && !(bssid == AP_WPA2 && s.ap2_wpa2_only) {
                 // WPA3: the firmware asks the host for SAE first.
                 let mut e = vec![0u8; 44];
                 e[34..40].copy_from_slice(&bssid);
@@ -290,12 +318,16 @@ fn answer(sim: &RefCell<Sim>, frame: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
             if s.refuse {
                 ind[0] = 1;
             }
+            if s.refuse_bssid == Some(bssid) {
+                ind[0] = 17;
+            }
+            let refused = ind[0] != 0;
             let t = [
                 e2a(m::SM_CONNECT_CFM, &[0; 4]),
                 e2a(m::SM_CONNECT_IND, &ind),
             ]
             .concat();
-            let m1 = (bssid != AP_OPEN && !s.refuse).then(|| {
+            let m1 = (bssid != AP_OPEN && !refused).then(|| {
                 let mut m1 = Frame::new();
                 let auth = if bssid == AP_WPA2 {
                     &mut s.ap2
@@ -325,7 +357,11 @@ fn answer(sim: &RefCell<Sim>, frame: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
                         AP_WPA,
                         ME,
                         &s.ap_rsne,
-                        Gtk { index: 1, key: gtk },
+                        Gtk {
+                            index: 1,
+                            key: gtk,
+                            rsc: 0,
+                        },
                         [0x11; 32],
                     )
                     .with_igtk(igtk);
@@ -705,7 +741,8 @@ fn refused_association() {
     block_on(sh.set_ready(Some((0, ME))));
     let mut st = Station::new(&sh, &net);
     let r = run(&sh, &net, &sim, st.connect(SSID_OPEN, "", [0; 32]));
-    assert_eq!(r, Err(StationError::AuthFailed));
+    // The AP's status code (R2: another AP may take us).
+    assert_eq!(r, Err(StationError::Rejected(1)));
 }
 
 #[test]
@@ -771,4 +808,228 @@ fn wpa3_only_without_sae_seed_is_unsupported() {
     let r = run(&sh, &net, &sim, st.connect(SSID_WPA, PASS, [0x22; 32]));
     assert_eq!(r, Err(StationError::Unsupported));
     assert!(sim.borrow().log.connect.is_empty());
+}
+
+/// W1: with a passphrase the open twin (same SSID, stronger) is no
+/// candidate; the WPA2 AP is joined.
+#[test]
+fn open_twin_is_never_joined_with_a_passphrase() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::new()));
+    sim.borrow_mut().open_twin = true;
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    run(&sh, &net, &sim, st.connect(SSID_WPA, PASS, [0x22; 32])).unwrap();
+    let s = sim.borrow();
+    assert_eq!(&s.log.connect[0][34..40], &AP_WPA);
+    assert!(s.log.tk.is_some(), "WPA2 handshake");
+    assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA));
+}
+
+/// R1: a failed attempt and a lost link make the next connect scan again
+/// (the AP may have moved); a fresh scan is reused.
+#[test]
+fn failed_attempt_and_lost_link_scan_again() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::new()));
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    let scans = |sim: &RefCell<Sim>| {
+        sim.borrow()
+            .log
+            .cmds
+            .iter()
+            .filter(|&&c| c == m::SCANU_START_REQ)
+            .count()
+    };
+    run(&sh, &net, &sim, async {
+        // A scan the user ran: the connect right after uses it.
+        st.scan().await.unwrap();
+        sim.borrow_mut().refuse = true;
+        assert_eq!(
+            st.connect(SSID_OPEN, "", [0; 32]).await,
+            Err(StationError::Rejected(1))
+        );
+        assert_eq!(scans(&sim), 1, "fresh scan reused");
+        sim.borrow_mut().refuse = false;
+        st.connect(SSID_OPEN, "", [0; 32]).await.unwrap();
+        assert_eq!(scans(&sim), 2, "scanned again after the failure");
+        // Link lost (AP gone): the reconnect scans again.
+        sh.on_msg_transfer(&e2a(m::SM_DISCONNECT_IND, &[3, 0, 0, 0, 0, 0]))
+            .await;
+        assert!(st.serve(Some(Duration::from_millis(50)), None).await);
+        st.connect(SSID_OPEN, "", [0; 32]).await.unwrap();
+        assert_eq!(scans(&sim), 3, "scanned again after the loss");
+    });
+}
+
+/// S1: the known channels of the network are scanned first (one channel
+/// here, directed probe); when they miss it, all channels, and the list
+/// becomes what that scan saw.
+#[test]
+fn known_channels_first_then_all() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::new()));
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    st.set_known_channels(&[6]);
+    run(&sh, &net, &sim, st.connect(SSID_WPA, PASS, [0x22; 32])).unwrap();
+    {
+        let s = sim.borrow();
+        assert_eq!(s.log.scans.len(), 1, "the known channel was enough");
+        let p = &s.log.scans[0];
+        assert_eq!((p[367], u16::from_le_bytes([p[0], p[1]])), (1, 2437));
+        assert_eq!(&p[252..259], &[6, b'l', b'a', b'y', b'o', b'u', b't']);
+    }
+    assert_eq!(st.known_channels(), &[6]);
+    run(&sh, &net, &sim, st.disconnect());
+    // The network moved off channel 11: miss, then a full scan.
+    let sim = RefCell::new(Sim::new());
+    st.set_known_channels(&[11]);
+    run(&sh, &net, &sim, st.connect(SSID_WPA, PASS, [0x22; 32])).unwrap();
+    let s = sim.borrow();
+    assert_eq!(s.log.scans.len(), 2);
+    assert_eq!(s.log.scans[1][367], 14, "all channels");
+    assert_eq!(st.known_channels(), &[6], "replaced by what was seen");
+    assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA));
+}
+
+/// R2: the strongest AP refuses the association (status 17): the next AP
+/// of the network is tried in the same connect.
+#[test]
+fn refused_by_the_strongest_ap_the_next_one_is_tried() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::new()));
+    {
+        let mut s = sim.borrow_mut();
+        s.ap2_visible = true;
+        s.refuse_bssid = Some(AP_WPA);
+    }
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    run(&sh, &net, &sim, st.connect(SSID_WPA, PASS, [0x22; 32])).unwrap();
+    let s = sim.borrow();
+    assert_eq!(s.log.connect.len(), 2);
+    assert_eq!(&s.log.connect[0][34..40], &AP_WPA);
+    assert_eq!(&s.log.connect[1][34..40], &AP_WPA2);
+    assert!(s.log.tk2.is_some(), "4-way with AP 2");
+    assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA2));
+}
+
+/// R2 never hides a wrong password: one AP tried, the failure reported.
+#[test]
+fn wrong_password_is_not_tried_on_other_aps() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::new()));
+    sim.borrow_mut().ap2_visible = true;
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    let r = run(
+        &sh,
+        &net,
+        &sim,
+        st.connect(SSID_WPA, "wrong-pass", [0x22; 32]),
+    );
+    assert_eq!(r, Err(StationError::AuthFailed));
+    assert_eq!(sim.borrow().log.connect.len(), 1);
+}
+
+/// R4: after the AP disconnects us, the rejoin goes to another AP of the
+/// network while one is visible; the same AP when it is the only one.
+#[test]
+fn disconnect_by_the_ap_prefers_another_ap_at_the_rejoin() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::new()));
+    sim.borrow_mut().ap2_visible = true;
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    run(&sh, &net, &sim, async {
+        st.connect(SSID_WPA, PASS, [0x22; 32]).await.unwrap();
+        assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA));
+        sh.on_msg_transfer(&e2a(m::SM_DISCONNECT_IND, &[5, 0, 0, 0, 0, 0]))
+            .await;
+        assert!(st.serve(Some(Duration::from_millis(50)), None).await);
+        st.connect(SSID_WPA, PASS, [0x23; 32]).await.unwrap();
+        assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA2), "the other AP");
+        // AP 2 sends us away too, and is the only AP left: joined anyway.
+        sim.borrow_mut().ap2_visible = false;
+        sh.on_msg_transfer(&e2a(m::SM_DISCONNECT_IND, &[5, 0, 0, 0, 0, 0]))
+            .await;
+        assert!(st.serve(Some(Duration::from_millis(50)), None).await);
+        st.connect(SSID_WPA, PASS, [0x24; 32]).await.unwrap();
+        assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA));
+    });
+}
+
+/// S7: a 64-digit hex credential is the PSK (no PBKDF2), and joins.
+#[test]
+fn hex_psk_joins_without_pbkdf2() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::new()));
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    let pmk = pmk_from_passphrase(PASS.as_bytes(), SSID_WPA.as_bytes());
+    let hex: String = pmk.iter().map(|b| format!("{b:02x}")).collect();
+    run(&sh, &net, &sim, st.connect(SSID_WPA, &hex, [0x22; 32])).unwrap();
+    assert!(sim.borrow().log.tk.is_some());
+    assert_eq!(st.cached_pmk(SSID_WPA, &hex), Some(pmk));
+}
+
+/// W5 (owner's decision): a WPA2-only AP of the SSID stays a candidate
+/// after a WPA3 AP of it was joined; the stronger one is taken, each with
+/// what it offers (SAE with AP 1, WPA2-PSK with AP 2).
+#[test]
+fn wpa2_only_ap_joinable_after_a_wpa3_ap_of_the_ssid() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::wpa3(false)));
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    st.set_sae_seed([0x5E; 32]);
+    run(&sh, &net, &sim, async {
+        st.connect(SSID_WPA, PASS, [0x22; 32]).await.unwrap();
+        assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA));
+        st.disconnect().await;
+        // Walked over to the WPA2-only AP 2: now the stronger one.
+        {
+            let mut s = sim.borrow_mut();
+            s.ap2_visible = true;
+            s.ap2_wpa2_only = true;
+            s.ap1_rssi = -80;
+            let pmk = pmk_from_passphrase(PASS.as_bytes(), SSID_WPA.as_bytes());
+            let mut k = heapless::Vec::new();
+            k.extend_from_slice(&[0x5A; 16]).unwrap();
+            let g = Gtk {
+                index: 1,
+                key: k,
+                rsc: 0,
+            };
+            s.ap2 = Authenticator::new(pmk, AP_WPA2, ME, &RSNE_WPA2_PSK_CCMP, g, [0x44; 32]);
+        }
+        // Both APs of the network seen before (S1 scans these channels).
+        st.set_known_channels(&[6, 11]);
+        st.connect(SSID_WPA, PASS, [0x23; 32]).await.unwrap();
+        assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA2));
+    });
+    let s = sim.borrow();
+    assert_eq!(s.log.connect[0][59], 3, "SAE with AP 1");
+    let c = s.log.connect.last().unwrap();
+    assert_eq!(&c[34..40], &AP_WPA2);
+    assert_eq!(c[59], 0, "WPA2-PSK (Open System) with AP 2");
+    assert!(s.log.tk2.is_some(), "4-way with AP 2");
+}
+
+/// S1: an AP of the network on a known channel but weak (below the roam
+/// threshold): all channels are scanned too, the stronger AP elsewhere is
+/// joined and the list is learnt anew. A strong one keeps the fast path
+/// (`known_channels_first_then_all`).
+#[test]
+fn weak_ap_on_a_known_channel_scans_all_channels() {
+    let (sh, net, sim) = (Shared::new(), Bridge::new(), RefCell::new(Sim::new()));
+    {
+        let mut s = sim.borrow_mut();
+        s.ap1_rssi = -80;
+        s.ap2_visible = true;
+    }
+    block_on(sh.set_ready(Some((0, ME))));
+    let mut st = Station::new(&sh, &net);
+    st.set_known_channels(&[6]);
+    run(&sh, &net, &sim, st.connect(SSID_WPA, PASS, [0x22; 32])).unwrap();
+    let s = sim.borrow();
+    assert_eq!(s.log.scans.len(), 2, "known channel, then all");
+    assert_eq!(s.log.scans[0][367], 1);
+    assert_eq!(s.log.scans[1][367], 14);
+    assert_eq!(st.link().map(|b| b.bssid), Some(AP_WPA2), "the stronger AP");
+    assert_eq!(st.known_channels(), &[6, 11]);
 }

@@ -8,8 +8,8 @@
 //! `REFRESH_CNT` reached 31 (fresh entropy since the previous read).
 //! [DO WERYFIKACJI na płytce: czas akumulacji, wartości χ².]
 //!
-//! Used for the device id, the Soft-AP password and network seeds, and the
-//! WPA nonces later (W5/W6).
+//! Used for the device id, the Soft-AP password and network seeds, the WPA
+//! nonces and the WPA3-SAE scalars ([`Trng::seed`]: refused when degraded).
 
 use embassy_nxp::pac;
 
@@ -85,6 +85,25 @@ impl Trng {
     #[must_use]
     pub fn healthy(&self) -> bool {
         self.healthy
+    }
+
+    /// 32 bytes for secrets that must not be predictable (WPA3-SAE
+    /// scalars: a guessable one reveals the password element): `None` when
+    /// the on-line test failed at start or a word came without fresh
+    /// entropy. Never the degraded words of [`Trng::next_u32`].
+    pub fn seed(&mut self) -> Option<[u8; 32]> {
+        if !self.healthy {
+            return None;
+        }
+        let mut s = [0u8; 32];
+        for c in s.chunks_exact_mut(4) {
+            if !spin_until(|| pac::RNG.counter_val().read().refresh_cnt() >= 31) {
+                return None;
+            }
+            let word = pac::RNG.random_number().read().random_number();
+            c.copy_from_slice(&word.to_le_bytes());
+        }
+        Some(s)
     }
 
     /// One 32-bit word with fresh entropy.

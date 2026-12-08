@@ -15,6 +15,7 @@ pub const EAPOL_KEY: u8 = 3;
 pub const DESC_RSN: u8 = 2;
 
 const HDR: usize = 4;
+const RSC_OFFSET: usize = 65;
 const MIC_OFFSET: usize = 81;
 const KEY_DATA_OFFSET: usize = 99;
 
@@ -60,6 +61,9 @@ pub struct KeyFrame<'a> {
     pub replay: u64,
     /// `ANonce` / `SNonce`.
     pub nonce: &'a [u8; 32],
+    /// Key RSC: last packet number of the group key sent with it
+    /// (message 3, group message 1; little-endian on the wire).
+    pub rsc: u64,
     /// Received MIC.
     pub mic: &'a [u8; MIC_LEN],
     /// Key data (possibly AES-wrapped).
@@ -90,11 +94,14 @@ pub fn parse(frame: &[u8]) -> Option<KeyFrame<'_>> {
     let key_data = frame.get(KEY_DATA_OFFSET..KEY_DATA_OFFSET + kd_len)?;
     let mut replay = [0u8; 8];
     replay.copy_from_slice(&frame[9..17]);
+    let mut rsc = [0u8; 8];
+    rsc.copy_from_slice(&frame[RSC_OFFSET..RSC_OFFSET + 8]);
     Some(KeyFrame {
         info: be16(&frame[5..7]),
         key_len: be16(&frame[7..9]),
         replay: u64::from_be_bytes(replay),
         nonce: frame[17..49].try_into().ok()?,
+        rsc: u64::from_le_bytes(rsc),
         mic: frame[81..97].try_into().ok()?,
         key_data,
     })
@@ -124,6 +131,13 @@ pub fn build(
     out.extend_from_slice(&kd_len.to_be_bytes()).ok()?;
     out.extend_from_slice(key_data).ok()?;
     Some(())
+}
+
+/// Set the Key RSC of a built frame (before [`sign`]).
+pub fn set_rsc(frame: &mut [u8], rsc: u64) {
+    if let Some(f) = frame.get_mut(RSC_OFFSET..RSC_OFFSET + 8) {
+        f.copy_from_slice(&rsc.to_le_bytes());
+    }
 }
 
 /// MIC by the descriptor version in the frame's key information (the caller

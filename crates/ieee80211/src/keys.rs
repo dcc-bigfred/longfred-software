@@ -6,10 +6,15 @@
 //!
 //! - transmit: [`add_ccmp_header`] with the next packet number of
 //!   [`StaKeys`], the chip encrypts and appends the MIC;
-//! - receive: [`sta_key`] picks key and replay counter, [`unprotect`]
+//! - receive: [`sta_rx_key`] picks key and replay counter, [`open`]
 //!   removes the CCMP header and MIC of a frame the hardware decrypted (or
-//!   decrypts it in software) and checks the packet number (mac80211
-//!   `ieee80211_crypto_ccmp_decrypt`);
+//!   decrypts it in software), [`StaKeys::accept`] checks the packet
+//!   number (mac80211 `ieee80211_crypto_ccmp_decrypt`). Unicast data has a
+//!   counter per TID and is checked where it leaves the Block Ack reorder
+//!   buffer ([`crate::rxq`]), as mac80211 decrypts after reordering:
+//!   retransmitted A-MPDU subframes come with a lower PN than frames
+//!   already received. [`sta_key`] + [`unprotect`] do both at once (frames
+//!   that are never reordered);
 //! - robust management frames (PMF) are encrypted in software
 //!   (`IEEE80211_KEY_FLAG_SW_MGMT_TX`) with `longfred_wpa::ccmp::encrypt`.
 
@@ -17,9 +22,26 @@ use longfred_wpa::ccmp;
 
 use crate::sme::Key;
 
+/// Unicast data replay counters: one per TID, the last for non-`QoS` data
+/// (mac80211 `IEEE80211_NUM_TIDS + 1`). TIDs 8–15 (TSPEC, never set up
+/// here) count with 0–7, as the reorder buffer keys them.
+pub const DATA_COUNTERS: usize = 9;
+const NON_QOS: usize = DATA_COUNTERS - 1;
+
+/// Replay counter of a received protected frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxPn {
+    /// Unicast management frame (PMF).
+    Mgmt,
+    /// Group-addressed frame, key index.
+    Group(u8),
+    /// Unicast data of a TID (`None` = non-`QoS` data).
+    Data(Option<u8>),
+}
+
 /// Keys and packet numbers of a station (software copy of the chip's key
 /// table, PN counters).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaKeys {
     /// Pairwise key.
     pub tk: Option<[u8; 16]>,
@@ -27,10 +49,24 @@ pub struct StaKeys {
     pub gtk: [Option<[u8; 16]>; 4],
     /// Last PN used on transmit (pairwise key).
     pub tx_pn: u64,
-    /// Last PN accepted: unicast data, unicast management, group by index.
-    pub rx_pn: u64,
+    /// Last PN accepted: unicast data per TID ([`DATA_COUNTERS`]), unicast
+    /// management, group by index.
+    pub rx_pn: [u64; DATA_COUNTERS],
     pub rx_mgmt_pn: u64,
     pub rx_group_pn: [u64; 4],
+}
+
+impl Default for StaKeys {
+    fn default() -> Self {
+        Self {
+            tk: None,
+            gtk: [None; 4],
+            tx_pn: 0,
+            rx_pn: [0; DATA_COUNTERS],
+            rx_mgmt_pn: 0,
+            rx_group_pn: [0; 4],
+        }
+    }
 }
 
 impl StaKeys {
@@ -48,22 +84,63 @@ impl StaKeys {
         ccmp::encrypt(&tk, frame, pn, 0, out)
     }
 
-    /// Install `key` (counters of that key restart).
+    /// Install `key`: a new pairwise key restarts its counters, a new group
+    /// key starts at its RSC. The key already installed changes nothing
+    /// (no counter goes back: no nonce reuse on transmit, no replays let
+    /// in).
     pub fn install(&mut self, key: &Key) {
         match *key {
             Key::Pairwise(tk) => {
+                if self.tk == Some(tk) {
+                    return;
+                }
                 self.tk = Some(tk);
                 self.tx_pn = 0;
-                self.rx_pn = 0;
+                self.rx_pn = [0; DATA_COUNTERS];
                 self.rx_mgmt_pn = 0;
             }
-            Key::Group { index, key } => {
+            Key::Group { index, key, rsc } => {
                 let i = usize::from(index & 3);
+                if self.gtk[i] == Some(key) {
+                    return;
+                }
                 self.gtk[i] = Some(key);
-                self.rx_group_pn[i] = 0;
+                self.rx_group_pn[i] = rsc;
             }
         }
     }
+
+    fn counter(&mut self, class: RxPn) -> &mut u64 {
+        match class {
+            RxPn::Mgmt => &mut self.rx_mgmt_pn,
+            RxPn::Group(i) => &mut self.rx_group_pn[usize::from(i & 3)],
+            RxPn::Data(Some(tid)) => &mut self.rx_pn[usize::from(tid & 7)],
+            RxPn::Data(None) => &mut self.rx_pn[NON_QOS],
+        }
+    }
+
+    /// Replay check: `pn` newer than the last one of `class` (then the
+    /// counter moves on), else `false` (drop).
+    pub fn accept(&mut self, class: RxPn, pn: u64) -> bool {
+        let last = self.counter(class);
+        if pn <= *last {
+            return false;
+        }
+        *last = pn;
+        true
+    }
+}
+
+/// TID of a `QoS` data frame, 0–7 (`None`: not `QoS` data).
+#[must_use]
+pub fn data_tid(f: &[u8]) -> Option<u8> {
+    let fc0 = *f.first()?;
+    if fc0 & 0x0C != 0x08 || fc0 & 0x80 == 0 {
+        return None;
+    }
+    // QoS Control after the 3-address header, or the 4th address.
+    let at = if f.get(1)? & 0x03 == 0x03 { 30 } else { 24 };
+    Some(f.get(at)? & 0x07)
 }
 
 /// Remove the CCMP header and MIC of a frame the hardware decrypted:
@@ -80,33 +157,52 @@ pub fn strip_ccmp(f: &[u8], out: &mut [u8]) -> Option<(usize, u64, u8)> {
     Some((n, pn, kid))
 }
 
-/// Key and replay counter for a protected frame received as a station
-/// with address `mac`; `None` = not for us.
+/// Key and replay counter class of a protected frame received as a
+/// station with address `mac`; `None` = not for us.
+#[must_use]
+pub fn sta_rx_key(f: &[u8], keys: &StaKeys, mac: [u8; 6]) -> Option<(Option<[u8; 16]>, RxPn)> {
+    let group = f.get(4).is_some_and(|b| b & 1 != 0);
+    let (_, kid) = ccmp::pn_of(f)?;
+    if group {
+        let i = kid & 3;
+        return Some((keys.gtk[usize::from(i)], RxPn::Group(i)));
+    }
+    if f.get(4..10) != Some(&mac[..]) {
+        return None;
+    }
+    let class = if f[0] & 0x0C == 0 {
+        RxPn::Mgmt
+    } else {
+        RxPn::Data(data_tid(f))
+    };
+    Some((keys.tk, class))
+}
+
+/// [`sta_rx_key`] with the counter itself, for an immediate check with
+/// [`unprotect`].
 pub fn sta_key<'k>(
     f: &[u8],
     keys: &'k mut StaKeys,
     mac: [u8; 6],
 ) -> Option<(Option<[u8; 16]>, &'k mut u64)> {
-    let group = f.get(4).is_some_and(|b| b & 1 != 0);
-    let (_, kid) = ccmp::pn_of(f)?;
-    if group {
-        let i = usize::from(kid & 3);
-        return Some((keys.gtk[i], &mut keys.rx_group_pn[i]));
-    }
-    if f.get(4..10) != Some(&mac[..]) {
-        return None;
-    }
-    let last = if f[0] & 0x0C == 0 {
-        &mut keys.rx_mgmt_pn
-    } else {
-        &mut keys.rx_pn
-    };
-    Some((keys.tk, last))
+    let (key, class) = sta_rx_key(f, keys, mac)?;
+    Some((key, keys.counter(class)))
 }
 
 /// Plaintext of a protected frame (hardware-decrypted when `hw`, else in
-/// software with `key`), replay-checked against `last`; the protected bit
-/// stays set. `None` = drop.
+/// software with `key`) and its packet number, not replay-checked; the
+/// protected bit stays set. `None` = drop.
+pub fn open(f: &[u8], hw: bool, key: Option<[u8; 16]>, out: &mut [u8]) -> Option<(usize, u64)> {
+    let (n, pn, _) = if hw {
+        strip_ccmp(f, out)?
+    } else {
+        ccmp::decrypt(&key?, f, out).ok()?
+    };
+    *out.get_mut(1)? |= 0x40;
+    Some((n, pn))
+}
+
+/// [`open`] and the replay check against `last` at once. `None` = drop.
 pub fn unprotect(
     f: &[u8],
     hw: bool,
@@ -114,16 +210,11 @@ pub fn unprotect(
     last: &mut u64,
     out: &mut [u8],
 ) -> Option<usize> {
-    let (n, pn, _) = if hw {
-        strip_ccmp(f, out)?
-    } else {
-        ccmp::decrypt(&key?, f, out).ok()?
-    };
+    let (n, pn) = open(f, hw, key, out)?;
     if pn <= *last {
         return None;
     }
     *last = pn;
-    out[1] |= 0x40;
     Some(n)
 }
 
@@ -192,14 +283,18 @@ mod tests {
     fn hardware_decrypted_frames_are_stripped_and_replay_checked() {
         let mut keys = StaKeys::default();
         keys.install(&Key::Pairwise(TK));
-        keys.install(&Key::Group { index: 1, key: TK });
+        keys.install(&Key::Group {
+            index: 1,
+            key: TK,
+            rsc: 0,
+        });
         let mut out = [0u8; 128];
         let (f, n) = from_ap(0x08, MAC, 3, 0);
         let (key, last) = sta_key(&f[..n], &mut keys, MAC).unwrap();
         assert_eq!(unprotect(&f[..n], true, key, last, &mut out), Some(28));
         assert_eq!(&out[24..28], &[9, 8, 7, 6]);
         assert_eq!(out[1] & 0x40, 0x40);
-        assert_eq!(keys.rx_pn, 3);
+        assert_eq!(keys.rx_pn[NON_QOS], 3);
         // replay
         let (key, last) = sta_key(&f[..n], &mut keys, MAC).unwrap();
         assert_eq!(unprotect(&f[..n], true, key, last, &mut out), None);
@@ -215,7 +310,63 @@ mod tests {
         let (m, mn) = from_ap(0x00, MAC, 1, 0);
         let (key, last) = sta_key(&m[..mn], &mut keys, MAC).unwrap();
         assert!(unprotect(&m[..mn], true, key, last, &mut out).is_some());
-        assert_eq!((keys.rx_mgmt_pn, keys.rx_pn), (1, 3));
+        assert_eq!((keys.rx_mgmt_pn, keys.rx_pn[NON_QOS]), (1, 3));
+    }
+
+    /// W4: unicast data counts per TID (frames of different TIDs may
+    /// overtake each other).
+    #[test]
+    fn data_counters_are_per_tid() {
+        let mut keys = StaKeys::default();
+        keys.install(&Key::Pairwise(TK));
+        let qos = |tid: u8, pn: u64| {
+            let mut f = [0u8; 128];
+            f[0] = 0x88;
+            f[1] = 0x42;
+            f[4..10].copy_from_slice(&MAC);
+            f[10..16].copy_from_slice(&AP);
+            f[24] = tid;
+            f[26..34].copy_from_slice(&ccmp::ccmp_header(pn, 0));
+            (f, 34 + 4 + ccmp::MIC_LEN)
+        };
+        let (a, an) = qos(5, 10);
+        let (b, bn) = qos(0, 4);
+        assert_eq!(
+            sta_rx_key(&a[..an], &keys, MAC),
+            Some((Some(TK), RxPn::Data(Some(5))))
+        );
+        let mut out = [0u8; 128];
+        for (f, n) in [(a, an), (b, bn)] {
+            let (key, class) = sta_rx_key(&f[..n], &keys, MAC).unwrap();
+            let (_, pn) = open(&f[..n], true, key, &mut out).unwrap();
+            assert!(keys.accept(class, pn), "TID 0 PN 4 after TID 5 PN 10");
+        }
+        assert!(!keys.accept(RxPn::Data(Some(5)), 10), "replay");
+    }
+
+    /// W6: the same key again keeps its counters; a group key starts at its
+    /// RSC.
+    #[test]
+    fn reinstalling_a_key_keeps_its_counters() {
+        let mut keys = StaKeys::default();
+        keys.install(&Key::Pairwise(TK));
+        assert_eq!(keys.next_pn(), 1);
+        assert!(keys.accept(RxPn::Data(Some(0)), 7));
+        keys.install(&Key::Pairwise(TK));
+        assert_eq!(keys.next_pn(), 2, "no TX nonce reuse");
+        assert!(!keys.accept(RxPn::Data(Some(0)), 7), "no replay let in");
+        keys.install(&Key::Pairwise([8; 16]));
+        assert_eq!(keys.next_pn(), 1, "a new key restarts");
+        let g = Key::Group {
+            index: 2,
+            key: TK,
+            rsc: 40,
+        };
+        keys.install(&g);
+        assert!(!keys.accept(RxPn::Group(2), 40), "up to the RSC: replays");
+        assert!(keys.accept(RxPn::Group(2), 41));
+        keys.install(&g);
+        assert!(!keys.accept(RxPn::Group(2), 41));
     }
 
     #[test]

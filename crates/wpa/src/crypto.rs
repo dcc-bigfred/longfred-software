@@ -42,6 +42,27 @@ pub fn pmk_from_passphrase(passphrase: &[u8], ssid: &[u8]) -> [u8; PMK_LEN] {
     pmk
 }
 
+/// A WPA2 credential of exactly 64 hexadecimal digits is the PSK itself
+/// (§J.4.1, `wpa_supplicant` `psk=`): no PBKDF2. `None` for anything else
+/// (a passphrase of 8..=63 characters).
+#[must_use]
+pub fn psk_from_hex(credential: &[u8]) -> Option<[u8; PMK_LEN]> {
+    if credential.len() != 2 * PMK_LEN {
+        return None;
+    }
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    let mut psk = [0u8; PMK_LEN];
+    for (out, pair) in psk.iter_mut().zip(credential.chunks_exact(2)) {
+        *out = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(psk)
+}
+
 /// [`pmk_from_passphrase`] in steps, so a cooperative executor can keep
 /// running other tasks (thousands of HMACs take seconds on the MCU):
 /// call [`PmkJob::step`] until it returns `true`, then [`PmkJob::pmk`].
@@ -186,6 +207,12 @@ fn dbl(b: &[u8; 16]) -> [u8; 16] {
         out[15] ^= 0x87;
     }
     out
+}
+
+/// `a == b` in time independent of where they differ (MIC checks).
+#[must_use]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// AES-128-CMAC (RFC 4493).
@@ -337,6 +364,20 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(0))
             .collect()
+    }
+
+    /// S7: 64 hex digits are the PSK (either case); 63, 65 or a non-hex
+    /// character are a passphrase.
+    #[test]
+    fn hex_credential_is_the_psk() {
+        let s = "0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721AF";
+        let psk = psk_from_hex(s.as_bytes()).unwrap_or_default();
+        assert_eq!(psk.to_vec(), hex(s));
+        assert!(psk_from_hex(&s.as_bytes()[..63]).is_none());
+        assert!(psk_from_hex(format!("{s}0").as_bytes()).is_none());
+        let bad = s.replace('A', "g");
+        assert!(psk_from_hex(bad.as_bytes()).is_none());
+        assert!(psk_from_hex(b"password").is_none());
     }
 
     /// RFC 4493 §4 test vectors.

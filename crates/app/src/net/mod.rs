@@ -5,6 +5,7 @@ pub mod pairing_http;
 pub mod ping;
 pub mod probe;
 pub mod provisioning;
+pub mod roam;
 pub mod session;
 pub mod wifi;
 

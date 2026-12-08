@@ -8,6 +8,10 @@ use embassy_futures::yield_now;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::{String, Vec};
 use longfred_80211::brief::Brief;
+use longfred_80211::policy::{
+    self, Blocklist, CONNECT_CANDIDATES, CONNECT_RETRY_BUDGET, KNOWN_CHANNELS, KnownChannels,
+};
+use longfred_80211::sme::SaeCache;
 
 use crate::data;
 use crate::frame::task;
@@ -16,21 +20,32 @@ use crate::net::NetBridge;
 use crate::runtime::{RequestError, Shared};
 use crate::sta::{self, Connect, ConnectInd, ScanResult};
 use crate::wpa_sta::{Step, WpaStation};
-use longfred_wpa::crypto::PmkJob;
+use longfred_wpa::crypto::{PmkJob, psk_from_hex};
 
 /// Networks kept from a scan.
 pub const MAX_BSS: usize = 16;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(8);
-const ASSOC_TIMEOUT: Duration = Duration::from_secs(10);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Association (with SAE) and 4-way handshake limits: each below the
+/// caller's connect limit (`SSID_CONNECTION_TIMEOUT_MS`, 5 s), so the
+/// station gives up and tells the firmware itself instead of being dropped
+/// halfway. A good handshake takes well under 100 ms; 2 s allow one
+/// retransmitted message 1.
+const ASSOC_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A scan table younger than this is used by `connect` without scanning
+/// again (a scan the user just ran).
+const SCAN_FRESH: Duration = Duration::from_secs(10);
 const TX_CFM_WAIT: Duration = Duration::from_millis(300);
 /// Wait for the AP's SAE frame before sending ours again.
 const SAE_WAIT: Duration = Duration::from_millis(500);
 
 /// PBKDF2-SHA1 PMK of `passphrase` / `ssid`, yielding to the executor every
-/// 32 iterations (seconds of CPU on the MCU). `None` for an invalid
-/// passphrase.
+/// 32 iterations (seconds of CPU on the MCU); 64 hexadecimal digits are the
+/// PSK itself (review S7, no PBKDF2). `None` for an invalid passphrase.
 pub async fn derive_pmk(passphrase: &str, ssid: &str) -> Option<[u8; 32]> {
+    if let Some(psk) = psk_from_hex(passphrase.as_bytes()) {
+        return Some(psk);
+    }
     let mut job = PmkJob::new(passphrase.as_bytes(), ssid.as_bytes())?;
     while !job.step(ssid.as_bytes(), 32) {
         yield_now().await;
@@ -68,6 +83,14 @@ impl Bss {
     fn psk_ok(&self) -> bool {
         crate::wpa_sta::supported(&self.rsne)
     }
+
+    /// A candidate for credentials with a passphrase (`with_password`) or
+    /// without: a passphrase needs an RSN network (never an open twin with
+    /// the same SSID), no passphrase an open one.
+    #[must_use]
+    pub fn security_fits(&self, with_password: bool) -> bool {
+        with_password != self.rsne.is_empty()
+    }
 }
 
 /// Station failure.
@@ -82,7 +105,17 @@ pub enum StationError {
     Unsupported,
     /// Association or handshake failed (wrong password).
     AuthFailed,
+    /// The AP refused the association (802.11 status code); another AP of
+    /// the network may take us (R2).
+    Rejected(u16),
     Disconnected,
+}
+
+impl StationError {
+    /// The AP itself may be the problem: try another AP of the network.
+    const fn other_ap_may_work(self) -> bool {
+        matches!(self, Self::Timeout | Self::Rejected(_))
+    }
 }
 
 impl From<RequestError> for StationError {
@@ -111,6 +144,12 @@ pub struct Station<'a, const RX: usize, const TX: usize> {
     sh: &'a Shared,
     net: &'a NetBridge<RX, TX>,
     bss: Vec<Bss, MAX_BSS>,
+    /// When `bss` was scanned; `None` = stale (after a failed attempt or a
+    /// lost link the AP may have moved: scan again).
+    scanned: Option<Instant>,
+    /// An association may be pending in the firmware (a connect dropped
+    /// halfway by the caller): `SM_DISCONNECT` before the next one.
+    connecting: bool,
     assoc: Option<Assoc>,
     /// (ssid, passphrase hash, PMK) of the last computed PMK.
     pmk_cache: Option<(String<32>, u32, [u8; 32])>,
@@ -118,7 +157,19 @@ pub struct Station<'a, const RX: usize, const TX: usize> {
     /// counter; without a seed only WPA2 is used.
     sae_seed: Option<[u8; 32]>,
     sae_ctr: u32,
+    /// 2.4 GHz channels the network was seen on (S1): the connect scans
+    /// them first, a full scan only when they miss.
+    known: KnownChannels,
+    /// APs that disconnected us or failed an association (R4, R2 across
+    /// attempts): avoided while another AP of the network is visible.
+    blocked: Blocklist,
+    /// H2E PT and password elements per AP (S4; no PMKSA here: see
+    /// [`Station::connect`]).
+    sae_cache: SaeCache,
 }
+
+/// Channel numbers of the 2.4 GHz band the dongle scans.
+const CHANNELS: [u8; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
 fn hash(b: &[u8]) -> u32 {
     // FNV-1a: only a cache key.
@@ -146,17 +197,46 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
             sh,
             net,
             bss: Vec::new(),
+            scanned: None,
+            connecting: false,
             assoc: None,
             pmk_cache: None,
             sae_seed: None,
             sae_ctr: 0,
+            known: KnownChannels::new(),
+            blocked: Blocklist::new(),
+            sae_cache: SaeCache::new(),
         }
+    }
+
+    /// Channels the network was seen on (to persist).
+    #[must_use]
+    pub fn known_channels(&self) -> &[u8] {
+        self.known.as_slice()
+    }
+
+    /// Channels of the network from the persisted record (S1).
+    pub fn set_known_channels(&mut self, channels: &[u8]) {
+        self.known = KnownChannels::from_slice(channels);
+    }
+
+    /// Another network: what was learnt about the last one goes.
+    pub fn forget_network(&mut self) {
+        self.known.clear();
+        self.blocked.clear();
+        self.sae_cache.clear();
     }
 
     /// Enable WPA3-SAE: 32 bytes of the hardware RNG (kept secret; a new
     /// seed per connection is best).
     pub fn set_sae_seed(&mut self, seed: [u8; 32]) {
         self.sae_seed = Some(seed);
+        self.sae_ctr = 0;
+    }
+
+    /// No WPA3-SAE (no healthy hardware RNG for its scalars): WPA2 only.
+    pub fn forget_sae_seed(&mut self) {
+        self.sae_seed = None;
         self.sae_ctr = 0;
     }
 
@@ -200,21 +280,32 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
         };
         let _ = b.ssid.push_str(text);
         let rsnxe = ies_find(r.ies(), longfred_wpa::sae::EID_RSNX);
-        if let Some(x) = rsnxe {
-            let _ = b.rsnxe.extend_from_slice(&[
-                longfred_wpa::sae::EID_RSNX,
-                u8::try_from(x.len()).unwrap_or(0),
-            ]);
-            let _ = b.rsnxe.extend_from_slice(x);
+        // An element too long to keep stays empty (never a bare header).
+        if let Some(x) = rsnxe
+            && (b
+                .rsnxe
+                .extend_from_slice(&[
+                    longfred_wpa::sae::EID_RSNX,
+                    u8::try_from(x.len()).unwrap_or(0),
+                ])
+                .is_err()
+                || b.rsnxe.extend_from_slice(x).is_err())
+        {
+            b.rsnxe.clear();
         }
         let (h2e_a, _) = longfred_wpa::sae::ap_h2e(rsnxe, ies_find(r.ies(), 1).unwrap_or(&[]));
         let (h2e_b, _) = longfred_wpa::sae::ap_h2e(None, ies_find(r.ies(), 50).unwrap_or(&[]));
         b.h2e = h2e_a || h2e_b;
-        if let Some(rsn) = ies_find(r.ies(), 48) {
-            let _ = b
+        // An RSNE too long to keep: not a candidate (neither open nor
+        // joinable), never a bare header.
+        if let Some(rsn) = ies_find(r.ies(), 48)
+            && (b
                 .rsne
-                .extend_from_slice(&[48, u8::try_from(rsn.len()).unwrap_or(0)]);
-            let _ = b.rsne.extend_from_slice(rsn);
+                .extend_from_slice(&[48, u8::try_from(rsn.len()).unwrap_or(0)])
+                .is_err()
+                || b.rsne.extend_from_slice(rsn).is_err())
+        {
+            return;
         }
         if let Some(old) = self.bss.iter_mut().find(|x| x.bssid == bssid) {
             if b.rssi >= old.rssi || old.ssid.is_empty() {
@@ -235,15 +326,20 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
     /// # Errors
     /// [`StationError`].
     pub async fn scan(&mut self) -> Result<&[Bss], StationError> {
-        self.scan_for(None).await
+        self.scan_for(None, &[]).await
     }
 
-    /// Scan, with a directed probe for `ssid` (roaming) or wildcard.
-    async fn scan_for(&mut self, ssid: Option<&str>) -> Result<&[Bss], StationError> {
+    /// Scan `channels` (empty: all), with a directed probe for `ssid`
+    /// (roaming, known channels) or wildcard.
+    async fn scan_for(
+        &mut self,
+        ssid: Option<&str>,
+        channels: &[u8],
+    ) -> Result<&[Bss], StationError> {
         let vif = self.vif()?;
         self.drain();
         let mut p = [0u8; sta::SCANU_START_LEN];
-        let n = sta::scanu_start(vif, ssid.map(str::as_bytes), &mut p).unwrap_or(0);
+        let n = sta::scanu_start_on(vif, ssid.map(str::as_bytes), channels, &mut p).unwrap_or(0);
         self.sh
             .request(
                 m::SCANU_START_REQ,
@@ -273,6 +369,7 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
         self.bss
             .sort_unstable_by_key(|b| core::cmp::Reverse(b.rssi));
         done.unwrap_or(Err(StationError::Timeout))?;
+        self.scanned = Some(Instant::now());
         Ok(&self.bss)
     }
 
@@ -288,8 +385,18 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
 
     fn lost(&mut self) {
         self.assoc = None;
+        // The AP may have moved: the next connect scans.
+        self.scanned = None;
         self.sh.clear_assoc();
         self.net.set_link(false);
+    }
+
+    /// `b` may be joined with `passphrase`: the SSID and security as the
+    /// credentials say (W1). WPA2-only and WPA3 APs of the SSID alike
+    /// (owner's decision on review W5: mixed networks are normal); each is
+    /// joined with the best security it offers ([`Station::connect`]).
+    fn candidate(b: &Bss, ssid: &str, passphrase: &str) -> bool {
+        b.ssid == ssid && b.security_fits(!passphrase.is_empty())
     }
 
     async fn pmk(&mut self, ssid: &str, passphrase: &str) -> Result<[u8; 32], StationError> {
@@ -300,12 +407,9 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
         {
             return Ok(*pmk);
         }
-        let mut job =
-            PmkJob::new(passphrase.as_bytes(), ssid.as_bytes()).ok_or(StationError::AuthFailed)?;
-        while !job.step(ssid.as_bytes(), 32) {
-            yield_now().await;
-        }
-        let pmk = job.pmk();
+        let pmk = derive_pmk(passphrase, ssid)
+            .await
+            .ok_or(StationError::AuthFailed)?;
         let mut s = String::new();
         let _ = s.push_str(ssid);
         self.pmk_cache = Some((s, key, pmk));
@@ -329,8 +433,10 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
             .map(|c| c.2)
     }
 
-    /// Associate with the strongest AP of `ssid` (scans if it was not seen)
-    /// and run the WPA2 handshake when the network is protected.
+    /// Associate with the strongest AP of `ssid` whose security fits the
+    /// credentials (a passphrase never goes to an open AP) and run the
+    /// WPA2 / WPA3 handshake when the network is protected. Scans unless a
+    /// fresh scan saw a candidate; a failed attempt makes the next one scan.
     ///
     /// # Errors
     /// [`StationError`].
@@ -345,18 +451,92 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
         if self.assoc.is_some() {
             self.disconnect().await;
         }
-        if !self.bss.iter().any(|b| b.ssid == ssid) {
-            self.scan().await?;
+        if core::mem::take(&mut self.connecting) {
+            // The last attempt was dropped halfway: the firmware may still
+            // be associating.
+            self.sh.clear_assoc();
+            Self::send_disconnect(self.sh, vif).await;
+            self.drain();
         }
-        let bss = self
-            .bss
+        let t0 = Instant::now();
+        let fresh = self.scanned.is_some_and(|t| t.elapsed() < SCAN_FRESH);
+        if !fresh
+            || !self
+                .bss
+                .iter()
+                .any(|b| Self::candidate(b, ssid, passphrase))
+        {
+            // The known channels first (S1), all of them when they miss.
+            let known = self.known.within(&CHANNELS);
+            let mut full = known.is_empty();
+            if !full {
+                self.scan_for(Some(ssid), &known).await?;
+                // A strong AP there keeps the fast path; a weak one (below
+                // the roam threshold) or none: all channels, learnt anew.
+                let best = self
+                    .bss
+                    .iter()
+                    .filter(|b| Self::candidate(b, ssid, passphrase))
+                    .map(|b| b.rssi)
+                    .max();
+                full = !policy::known_channels_enough(best, ROAM_THRESHOLD);
+            }
+            if full {
+                self.scan().await?;
+            }
+            self.learn(ssid, passphrase, full);
+        }
+        // The strongest first, the next ones while the AP itself failed
+        // and time is left (R2); APs that sent us away only when no other
+        // one fits (R4).
+        let now = Instant::now();
+        let order: heapless::Vec<usize, CONNECT_CANDIDATES> = policy::ranked(
+            &self.bss,
+            |b| Self::candidate(b, ssid, passphrase),
+            |b| b.rssi,
+            |b| self.blocked.blocked(b.bssid, now),
+        );
+        let targets: heapless::Vec<Bss, CONNECT_CANDIDATES> = order
             .iter()
-            .find(|b| b.ssid == ssid)
-            .cloned()
-            .ok_or(StationError::NotFound)?;
-        self.associate(bss, passphrase, snonce, false).await?;
+            .filter_map(|&i| self.bss.get(i).cloned())
+            .collect();
+        let mut result = Err(StationError::NotFound);
+        for (i, bss) in targets.into_iter().enumerate() {
+            if i > 0 && t0.elapsed() >= CONNECT_RETRY_BUDGET {
+                break;
+            }
+            let bssid = bss.bssid;
+            result = self.associate(bss, passphrase, snonce, false).await;
+            match result {
+                Err(e) if e.other_ap_may_work() => {
+                    // The next connect starts with another AP when this
+                    // one is all that time allowed (R2 across attempts).
+                    self.blocked.block(bssid, Instant::now());
+                    log::warn!("aic: {bssid:02x?} failed: {e:?}", e = Brief(&e));
+                }
+                _ => break,
+            }
+        }
+        if let Err(e) = result {
+            self.scanned = None;
+            return Err(e);
+        }
         self.monitor_rssi(vif).await;
         Ok(())
+    }
+
+    /// Learn the channels the last scan saw `ssid` on (S1): `replace` after
+    /// a full scan.
+    fn learn(&mut self, ssid: &str, passphrase: &str, replace: bool) {
+        let seen: heapless::Vec<u8, KNOWN_CHANNELS> = self
+            .bss
+            .iter()
+            .filter(|b| Self::candidate(b, ssid, passphrase))
+            .map(Bss::channel)
+            .filter(|&c| c != 0)
+            .take(KNOWN_CHANNELS)
+            .collect();
+        let _ = self.known.learn(seen, replace);
     }
 
     /// `SM_CONNECT` (with `REASSOCIATION` when roaming from a current AP),
@@ -391,6 +571,7 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
         let mut p = [0u8; sta::SM_CONNECT_LEN];
         let n = sta::sm_connect(&req, &mut p).ok_or(StationError::Unsupported)?;
         let mut cfm = [0u8; 4];
+        self.connecting = true;
         self.sh
             .request(
                 m::SM_CONNECT_REQ,
@@ -401,30 +582,46 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
             )
             .await?;
         if cfm[0] != 0 {
+            self.connecting = false;
             return Err(StationError::Refused(cfm[0]));
         }
         let deadline = Instant::now() + ASSOC_TIMEOUT;
+        // SAE of ours that failed: a refusal then means the password.
+        let mut sae_failed = false;
         let ind = loop {
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(StationError::Timeout)?;
-            let i = with_timeout(left, self.sh.ind.receive())
-                .await
-                .map_err(|_| StationError::Timeout)?;
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                // Given up: tell the firmware (not left associating).
+                Self::send_disconnect(self.sh, vif).await;
+                self.connecting = false;
+                return Err(StationError::Timeout);
+            };
+            let Ok(i) = with_timeout(left, self.sh.ind.receive()).await else {
+                Self::send_disconnect(self.sh, vif).await;
+                self.connecting = false;
+                return Err(StationError::Timeout);
+            };
             match i.id {
                 m::SM_CONNECT_IND => break ConnectInd::parse(&i.params),
                 m::SM_DISCONNECT_IND => break None,
                 // WPA3: the firmware leaves SAE to the host.
                 m::SM_EXTERNAL_AUTH_REQUIRED_IND => {
-                    self.external_auth(vif, mac, &bss, passphrase, &i.params, wpa.as_mut())
+                    sae_failed |= !self
+                        .external_auth(vif, mac, &bss, passphrase, &i.params, wpa.as_mut())
                         .await?;
                 }
                 _ => {}
             }
         }
-        .ok_or(StationError::AuthFailed)?;
+        .ok_or(StationError::AuthFailed);
+        // The firmware answered: nothing pending in it any more.
+        self.connecting = false;
+        let ind = ind?;
         if ind.status_code != 0 {
-            return Err(StationError::AuthFailed);
+            return Err(if sae_failed {
+                StationError::AuthFailed
+            } else {
+                StationError::Rejected(ind.status_code)
+            });
         }
         self.sh.set_assoc(vif, ind.ap_idx);
         if let Some(w) = wpa.as_mut() {
@@ -463,6 +660,10 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
     ) -> Result<Option<WpaStation>, StationError> {
         let ssid = bss.ssid.as_str();
         Ok(if bss.rsne.is_empty() {
+            // Credentials never go to an open AP (an open twin).
+            if !passphrase.is_empty() {
+                return Err(StationError::Unsupported);
+            }
             None
         } else {
             if !bss.psk_ok() {
@@ -483,6 +684,9 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
                 WpaStation::with_sae(pmk, mac, bss.bssid, Some(&bss.rsne), snonce, vif, sae);
             if w.sae() && bss.h2e {
                 w.set_h2e(&bss.rsnxe);
+            } else {
+                // Message 3 brings the beacon's RSNXE back (none for none).
+                w.expect_ap_rsnxe(&bss.rsnxe);
             }
             Some(w)
         })
@@ -490,6 +694,7 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
 
     /// `SM_EXTERNAL_AUTH_REQUIRED_IND`: SAE, the PMK to the 4-way, the result
     /// to the firmware (status 1 = unspecified failure: it gives up).
+    /// `Ok(false)`: SAE failed.
     async fn external_auth(
         &mut self,
         vif: u8,
@@ -498,7 +703,7 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
         passphrase: &str,
         params: &[u8],
         wpa: Option<&mut WpaStation>,
-    ) -> Result<(), StationError> {
+    ) -> Result<bool, StationError> {
         let ours = sta::ExternalAuthInd::parse(params).is_some_and(|ind| ind.bssid == bss.bssid);
         let pmk = match wpa {
             Some(station) if ours && station.sae() => {
@@ -521,7 +726,7 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
                 &mut out,
             )
             .await?;
-        Ok(())
+        Ok(pmk.is_some())
     }
 
     /// SAE with the AP for the firmware (`cfg80211_external_auth_request`
@@ -536,14 +741,17 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
     ) -> Option<[u8; 32]> {
         use longfred_80211::sme::{self as sme, SaeExchange, SaeStep, StaIn};
         let seed = self.sae_seed?;
-        let pwe = sme::sae_pwe(
-            bss.ssid.as_bytes(),
-            password.as_bytes(),
-            &mac,
-            &bss.bssid,
-            bss.h2e,
-        )
-        .ok()?;
+        // PT and password element from the cache when computed before (S4).
+        let pwe = self
+            .sae_cache
+            .pwe(
+                bss.ssid.as_bytes(),
+                password.as_bytes(),
+                &mac,
+                &bss.bssid,
+                bss.h2e,
+            )
+            .ok()?;
         yield_now().await;
         let ctr = &mut self.sae_ctr;
         let mut random = || longfred_wpa::sae::drbg(&seed, ctr);
@@ -710,6 +918,11 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
                 Either3::First(i) => match i.id {
                     m::SM_DISCONNECT_IND => {
                         log::info!("aic: disconnected");
+                        // R4: the AP sent us away (or vanished): another AP
+                        // of the network first at the rejoin.
+                        if let Some(a) = &self.assoc {
+                            self.blocked.block(a.bss.bssid, Instant::now());
+                        }
                         self.lost();
                         return true;
                     }
@@ -788,25 +1001,44 @@ impl<'a, const RX: usize, const TX: usize> Station<'a, RX, TX> {
         }
         a.last_roam = Some(Instant::now());
         let (ssid, current, rssi) = (a.bss.ssid.clone(), a.bss.bssid, a.bss.rssi);
-        self.scan_for(Some(ssid.as_str())).await?;
-        if self.assoc.is_none() {
-            return Ok(false);
+        // The known channels of the network first (F3 as far as the
+        // firmware's scan goes: one request, its own off-channel timing),
+        // all channels when they hold no better AP (a new or moved one).
+        let known = self.known.within(&CHANNELS);
+        let mut passes: heapless::Vec<&[u8], 2> = heapless::Vec::new();
+        if !known.is_empty() {
+            let _ = passes.push(&known);
         }
-        let now = self
-            .bss
-            .iter()
-            .find(|b| b.bssid == current)
-            .map_or(rssi, |b| b.rssi);
-        let Some(best) = self
-            .bss
-            .iter()
-            .filter(|b| {
-                b.ssid == ssid && b.bssid != current && b.rssi >= now.saturating_add(ROAM_DELTA)
-            })
-            .filter(|b| b.rsne.is_empty() || b.psk_ok())
-            .max_by_key(|b| b.rssi)
-            .cloned()
-        else {
+        let _ = passes.push(&[]);
+        let mut found = None;
+        for chans in passes {
+            self.scan_for(Some(ssid.as_str()), chans).await?;
+            if self.assoc.is_none() {
+                return Ok(false);
+            }
+            self.learn(&ssid, passphrase, false);
+            let now = self
+                .bss
+                .iter()
+                .find(|b| b.bssid == current)
+                .map_or(rssi, |b| b.rssi);
+            let best = self
+                .bss
+                .iter()
+                .filter(|b| {
+                    Self::candidate(b, &ssid, passphrase)
+                        && b.bssid != current
+                        && b.rssi >= now.saturating_add(ROAM_DELTA)
+                })
+                .filter(|b| b.rsne.is_empty() || b.psk_ok())
+                .max_by_key(|b| b.rssi)
+                .cloned();
+            if let Some(b) = best {
+                found = Some((b, now));
+                break;
+            }
+        }
+        let Some((best, now)) = found else {
             return Ok(false);
         };
         log::info!(

@@ -173,6 +173,12 @@ impl WpaStation {
         self.sup.set_rsnxe(&longfred_wpa::sae::RSNXE_H2E, ap_rsnxe);
     }
 
+    /// Without H2E: the AP's RSNXE from its beacon (empty = none), which
+    /// message 3 must repeat (downgrade check, also none for none).
+    pub fn expect_ap_rsnxe(&mut self, ap_rsnxe: &[u8]) {
+        self.sup.set_rsnxe(&[], ap_rsnxe);
+    }
+
     /// PMK of the SAE exchange (before message 1).
     pub fn set_pmk(&mut self, pmk: [u8; 32]) {
         self.sup.set_pmk(pmk);

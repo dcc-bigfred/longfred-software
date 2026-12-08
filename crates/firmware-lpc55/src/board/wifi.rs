@@ -11,8 +11,15 @@ use longfred_app::net::WifiLink;
 use longfred_app::net::wifi::{ScanList, WifiControl};
 use longfred_proto::persist::is_valid_ap_psk;
 
-use super::dongle::{Chip, active_chip};
+use super::dongle::{Chip, active_chip, wait_for_chip};
 use super::trng::Trng;
+
+/// How long `connect` waits for the dongle to come up before `NoDongle`
+/// (review S2): below the caller's connect limit, so a dongle that comes up
+/// meanwhile is joined in the same attempt instead of after a backoff.
+const DONGLE_WAIT: Duration = Duration::from_millis(
+    longfred_app::config::network::SSID_CONNECTION_TIMEOUT_MS.saturating_sub(1000),
+);
 
 /// Wi-Fi failure of either chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +86,7 @@ impl WifiControl for DongleWifi {
     }
 
     async fn connect(&mut self) -> Result<(), WifiError> {
-        match active_chip() {
+        match wait_for_chip(DONGLE_WAIT).await {
             #[cfg(feature = "wifi-aic8800")]
             Some(Chip::Aic8800) => Ok(self.aic.connect().await?),
             #[cfg(feature = "wifi-rtl8821a")]
@@ -213,21 +220,28 @@ impl From<ax::AxError> for WifiError {
 /// (RTL8852BU: CCMP keys from WX4; 2.4 GHz only until its 5 GHz channels).
 #[cfg(any(feature = "wifi-rtl8821a", feature = "wifi-rtl8852b"))]
 mod sme_wifi {
+    use core::pin::pin;
+
     use embassy_futures::select::{Either, select};
     use embassy_time::{Duration, Instant, Timer};
     use heapless::{String, Vec};
     use longfred_80211::outline::outlined;
-    use longfred_80211::roam::Neighbors;
+    use longfred_80211::policy::{
+        self, Blocklist, CONNECT_CANDIDATES, CONNECT_RETRY_BUDGET, KnownChannels,
+    };
     use longfred_80211::sme::{
-        self, Auth, Bss, ConnectError, LinkLoss, LinkState, Rsn, ScanTable, is_dfs,
+        self, Auth, Bss, Candidates, ConnectError, LinkLoss, LinkState, Rsn, SaeCache, ScanTable,
     };
     use longfred_aic8800::station::derive_pmk;
     use longfred_app::brief::Brief;
+    use longfred_app::net::roam::{Roaming, SME_ROAM};
     use longfred_app::net::wifi::{ScanList, WifiControl};
     use longfred_app::net::{SsidInfo, WifiLink};
-    use longfred_app::storage::{PERSIST_LOADED, STORAGE_CTRL, StorageCmd};
+    use longfred_app::storage::{
+        PERSIST_LOADED, STORAGE_CTRL, StorageCmd, save_net_channels, stored_net_channels,
+    };
     use longfred_app::ui::DISPLAY_ON;
-    use longfred_proto::persist::{PmkCacheEntry, pmk_cache_key};
+    use longfred_proto::persist::{NetChannels, PmkCacheEntry, net_channels_key, pmk_cache_key};
 
     use super::Trng;
 
@@ -251,14 +265,28 @@ mod sme_wifi {
     pub enum SmeError<E> {
         NoDongle,
         Radio(E),
+        /// No AP of the network whose security fits the credentials.
         NotFound,
         Connect(ConnectError<E>),
         TooLong,
+        /// The BSS does not fit the credentials: open with a passphrase,
+        /// RSN without one (W1).
+        Security,
+        /// WPA3-SAE refused: the TRNG is degraded (predictable scalars
+        /// would reveal the password element).
+        NoEntropy,
     }
 
     impl<E> From<E> for SmeError<E> {
         fn from(e: E) -> Self {
             Self::Radio(e)
+        }
+    }
+
+    impl<E> SmeError<E> {
+        /// Another AP of the network may work where this one failed (R2).
+        const fn other_ap_may_work(&self) -> bool {
+            matches!(self, Self::Connect(c) if c.other_ap_may_work())
         }
     }
 
@@ -278,12 +306,6 @@ mod sme_wifi {
         2,
     >;
 
-    /// Roam below this beacon RSSI (dBm), to an AP at least `ROAM_DELTA`
-    /// stronger, at most every `ROAM_BACKOFF` (as the AIC8800 station).
-    const ROAM_THRESHOLD: i8 = -70;
-    const ROAM_DELTA: i8 = 8;
-    const ROAM_BACKOFF: Duration = Duration::from_secs(10);
-
     /// Credentials and the current association.
     pub(super) struct SmeWifi<D> {
         ssid: String<32>,
@@ -292,11 +314,22 @@ mod sme_wifi {
         rng: Trng,
         /// PMK of the network (full reconnect while roaming).
         pmk: Option<[u8; 32]>,
-        last_roam: Option<Instant>,
         token: u8,
         /// Leisure power save allowed in the dongle.
         ps: bool,
         panel: Option<PanelRx>,
+        /// Channels the network was seen on (S1; also in the persisted
+        /// record).
+        known: KnownChannels,
+        /// APs that just sent us away (R4).
+        blocked: Blocklist,
+        /// PMKSA, PT and password elements of WPA3 (S4).
+        sae: SaeCache,
+        /// Signal average and roaming trigger (F2).
+        roaming: Roaming,
+        /// Roaming scans in a row that found no better AP: every other one
+        /// also covers the band (a known list that misses a moved AP).
+        roam_misses: u8,
         _dongle: core::marker::PhantomData<D>,
     }
 
@@ -308,11 +341,23 @@ mod sme_wifi {
                 assoc: None,
                 rng,
                 pmk: None,
-                last_roam: None,
                 token: 0,
                 ps: false,
                 panel: None,
+                known: KnownChannels::new(),
+                blocked: Blocklist::new(),
+                sae: SaeCache::new(),
+                roaming: Roaming::new(SME_ROAM),
+                roam_misses: 0,
                 _dongle: core::marker::PhantomData,
+            }
+        }
+
+        /// Which APs may be joined with the credentials (W1).
+        fn candidates(&self) -> Candidates<'_> {
+            Candidates {
+                ssid: self.ssid.as_str(),
+                with_password: !self.password.is_empty(),
             }
         }
 
@@ -340,30 +385,93 @@ mod sme_wifi {
             }
         }
 
-        /// Channels for a roaming scan: the neighbor report, else the
-        /// current band without DFS (short absence from the AP); only those
-        /// the radio tunes to.
-        fn roam_channels(cur: &Bss, n: &Neighbors) -> Vec<u8, 16> {
-            let mut v: Vec<u8, 16> = Vec::new();
-            if n.is_empty() {
-                for &c in D::CHANNELS
-                    .iter()
-                    .filter(|&&c| (c > 14) == cur.is_5g() && !is_dfs(c))
-                {
-                    let _ = v.push(c);
-                }
-                return v;
+        /// Learn the channels a scan saw the network on (S1); the flash
+        /// gets them only when the list changed.
+        fn learn(&mut self, table: &ScanTable, replace: bool) {
+            let seen: Vec<u8, 24> = self.candidates().channels(table).collect();
+            if !self.known.learn(seen, replace) {
+                return;
             }
-            for c in n
+            log::info!("{}: network channels {:?}", D::TAG, self.known.as_slice());
+            let entry = NetChannels {
+                key: net_channels_key(&self.ssid),
+                channels: Vec::from_slice(self.known.as_slice()).unwrap_or_default(),
+            };
+            if !save_net_channels(entry) {
+                log::warn!("{}: storage busy, channels not saved", D::TAG);
+            }
+        }
+
+        /// Up to [`CONNECT_CANDIDATES`] APs of `table` to try, best first,
+        /// without `skip` (the current AP) and, while another one fits,
+        /// without those that sent us away (R2, R4).
+        fn targets(
+            &self,
+            table: &ScanTable,
+            skip: Option<[u8; 6]>,
+        ) -> Vec<Bss, CONNECT_CANDIDATES> {
+            let now = Instant::now();
+            let order: Vec<usize, 24> = self
+                .candidates()
+                .ranked(table, |b| Some(*b) == skip || self.blocked.blocked(*b, now));
+            order
                 .iter()
-                .map(|x| x.channel)
-                .chain(core::iter::once(cur.channel))
-            {
-                if D::CHANNELS.contains(&c) && !v.contains(&c) {
-                    let _ = v.push(c);
-                }
-            }
-            v
+                .filter_map(|&i| table.get(i))
+                .filter(|b| Some(b.bssid) != skip)
+                .take(CONNECT_CANDIDATES)
+                .cloned()
+                .collect()
+        }
+
+        /// Channels of a roaming scan (F3): neighbor report, known
+        /// channels, else (or every other miss) the band.
+        fn roam_plan(&self) -> Vec<u8, { policy::ROAM_CHANNELS }> {
+            let Some(a) = self.assoc.as_ref() else {
+                return Vec::new();
+            };
+            policy::roam_channels(
+                &a.link.neighbors,
+                &self.known,
+                a.bss.channel,
+                D::CHANNELS,
+                self.roam_misses % 2 == 1,
+            )
+        }
+
+        /// A new association with `bss`: logged, neighbor report asked
+        /// for, roaming average from zero.
+        async fn joined(&mut self, radio: &mut D::Radio, bss: Bss, rsn: Option<Rsn>, t0: Instant) {
+            log::info!(
+                "{}: joined {} ({:02x?}) channel {}, {} dBm, {} in {} ms",
+                D::TAG,
+                bss.ssid,
+                bss.bssid,
+                bss.channel,
+                bss.rssi,
+                match &rsn {
+                    None => "open",
+                    Some(r) if r.sae() && r.ft_mdid().is_some() => "WPA3 FT-SAE",
+                    Some(r) if r.sae() => "WPA3-SAE",
+                    Some(r) if r.ft_mdid().is_some() => "WPA2 FT-PSK",
+                    Some(r) if r.pmf => "WPA2 + PMF",
+                    Some(_) => "WPA2",
+                },
+                t0.elapsed().as_millis()
+            );
+            self.token = self.token.wrapping_add(1);
+            let _ = outlined(sme::request_neighbors(
+                radio,
+                &bss,
+                rsn.as_ref(),
+                self.token,
+            ))
+            .await;
+            self.roaming.reset();
+            self.assoc = Some(Assoc {
+                link: LinkState::new(bss.rssi),
+                bss,
+                rsn,
+            });
         }
 
         /// Roam to `target`: FT within the mobility domain, else a full
@@ -377,7 +485,6 @@ mod sme_wifi {
                 return false;
             };
             let t0 = Instant::now();
-            self.last_roam = Some(t0);
             let snonce = self.nonce();
             let ft = a
                 .rsn
@@ -400,6 +507,7 @@ mod sme_wifi {
                         );
                         a.link = LinkState::new(target.rssi);
                         a.bss = target;
+                        self.roaming.reset();
                         self.token = self.token.wrapping_add(1);
                         let _ = outlined(sme::request_neighbors(
                             &mut radio,
@@ -418,90 +526,148 @@ mod sme_wifi {
                     ),
                 }
             }
-            match outlined(self.secure_join(&mut radio, &target)).await {
+            self.join_new(&mut radio, target, t0).await.is_ok()
+        }
+
+        /// Full connect to `bss` (no association before).
+        async fn join_new(
+            &mut self,
+            radio: &mut D::Radio,
+            bss: Bss,
+            t0: Instant,
+        ) -> Result<(), SmeError<D::Error>> {
+            match outlined(self.secure_join(radio, &bss)).await {
                 Ok(rsn) => {
-                    log::info!(
-                        "{}: roamed to {:02x?} (channel {}) in {} ms",
-                        D::TAG,
-                        target.bssid,
-                        target.channel,
-                        t0.elapsed().as_millis()
-                    );
-                    self.assoc = Some(Assoc {
-                        link: LinkState::new(target.rssi),
-                        bss: target,
-                        rsn,
-                    });
-                    true
+                    self.joined(radio, bss, rsn, t0).await;
+                    Ok(())
                 }
                 Err(e) => {
                     log::warn!(
-                        "{}: roam to {:02x?} failed: {e:?}",
+                        "{}: join {:02x?} (channel {}) failed: {e:?}",
                         D::TAG,
-                        target.bssid,
+                        bss.bssid,
+                        bss.channel,
                         e = Brief(&e)
                     );
-                    false
+                    Err(e)
                 }
             }
         }
 
-        /// Scan `channels` for the best AP of our SSID other than the
-        /// current one, at least `min_rssi` strong. `linked`: still
-        /// associated (the AP buffers our frames meanwhile, the caller
-        /// returns to it unless it roams); else the AP was left.
-        async fn find_target(
-            &mut self,
-            channels: &[u8],
-            min_rssi: i8,
-            linked: bool,
-        ) -> Option<Bss> {
-            let mut radio = D::radio()?;
-            let a = self.assoc.as_ref()?;
-            let cur = a.bss.bssid;
-            let mut table = ScanTable::new();
-            let ssid = self.ssid.as_bytes();
-            let r = if linked {
-                outlined(sme::scan_away(
-                    &mut radio, &a.bss, channels, ssid, &mut table,
-                ))
-                .await
-            } else {
-                outlined(sme::scan(&mut radio, channels, ssid, &mut table)).await
-            };
-            if r.is_err() {
-                return None;
-            }
-            table
-                .into_iter()
-                .filter(|b| b.ssid == self.ssid && b.bssid != cur && b.rssi >= min_rssi)
-                .max_by_key(|b| b.rssi)
-        }
-
-        /// RSSI-triggered roaming (between supervision periods). `false` =
-        /// no association left.
-        async fn maybe_roam(&mut self) -> bool {
-            let Some(a) = self.assoc.as_ref() else {
+        /// Roaming or steering scan of `channels` while associated (F3:
+        /// in portions, home in between), then a move to the best other AP
+        /// (`margin`: clearly stronger than the signal average, F2), the
+        /// next one when that fails (R2). `false` = no association left.
+        async fn roam_search(&mut self, channels: &[u8], margin: bool) -> bool {
+            let Some(mut radio) = D::radio() else {
+                self.assoc = None;
                 return false;
             };
-            if a.link.rssi >= ROAM_THRESHOLD
-                || self.last_roam.is_some_and(|t| t.elapsed() < ROAM_BACKOFF)
-            {
+            let targets = {
+                let Some(a) = self.assoc.as_mut() else {
+                    return false;
+                };
+                let mut table = ScanTable::new();
+                let r = outlined(sme::roam_scan(
+                    &mut radio,
+                    &a.bss,
+                    &mut a.link,
+                    a.rsn.as_mut(),
+                    channels,
+                    self.ssid.as_bytes(),
+                    &mut table,
+                ))
+                .await;
+                match r {
+                    // A BTM request during the scan: move with what was
+                    // found.
+                    Ok(()) | Err(LinkLoss::Steered(_)) => {}
+                    Err(why) => {
+                        self.lost(&why);
+                        return false;
+                    }
+                }
+                self.learn(&table, false);
+                let cur = self.assoc.as_ref().map(|a| a.bss.bssid);
+                let mut t = self.targets(&table, cur);
+                if margin {
+                    t.retain(|b| self.roaming.worth(b.rssi));
+                }
+                t
+            };
+            if targets.is_empty() {
+                self.roam_misses = self.roam_misses.wrapping_add(1);
+                // `roam_scan` ended on the AP's channel, awake.
                 return true;
             }
-            self.last_roam = Some(Instant::now());
-            let chans = Self::roam_channels(&a.bss, &a.link.neighbors);
-            let min = a.link.rssi.saturating_add(ROAM_DELTA);
-            if let Some(t) = self.find_target(&chans, min, true).await {
-                return self.roam_to(t).await;
+            self.roam_misses = 0;
+            let t0 = Instant::now();
+            for t in targets {
+                if self.assoc.is_some() {
+                    log::info!(
+                        "{}: roaming to {:02x?} (channel {}, {} dBm, average {:?} dBm)",
+                        D::TAG,
+                        t.bssid,
+                        t.channel,
+                        t.rssi,
+                        self.roaming.average()
+                    );
+                    if self.roam_to(t).await {
+                        return true;
+                    }
+                } else if t0.elapsed() < CONNECT_RETRY_BUDGET {
+                    // The first target failed: the association is gone; the
+                    // next AP of the network with a full connect.
+                    let Some(mut radio) = D::radio() else {
+                        return false;
+                    };
+                    if self.join_new(&mut radio, t, t0).await.is_ok() {
+                        return true;
+                    }
+                }
             }
-            // No better AP: back to the current one's channel.
-            let (Some(mut radio), Some(a)) = (D::radio(), self.assoc.as_mut()) else {
+            self.assoc.is_some()
+        }
+
+        /// The association ended (`why`): an AP that deauthenticated or
+        /// disassociated us is avoided for a while (R4, steering by
+        /// deauthentication: the caller rejoins at once, another AP of the
+        /// network first).
+        fn lost(&mut self, why: &LinkLoss<D::Error>) {
+            if let Some(a) = self.assoc.take() {
+                if matches!(why, LinkLoss::Kicked(_)) {
+                    self.blocked.block(a.bss.bssid, Instant::now());
+                }
+                log::warn!(
+                    "{}: link to {} ({:02x?}) lost: {why:?}",
+                    D::TAG,
+                    a.bss.ssid,
+                    a.bss.bssid,
+                    why = Brief(why)
+                );
+            }
+        }
+
+        /// RSSI-triggered roaming (between supervision periods, F2). `false`
+        /// = no association left.
+        async fn maybe_roam(&mut self) -> bool {
+            let Some(a) = self.assoc.as_mut() else {
                 return false;
             };
-            outlined(sme::return_to(&mut radio, &a.bss, &mut a.link))
-                .await
-                .is_ok()
+            let Some(mean) = a.link.take_mean() else {
+                return true;
+            };
+            if !self.roaming.sample(mean, Instant::now()) {
+                return true;
+            }
+            let chans = self.roam_plan();
+            log::info!(
+                "{}: signal {:?} dBm on average, roaming scan of {} channels",
+                D::TAG,
+                self.roaming.average(),
+                chans.len()
+            );
+            self.roam_search(&chans, true).await
         }
 
         /// Security of `bss`: WPA3-SAE (FT-SAE) when the AP offers it, also
@@ -512,26 +678,37 @@ mod sme_wifi {
             radio: &mut D::Radio,
             bss: &Bss,
         ) -> Result<Option<Rsn>, SmeError<D::Error>> {
+            // The candidate rule once more where the credentials are used.
+            if !self.candidates().fits(bss) {
+                return Err(SmeError::Security);
+            }
+            // SAE scalars from a healthy TRNG only (W8): a seed checked
+            // word by word, expanded by HMAC-SHA256.
+            let sae_seed = if bss.wpa3() {
+                let Some(seed) = self.rng.seed() else {
+                    log::error!("{}: TRNG degraded, WPA3-SAE refused", D::TAG);
+                    return Err(SmeError::NoEntropy);
+                };
+                Some(seed)
+            } else {
+                None
+            };
             let snonce = self.nonce();
             if !bss.wpa3() && !bss.is_open() && self.pmk.is_none() {
                 self.pmk = outlined(self.pmk()).await;
             }
-            let rng = &mut self.rng;
-            let mut random = || {
-                let mut n = [0u8; 32];
-                for c in n.chunks_exact_mut(4) {
-                    c.copy_from_slice(&rng.next_u32().to_le_bytes());
-                }
-                n
-            };
-            let auth = if bss.wpa3() {
-                Auth::Sae(self.password.as_bytes(), &mut random)
+            let mut random = sme::sae_random(sae_seed.unwrap_or_default());
+            let auth = if sae_seed.is_some() {
+                Auth::Sae(self.password.as_bytes(), &mut random, Some(&mut self.sae))
+            } else if bss.is_open() {
+                Auth::Psk(None)
             } else {
                 Auth::Psk(self.pmk)
             };
-            outlined(sme::connect_auth(radio, bss, auth, snonce))
+            let rsn = outlined(sme::connect_auth(radio, bss, auth, snonce))
                 .await
-                .map_err(SmeError::Connect)
+                .map_err(SmeError::Connect)?;
+            Ok(rsn)
         }
 
         fn nonce(&mut self) -> [u8; 32] {
@@ -542,7 +719,8 @@ mod sme_wifi {
             n
         }
 
-        /// PMK from the NVS cache, else PBKDF2 (seconds) and cache it.
+        /// PMK from the NVS cache, else PBKDF2 (seconds; a 64-digit hex
+        /// credential is the PSK itself, S7) and cache it.
         async fn pmk(&self) -> Option<[u8; 32]> {
             let (ssid, pass) = (self.ssid.as_str(), self.password.as_str());
             let key = pmk_cache_key(ssid, pass);
@@ -562,6 +740,90 @@ mod sme_wifi {
             }
             Some(pmk)
         }
+
+        /// Scan for the network: the known channels first, all channels
+        /// when they miss it (S1); the PMK is derived meanwhile when WPA2
+        /// may need it (S7). Learns the channels.
+        async fn find(
+            &mut self,
+            radio: &mut D::Radio,
+        ) -> Result<Vec<Bss, CONNECT_CANDIDATES>, SmeError<D::Error>> {
+            if self.known.is_empty()
+                && let Some(n) = stored_net_channels(net_channels_key(&self.ssid))
+            {
+                self.known = KnownChannels::from_slice(&n.channels);
+            }
+            let known = self.known.within(D::CHANNELS);
+            let first: &[u8] = if known.is_empty() {
+                D::CHANNELS
+            } else {
+                &known
+            };
+            let mut table = ScanTable::new();
+            let need_pmk = self.pmk.is_none() && !self.password.is_empty();
+            let (full, pmk) = {
+                // PBKDF2 runs while the scans do (S7); kept only when an AP
+                // of the network needs WPA2 (not for SAE or open).
+                let mut pmk_job = pin!(async {
+                    if need_pmk {
+                        outlined(self.pmk()).await
+                    } else {
+                        None
+                    }
+                });
+                let (full, done) = {
+                    let mut scans = pin!(async {
+                        outlined(sme::scan(radio, first, self.ssid.as_bytes(), &mut table)).await?;
+                        if known.is_empty() {
+                            return Ok(true);
+                        }
+                        // A strong AP there keeps the fast path; a weak one
+                        // (below the roam threshold) or none: all channels,
+                        // the list learnt anew (S1).
+                        let best = self.candidates().best(&table, None, i8::MIN);
+                        let best = best.map(|b| b.rssi);
+                        if policy::known_channels_enough(best, SME_ROAM.threshold) {
+                            return Ok(false);
+                        }
+                        log::info!(
+                            "{}: {} on its channels {:?}: {:?} dBm, full scan",
+                            D::TAG,
+                            self.ssid,
+                            known.as_slice(),
+                            best
+                        );
+                        table.clear();
+                        outlined(sme::scan(
+                            radio,
+                            D::CHANNELS,
+                            self.ssid.as_bytes(),
+                            &mut table,
+                        ))
+                        .await
+                        .map(|()| true)
+                    });
+                    match select(&mut scans, &mut pmk_job).await {
+                        Either::First(r) => (r, None),
+                        Either::Second(p) => (scans.await, Some(p)),
+                    }
+                };
+                let full = full?;
+                let wpa2 = table
+                    .iter()
+                    .any(|b| self.candidates().fits(b) && !b.wpa3() && !b.is_open());
+                let pmk = match done {
+                    Some(p) => p,
+                    None if need_pmk && wpa2 => pmk_job.await,
+                    None => None,
+                };
+                (full, pmk)
+            };
+            if pmk.is_some() {
+                self.pmk = pmk;
+            }
+            self.learn(&table, full);
+            Ok(self.targets(&table, None))
+        }
     }
 
     impl<D: SmeDongle> WifiControl for SmeWifi<D> {
@@ -572,6 +834,16 @@ mod sme_wifi {
             ssid: &str,
             password: &str,
         ) -> Result<(), SmeError<D::Error>> {
+            if self.ssid != ssid || self.password != password {
+                // Another network: what was learnt about this one goes.
+                self.pmk = None;
+                self.sae.clear();
+                self.blocked.clear();
+            }
+            if self.ssid != ssid {
+                // Loaded from the record for the new SSID at the connect.
+                self.known.clear();
+            }
             self.ssid.clear();
             self.password.clear();
             self.ssid.push_str(ssid).map_err(|_| SmeError::TooLong)?;
@@ -583,54 +855,27 @@ mod sme_wifi {
 
         async fn connect(&mut self) -> Result<(), SmeError<D::Error>> {
             let mut radio = D::radio().ok_or(SmeError::NoDongle)?;
-            let mut table = ScanTable::new();
-            outlined(sme::scan(
-                &mut radio,
-                D::CHANNELS,
-                self.ssid.as_bytes(),
-                &mut table,
-            ))
-            .await?;
-            let best = table
-                .iter()
-                .filter(|b| b.ssid == self.ssid)
-                .max_by_key(|b| b.rssi)
-                .cloned()
-                .ok_or(SmeError::NotFound)?;
-            self.pmk = None;
-            let rsn = outlined(self.secure_join(&mut radio, &best)).await?;
-            log::info!(
-                "{}: joined {} ({:02x?}) channel {}, {} dBm, {}",
-                D::TAG,
-                best.ssid,
-                best.bssid,
-                best.channel,
-                best.rssi,
-                match &rsn {
-                    None => "open",
-                    Some(r) if r.sae() && r.ft_mdid().is_some() => "WPA3 FT-SAE",
-                    Some(r) if r.sae() => "WPA3-SAE",
-                    Some(r) if r.ft_mdid().is_some() => "WPA2 FT-PSK",
-                    Some(r) if r.pmf => "WPA2 + PMF",
-                    Some(_) => "WPA2",
+            let t0 = Instant::now();
+            let targets = outlined(self.find(&mut radio)).await?;
+            let mut result = Err(SmeError::NotFound);
+            // The strongest first, the next ones while the failure points
+            // at the AP and time is left (R2).
+            for (i, bss) in targets.into_iter().enumerate() {
+                if i > 0 && t0.elapsed() >= CONNECT_RETRY_BUDGET {
+                    break;
                 }
-            );
-            self.token = self.token.wrapping_add(1);
-            let _ = outlined(sme::request_neighbors(
-                &mut radio,
-                &best,
-                rsn.as_ref(),
-                self.token,
-            ))
-            .await;
+                let bssid = bss.bssid;
+                result = outlined(self.join_new(&mut radio, bss, t0)).await;
+                match &result {
+                    // The next connect starts with another AP when this one
+                    // is all that time allowed (R2 across attempts).
+                    Err(e) if e.other_ap_may_work() => self.blocked.block(bssid, Instant::now()),
+                    _ => break,
+                }
+            }
+            result?;
             // Start awake; `serve_link` allows power save when idle.
             self.ps = matches!(D::power_save(&mut radio, false).await, Some(Err(_)));
-            let link = LinkState::new(best.rssi);
-            self.assoc = Some(Assoc {
-                bss: best,
-                link,
-                rsn,
-            });
             Ok(())
         }
 
@@ -649,13 +894,7 @@ mod sme_wifi {
                 return;
             };
             let why = sme::supervise(&mut radio, &a.bss, &mut a.link, a.rsn.as_mut()).await;
-            log::warn!(
-                "{}: link to {} lost: {why:?}",
-                D::TAG,
-                a.bss.ssid,
-                why = Brief(&why)
-            );
-            self.assoc = None;
+            self.lost(&why);
         }
 
         async fn serve_link(&mut self, period: Duration) -> bool {
@@ -673,12 +912,6 @@ mod sme_wifi {
             let Some(a) = self.assoc.as_mut() else {
                 return true;
             };
-            let sup = outlined(sme::supervise(
-                &mut radio,
-                &a.bss,
-                &mut a.link,
-                a.rsn.as_mut(),
-            ));
             // A panel change ends the period early: power save follows at once.
             let tick = async {
                 match self.panel.as_mut() {
@@ -688,66 +921,70 @@ mod sme_wifi {
                     None => Timer::after(period).await,
                 }
             };
-            match select(sup, tick).await {
-                Either::First(LinkLoss::Steered(candidates)) => {
-                    // 802.11v: scan the candidates' channels, take the best.
-                    let mut chans: Vec<u8, 16> = Vec::new();
+            // The tick only races the wait for the next frame: a rekey,
+            // SA Query, ADDBA or BTM response in progress is finished (F1).
+            let sup = outlined(sme::supervise_until(
+                &mut radio,
+                &a.bss,
+                &mut a.link,
+                a.rsn.as_mut(),
+                tick,
+            ));
+            match sup.await {
+                Some(LinkLoss::Steered(candidates)) => {
+                    // 802.11v, still associated: the candidates' channels;
+                    // without candidates ("disassociation imminent") as an
+                    // ordinary roaming scan (F7). Any better-than-nothing
+                    // AP of the network: this one is about to let us go.
+                    let mut chans: Vec<u8, { policy::ROAM_CHANNELS }> = Vec::new();
                     for c in &candidates {
                         if D::CHANNELS.contains(&c.channel) && !chans.contains(&c.channel) {
                             let _ = chans.push(c.channel);
                         }
                     }
+                    if chans.is_empty() {
+                        chans = self.roam_plan();
+                    }
                     log::info!(
-                        "{}: steered by the AP, {} candidates",
+                        "{}: steered by the AP, {} candidates, scanning {} channels",
                         D::TAG,
-                        candidates.len()
+                        candidates.len(),
+                        chans.len()
                     );
-                    // `supervise` left the AP: a plain scan.
-                    if let Some(t) = self.find_target(&chans, i8::MIN, false).await {
-                        !self.roam_to(t).await
-                    } else {
-                        // `supervise` already left the AP.
-                        self.assoc = None;
-                        true
-                    }
+                    !outlined(self.roam_search(&chans, false)).await
                 }
-                Either::First(why) => {
-                    if let Some(a) = self.assoc.take() {
-                        log::warn!(
-                            "{}: link to {} lost: {why:?}",
-                            D::TAG,
-                            a.bss.ssid,
-                            why = Brief(&why)
-                        );
-                    }
+                Some(why) => {
+                    self.lost(&why);
                     true
                 }
-                Either::Second(()) => !self.maybe_roam().await,
+                None => !outlined(self.maybe_roam()).await,
             }
         }
 
         async fn scan(&mut self, out: &mut ScanList) -> Result<(), SmeError<D::Error>> {
             let mut radio = D::radio().ok_or(SmeError::NoDongle)?;
             let mut table = ScanTable::new();
-            // While associated (the link supervision is paused for it):
-            // away from the AP and back, as a roaming scan.
-            let r = match self.assoc.as_ref() {
+            // While associated (the link supervision is paused for it): in
+            // portions away from the AP and back, as a roaming scan.
+            match self.assoc.as_mut() {
                 Some(a) => {
-                    outlined(sme::scan_away(
+                    let r = outlined(sme::roam_scan(
                         &mut radio,
                         &a.bss,
+                        &mut a.link,
+                        a.rsn.as_mut(),
                         D::CHANNELS,
                         b"",
                         &mut table,
                     ))
-                    .await
+                    .await;
+                    match r {
+                        Ok(()) | Err(LinkLoss::Steered(_)) => {}
+                        Err(why) => self.lost(&why),
+                    }
                 }
-                None => outlined(sme::scan(&mut radio, D::CHANNELS, b"", &mut table)).await,
-            };
-            if let Some(a) = self.assoc.as_mut() {
-                outlined(sme::return_to(&mut radio, &a.bss, &mut a.link)).await?;
+                None => outlined(sme::scan(&mut radio, D::CHANNELS, b"", &mut table)).await?,
             }
-            r?;
             longfred_80211::sort_desc_by_key(&mut table, |b| b.rssi);
             for b in &table {
                 if b.ssid.is_empty() || out.iter().any(|s| s.ssid == b.ssid) {
@@ -902,8 +1139,10 @@ mod aic {
     use longfred_app::brief::Brief;
     use longfred_app::net::wifi::{ScanList, WifiControl};
     use longfred_app::net::{SsidInfo, WifiLink};
-    use longfred_app::storage::{PERSIST_LOADED, STORAGE_CTRL, StorageCmd};
-    use longfred_proto::persist::{PmkCacheEntry, pmk_cache_key};
+    use longfred_app::storage::{
+        PERSIST_LOADED, STORAGE_CTRL, StorageCmd, save_net_channels, stored_net_channels,
+    };
+    use longfred_proto::persist::{NetChannels, PmkCacheEntry, net_channels_key, pmk_cache_key};
 
     use super::super::aic_dongle::SHARED;
     use super::super::dongle::{NET, NET_RX, NET_TX};
@@ -941,6 +1180,10 @@ mod aic {
         type Error = StationError;
 
         fn configure_station(&mut self, ssid: &str, password: &str) -> Result<(), StationError> {
+            if self.ssid != ssid || self.password != password {
+                // Another network: its channels come from the record.
+                self.station.forget_network();
+            }
             self.ssid.clear();
             self.password.clear();
             self.ssid
@@ -954,9 +1197,14 @@ mod aic {
 
         async fn connect(&mut self) -> Result<(), StationError> {
             let snonce = self.nonce();
-            // WPA3-SAE scalars: a separate TRNG draw (the SNonce goes out in clear).
-            let seed = self.nonce();
-            self.station.set_sae_seed(seed);
+            // WPA3-SAE scalars: a separate TRNG draw (the SNonce goes out in
+            // clear), only from a healthy TRNG (W8; WPA2 only otherwise).
+            if let Some(seed) = self.rng.seed() {
+                self.station.set_sae_seed(seed);
+            } else {
+                log::error!("aic: TRNG degraded, WPA3-SAE refused");
+                self.station.forget_sae_seed();
+            }
             let (ssid, password) = (self.ssid.as_str(), self.password.as_str());
             // PBKDF2 (4096 x 2 HMAC-SHA1) takes seconds here: reuse the stored PMK.
             let key = pmk_cache_key(ssid, password);
@@ -967,7 +1215,22 @@ mod aic {
             if let Some(e) = stored {
                 self.station.preload_pmk(ssid, password, e.pmk);
             }
+            // The channels of the network (S1), kept in the record.
+            let ch_key = net_channels_key(ssid);
+            if self.station.known_channels().is_empty()
+                && let Some(n) = stored_net_channels(ch_key)
+            {
+                self.station.set_known_channels(&n.channels);
+            }
             self.station.connect(ssid, password, snonce).await?;
+            let entry = NetChannels {
+                key: ch_key,
+                channels: heapless::Vec::from_slice(self.station.known_channels())
+                    .unwrap_or_default(),
+            };
+            if !entry.channels.is_empty() && !save_net_channels(entry) {
+                log::warn!("aic: storage busy, channels not saved");
+            }
             if let Some(pmk) = self.station.cached_pmk(ssid, password)
                 && stored.is_none_or(|e| e.pmk != pmk)
             {

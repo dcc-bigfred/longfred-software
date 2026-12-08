@@ -81,11 +81,30 @@ pub fn mm_add_if(kind: u8, mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
 /// 20 dBm in domain "00"), wildcard BSSID, optional directed SSID.
 #[must_use]
 pub fn scanu_start(vif_idx: u8, ssid: Option<&[u8]>, out: &mut [u8]) -> Option<usize> {
+    scanu_start_on(vif_idx, ssid, &[], out)
+}
+
+/// [`scanu_start`] over the 2.4 GHz `channels` only (channel numbers; empty
+/// or none of them valid: all channels): the known channels of a network.
+#[must_use]
+pub fn scanu_start_on(
+    vif_idx: u8,
+    ssid: Option<&[u8]>,
+    channels: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
     let o = zeroed(out, SCANU_START_LEN)?;
+    let listed = |i: usize| u8::try_from(i + 1).is_ok_and(|c| channels.contains(&c));
+    let any = (0..CHANNELS_2G4.len()).any(listed);
+    let mut n = 0;
     for (i, f) in CHANNELS_2G4.iter().enumerate() {
-        let e = &mut o[i * 6..i * 6 + 6];
+        if any && !listed(i) {
+            continue;
+        }
+        let e = o.get_mut(n * 6..n * 6 + 6)?;
         e[0..2].copy_from_slice(&f.to_le_bytes());
         e[4] = 20;
+        n += 1;
     }
     let mut ssid_cnt = 0;
     if let Some(s) = ssid {
@@ -98,7 +117,7 @@ pub fn scanu_start(vif_idx: u8, ssid: Option<&[u8]>, out: &mut [u8]) -> Option<u
     }
     o[352..358].fill(0xFF);
     o[366] = vif_idx;
-    o[367] = u8::try_from(CHANNELS_2G4.len()).ok()?;
+    o[367] = u8::try_from(n).ok()?;
     o[368] = ssid_cnt;
     Some(SCANU_START_LEN)
 }

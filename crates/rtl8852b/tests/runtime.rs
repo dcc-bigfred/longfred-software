@@ -394,7 +394,11 @@ fn keys_and_protected_frames() {
         // what the 4-way handshake ends with
         radio.set_key(&Key::Pairwise(TK)).await.unwrap();
         radio
-            .set_key(&Key::Group { index: 1, key: GTK })
+            .set_key(&Key::Group {
+                index: 1,
+                key: GTK,
+                rsc: 0,
+            })
             .await
             .unwrap();
         let eth: Vec<u8> = [&AP[..], &sta[..], &[0x88, 0x8E], b"eapol-4"].concat();
@@ -854,4 +858,122 @@ fn ht_block_ack_and_power_save() {
         .map(|(_, p)| p[0])
         .collect();
     assert_eq!(del, [0, 1, 2]);
+}
+
+/// `QoS` data (TID 0) from the AP as the hardware delivers it after
+/// decryption (CCMP header with `pn`, plaintext, MIC).
+fn qos_decrypted(sta: [u8; 6], seq: u16, pn: u64, payload: &[u8]) -> Vec<u8> {
+    let mut d = vec![0x88, 0x42, 0, 0];
+    d.extend(sta);
+    d.extend(AP);
+    d.extend(PEER);
+    d.extend((seq << 4).to_le_bytes());
+    d.extend([0, 0]);
+    d.extend(longfred_wpa::ccmp::ccmp_header(pn, 0));
+    d.extend([0xAA, 0xAA, 3, 0, 0, 0, 0x08, 0x00]);
+    d.extend(payload);
+    d.extend([0xEE; 8]);
+    d
+}
+
+/// W2: once the pairwise key is in, plaintext EAPOL (an injected message
+/// 1) does not reach the SME, an encrypted one does. W4: with a Block Ack
+/// session a subframe retransmitted after later ones (lower PN) is
+/// delivered in order, replays are not.
+#[test]
+fn keyed_eapol_must_be_encrypted_and_ba_replay_check_after_reordering() {
+    use embassy_time::{Duration, with_timeout};
+    let (chip_rc, mut files, mut radio, _) = started();
+    // A unicast address (the blank simulated eFuse gives FF:..., which
+    // makes every frame to the station look group-addressed).
+    let sta = [0x02, 0x52, 0x52, 0x00, 0x00, 0x01];
+    radio.vif.mac = sta;
+    let air = RefCell::new(Air {
+        sta,
+        ht: true,
+        ..Air::default()
+    });
+    let shared = Shared::new();
+    let net: NetBridge<8, 4> = NetBridge::new();
+    let (mut bin, mut bout) = (In(&air), Out(&air));
+    let mut rx_buf = vec![0u8; 4096];
+    let mut io = Io(&chip_rc);
+    let sme_side = async {
+        let mut radio = loop {
+            if let Some(r) = shared.radio() {
+                break r;
+            }
+            Timer::after_millis(1).await;
+        };
+        let mut t = ScanTable::new();
+        sme::scan(&mut radio, &[6], b"", &mut t).await.unwrap();
+        // EAPOL before any key (the first 4-way handshake): passes
+        let eapol = |prot: bool, pn: u64| {
+            let mut d = vec![0x08, if prot { 0x42 } else { 0x02 }, 0, 0];
+            d.extend(sta);
+            d.extend(AP);
+            d.extend(AP);
+            d.extend([0x30, 0]);
+            if prot {
+                d.extend(longfred_wpa::ccmp::ccmp_header(pn, 0));
+            }
+            d.extend([0xAA, 0xAA, 3, 0, 0, 0, 0x88, 0x8E, 2, 3, 0, 0x5F]);
+            if prot {
+                d.extend([0xEE; 8]);
+            }
+            d
+        };
+        sme::join(&mut radio, &t[0], &[]).await.unwrap();
+        air.borrow_mut().deliver(&eapol(false, 0));
+        let r = with_timeout(Duration::from_millis(500), radio.rx_eapol()).await;
+        assert!(matches!(r, Ok(Ok(_))), "plaintext EAPOL before the keys");
+        radio.set_key(&Key::Pairwise(TK)).await.unwrap();
+        radio.port_open().await.unwrap();
+        // keyed: plaintext EAPOL dropped, encrypted passes
+        air.borrow_mut().deliver(&eapol(false, 0));
+        let r = with_timeout(Duration::from_millis(100), radio.rx_eapol()).await;
+        assert!(r.is_err(), "plaintext EAPOL reached the SME");
+        air.borrow_mut()
+            .deliver_with(&eapol(true, 1), AX_RXD_HW_DEC);
+        let r = with_timeout(Duration::from_millis(500), radio.rx_eapol()).await;
+        assert!(matches!(r, Ok(Ok(_))), "encrypted EAPOL lost");
+
+        radio.rx_ba(0, Some((50, 8))).await.unwrap();
+        {
+            let mut a = air.borrow_mut();
+            for (seq, pn, ip) in [(50, 10, 50u8), (52, 12, 52), (51, 11, 51)] {
+                a.deliver_with(&qos_decrypted(sta, seq, pn, &[ip]), AX_RXD_HW_DEC);
+            }
+            a.deliver_with(&qos_decrypted(sta, 51, 11, &[151]), AX_RXD_HW_DEC);
+            a.deliver_with(&qos_decrypted(sta, 53, 12, &[153]), AX_RXD_HW_DEC);
+            a.deliver_with(&qos_decrypted(sta, 54, 14, &[54]), AX_RXD_HW_DEC);
+        }
+        let mut dev = net.device();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut got = vec![];
+        for _ in 0..300 {
+            if let Some((rx, _)) = dev.receive(&mut cx) {
+                got.push(rx.consume(|b: &mut [u8]| b[14]));
+            }
+            Timer::after_millis(1).await;
+        }
+        got
+    };
+    let r = block_on(select(
+        runtime::serve(
+            &shared,
+            &mut io,
+            &mut files,
+            &mut radio,
+            &mut bin,
+            &mut bout,
+            &mut rx_buf,
+            &net,
+        ),
+        sme_side,
+    ));
+    let Either::Second(got) = r else {
+        panic!("serve ended: {r:?}");
+    };
+    assert_eq!(got, [50, 51, 52, 54]);
 }

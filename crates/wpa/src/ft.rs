@@ -9,11 +9,13 @@
 //! - PMK-R1 = KDF-SHA256-256(PMK-R0, "FT-R1", R1KH-ID ‖ S1KH-ID);
 //!   PMK-R1Name = SHA-256("FT-R1N" ‖ PMK-R0Name ‖ R1KH-ID ‖ S1KH-ID)[..16];
 //! - PTK = KDF-SHA256-384(PMK-R1, "FT-PTK", `SNonce` ‖ `ANonce` ‖ BSSID ‖ STA);
-//! - MIC = AES-128-CMAC(KCK, STA ‖ AP ‖ seq ‖ RSNE ‖ MDE ‖ FTE with MIC 0).
+//! - MIC = AES-128-CMAC(KCK, STA ‖ AP ‖ seq ‖ RSNE ‖ MDE ‖ FTE with MIC 0
+//!   ‖ RIC ‖ RSNXE), RIC and RSNXE when present (`wpa_ft_mic`); the MIC
+//!   Control element count says how many elements are covered.
 
 use sha2::{Digest, Sha256};
 
-use crate::crypto::{Ptk, aes_cmac, aes_unwrap, kdf_sha256};
+use crate::crypto::{Ptk, aes_cmac, aes_unwrap, ct_eq, kdf_sha256};
 use crate::rsn::{Gtk, Igtk};
 
 /// PMK-R0 level of an FT association (kept for transitions in the same
@@ -70,6 +72,12 @@ pub const SUB_R0KH_ID: u8 = 3;
 pub const SUB_IGTK: u8 = 4;
 /// Largest R0KH-ID (§9.4.2.47).
 pub const R0KH_MAX: usize = 48;
+/// RSN Extension element ID.
+pub const RSNXE_ID: u8 = 244;
+/// RIC Data element ID (start of a RIC).
+const RDE_ID: u8 = 57;
+/// MIC Control, first octet: RSNXE Used.
+pub const MIC_CTRL_RSNXE_USED: u8 = 0x01;
 
 fn name(parts: &[&[u8]]) -> [u8; 16] {
     let mut h = Sha256::new();
@@ -176,7 +184,26 @@ pub fn mic(
     mde: &[u8],
     fte: &[u8],
 ) -> Option<[u8; 16]> {
-    let mut m = [0u8; 6 + 6 + 1 + 64 + 5 + 257];
+    mic_with(kck, sta, ap, seq, rsne, mde, fte, &[])
+}
+
+/// [`mic`] also over an RSNXE (empty = none) after the FTE.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the MIC inputs of §13.8.4 in their order"
+)]
+pub fn mic_with(
+    kck: &[u8; 16],
+    sta: [u8; 6],
+    ap: [u8; 6],
+    seq: u8,
+    rsne: &[u8],
+    mde: &[u8],
+    fte: &[u8],
+    ext: &[u8],
+) -> Option<[u8; 16]> {
+    let mut m = [0u8; 6 + 6 + 1 + 64 + 5 + 257 + 18];
     let mut n = 0;
     let fte_len = fte.len();
     if fte_len < 2 + 2 + 16 {
@@ -191,6 +218,7 @@ pub fn mic(
         &fte[..4],
         &[0u8; 16],
         &fte[20..],
+        ext,
     ] {
         m.get_mut(n..n + part.len())?.copy_from_slice(part);
         n += part.len();
@@ -303,21 +331,22 @@ pub fn build_fte(
 }
 
 /// GTK subelement: Key Info (key ID in bits 0–1), Key Length, RSC (8),
-/// wrapped key (`wpa_ft_process_gtk_subelem`).
+/// wrapped key (`wpa_ft_process_gtk_subelem`). Only a CCMP-128 key (16
+/// bytes) is taken.
 #[must_use]
 pub fn unwrap_gtk(kek: &[u8; 16], sub: &[u8]) -> Option<Gtk> {
-    if sub.len() < 11 + 24 || !(sub.len() - 11).is_multiple_of(8) {
+    if sub.len() < 11 + 24 || !(sub.len() - 11).is_multiple_of(8) || sub[2] != 16 {
         return None;
     }
-    let key_len = usize::from(sub[2]);
     let mut buf = [0u8; 40];
     let n = sub.len() - 11 - 8;
     aes_unwrap(kek, &sub[11..], buf.get_mut(..n)?).ok()?;
     let mut key = heapless::Vec::new();
-    key.extend_from_slice(buf.get(..key_len)?).ok()?;
+    key.extend_from_slice(buf.get(..16)?).ok()?;
     Some(Gtk {
         index: sub[0] & 3,
         key,
+        rsc: u64::from_le_bytes(sub.get(3..11)?.try_into().ok()?),
     })
 }
 
@@ -336,6 +365,11 @@ pub fn unwrap_igtk(kek: &[u8; 16], sub: &[u8]) -> Option<Igtk> {
     })
 }
 
+/// First PMKID of an RSNE.
+fn rsne_pmkid(rsne: &[u8]) -> Option<[u8; 16]> {
+    crate::rsn::RsnInfo::parse(rsne)?.pmkids.first().copied()
+}
+
 /// Element `id` (with header) in an element list.
 fn find(mut ies: &[u8], id: u8) -> Option<&[u8]> {
     while ies.len() >= 2 {
@@ -352,8 +386,17 @@ fn find(mut ies: &[u8], id: u8) -> Option<&[u8]> {
 /// Why an FT transition failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FtError {
-    /// Missing or inconsistent RSNE / MDE / FTE.
+    /// Missing or inconsistent RSNE / MDE / FTE (also an unrequested RIC).
     Elements,
+    /// R0KH-ID or R1KH-ID of the FTE not the ones of this transition.
+    KeyHolder,
+    /// PMKID of the RSNE not `PMKR0Name` (authentication) / `PMKR1Name`
+    /// (reassociation).
+    PmkName,
+    /// MIC Control element count not the elements present.
+    ElementCount,
+    /// RSNXE of the reassociation response differs from the beacon's.
+    Rsnxe,
     /// MIC of the reassociation response wrong.
     Mic,
     /// GTK / IGTK could not be unwrapped.
@@ -385,9 +428,19 @@ pub struct Transition {
     snonce: [u8; 32],
     own_rsne: heapless::Vec<u8, 64>,
     mde: [u8; 5],
+    /// Own RSNXE (SAE H2E: in the reassociation request, "RSNXE Used"),
+    /// empty = none.
+    rsnxe: heapless::Vec<u8, 8>,
+    /// The target's RSNXE from its beacon (empty = none), compared with the
+    /// reassociation response; `None` = not checked.
+    ap_rsnxe: Option<heapless::Vec<u8, 16>>,
     /// After the authentication response.
-    ptk: Option<(Ptk, [u8; 32])>,
+    ptk: Option<Pending>,
 }
+
+/// Keys of a transition between the authentication and the reassociation:
+/// PTK, `ANonce`, R1KH-ID, `PMKR1Name`.
+type Pending = (Ptk, [u8; 32], [u8; 6], [u8; 16]);
 
 impl Transition {
     /// `own_rsne` = our FT RSNE (no PMKID), `mde` of the target (same MDID
@@ -408,8 +461,26 @@ impl Transition {
             snonce,
             own_rsne: heapless::Vec::from_slice(own_rsne).unwrap_or_default(),
             mde,
+            rsnxe: heapless::Vec::new(),
+            ap_rsnxe: None,
             ptk: None,
         }
+    }
+
+    /// RSN extension elements: `own` (empty = none; SAE H2E) goes into the
+    /// reassociation request with "RSNXE Used", `ap` is the target's from
+    /// its beacon (empty = none): an RSNXE in the reassociation response
+    /// must be that one; it must be there only when ours was sent. One too
+    /// long to keep fails the response.
+    #[must_use]
+    pub fn with_rsnxe(mut self, own: &[u8], ap: &[u8]) -> Self {
+        self.rsnxe = heapless::Vec::from_slice(own).unwrap_or_default();
+        self.ap_rsnxe = Some(heapless::Vec::from_slice(ap).unwrap_or_else(|_| {
+            let mut bad = heapless::Vec::new();
+            let _ = bad.extend_from_slice(&[0, 0xFF]);
+            bad
+        }));
+        self
     }
 
     /// Elements of the FT authentication request into `out`.
@@ -442,10 +513,17 @@ impl Transition {
         let mde = find(ies, MDE_ID).ok_or(FtError::Elements)?;
         let fte =
             parse_fte(find(ies, FTE_ID).ok_or(FtError::Elements)?).ok_or(FtError::Elements)?;
-        if mde != self.mde || fte.snonce != self.snonce || fte.r0kh != Some(&self.r0.r0kh[..]) {
+        if mde != self.mde || fte.snonce != self.snonce {
             return Err(FtError::Elements);
         }
-        let r1kh = fte.r1kh.ok_or(FtError::Elements)?;
+        if fte.r0kh != Some(&self.r0.r0kh[..]) {
+            return Err(FtError::KeyHolder);
+        }
+        let pmkid = rsne_pmkid(find(ies, 48).ok_or(FtError::Elements)?);
+        if !pmkid.is_some_and(|id| ct_eq(&id, &self.r0.r0_name)) {
+            return Err(FtError::PmkName);
+        }
+        let r1kh = fte.r1kh.ok_or(FtError::KeyHolder)?;
         let (pmk_r1, r1n) = pmk_r1(&self.r0.pmk_r0, &self.r0.r0_name, r1kh, self.sta);
         let (p, _) = ptk(
             &pmk_r1,
@@ -464,8 +542,9 @@ impl Transition {
             n += part.len();
         }
         let fs = n;
+        let used = !self.rsnxe.is_empty();
         let f = build_fte(
-            3,
+            3 + u8::from(used),
             &[0; 16],
             &fte.anonce,
             &self.snonce,
@@ -475,18 +554,27 @@ impl Transition {
         )
         .ok_or(FtError::Buffer)?;
         n += f;
-        let m = mic(
+        let fe = n;
+        if used {
+            out[fs + 2] |= MIC_CTRL_RSNXE_USED;
+            out.get_mut(n..n + self.rsnxe.len())
+                .ok_or(FtError::Buffer)?
+                .copy_from_slice(&self.rsnxe);
+            n += self.rsnxe.len();
+        }
+        let m = mic_with(
             &p.kck,
             self.sta,
             self.target,
             5,
             &rsne,
             &self.mde,
-            &out[fs..n],
+            &out[fs..fe],
+            &self.rsnxe,
         )
         .ok_or(FtError::Buffer)?;
         out[fs + 4..fs + 20].copy_from_slice(&m);
-        self.ptk = Some((p, fte.anonce));
+        self.ptk = Some((p, fte.anonce, r1kh, r1n));
         Ok(n)
     }
 
@@ -496,7 +584,7 @@ impl Transition {
     /// # Errors
     /// [`FtError`].
     pub fn on_reassoc_response(&self, ies: &[u8]) -> Result<FtKeys, FtError> {
-        let (p, anonce) = self.ptk.as_ref().ok_or(FtError::Elements)?;
+        let (p, anonce, r1kh, r1n) = self.ptk.as_ref().ok_or(FtError::Elements)?;
         let rsne = find(ies, 48).ok_or(FtError::Elements)?;
         let mde = find(ies, MDE_ID).ok_or(FtError::Elements)?;
         let fte_e = find(ies, FTE_ID).ok_or(FtError::Elements)?;
@@ -504,8 +592,45 @@ impl Transition {
         if fte.anonce != *anonce || fte.snonce != self.snonce || mde != self.mde {
             return Err(FtError::Elements);
         }
-        let m = mic(&p.kck, self.sta, self.target, 6, rsne, mde, fte_e).ok_or(FtError::Buffer)?;
-        if m != fte.mic {
+        if fte.r0kh != Some(&self.r0.r0kh[..]) || fte.r1kh != Some(*r1kh) {
+            return Err(FtError::KeyHolder);
+        }
+        if !rsne_pmkid(rsne).is_some_and(|id| ct_eq(&id, r1n)) {
+            return Err(FtError::PmkName);
+        }
+        // No resources were requested: a RIC is not ours to cover.
+        if find(ies, RDE_ID).is_some() {
+            return Err(FtError::Elements);
+        }
+        let ext = find(ies, RSNXE_ID);
+        // The AP returns its RSNXE when ours was in the request ("RSNXE
+        // Used"); without ours it may leave it out (hostapd does,
+        // `wpa_supplicant` only wants it back after using its own). One
+        // that is present must be the beacon's (and is under the MIC).
+        if let Some(ap) = &self.ap_rsnxe {
+            let ok = match ext {
+                Some(e) => e == ap.as_slice(),
+                None => self.rsnxe.is_empty() || ap.is_empty(),
+            };
+            if !ok {
+                return Err(FtError::Rsnxe);
+            }
+        }
+        if fte.element_count != 3 + u8::from(ext.is_some()) {
+            return Err(FtError::ElementCount);
+        }
+        let m = mic_with(
+            &p.kck,
+            self.sta,
+            self.target,
+            6,
+            rsne,
+            mde,
+            fte_e,
+            ext.unwrap_or(&[]),
+        )
+        .ok_or(FtError::Buffer)?;
+        if !ct_eq(&m, &fte.mic) {
             return Err(FtError::Mic);
         }
         let gtk = unwrap_gtk(&p.kek, fte.gtk.ok_or(FtError::Keys)?).ok_or(FtError::Keys)?;
@@ -657,6 +782,184 @@ mod tests {
         let at = bad.len() - fte2.len() + 4;
         bad[at] ^= 1;
         assert_eq!(t.on_reassoc_response(&bad), Err(FtError::Mic));
+    }
+
+    /// The target AP of `transition_with_rsnxe`: its reassociation
+    /// response with a given element count, R1KH-ID, PMKID and RSNXE.
+    struct Target {
+        p: Ptk,
+        anonce: [u8; 32],
+        md: [u8; 5],
+        own: heapless::Vec<u8, 64>,
+    }
+
+    impl Target {
+        fn response(&self, count: u8, r1kh: [u8; 6], pmkid: &[u8; 16], rsnxe: &[u8]) -> Vec<u8> {
+            let mut f = [0u8; 160];
+            let m = build_fte(
+                count,
+                &[0; 16],
+                &self.anonce,
+                &[0x11; 32],
+                Some(r1kh),
+                b"r0kh",
+                &mut f,
+            )
+            .unwrap();
+            let mut fte = f[..m].to_vec();
+            let mut gsub = vec![1u8, 0, 16, 9, 0, 0, 0, 0, 0, 0, 0];
+            let mut w = [0u8; 24];
+            aes_wrap(&self.p.kek, &[0x33; 16], &mut w).unwrap();
+            gsub.extend(w);
+            fte.push(SUB_GTK);
+            fte.push(u8::try_from(gsub.len()).unwrap());
+            fte.extend(&gsub);
+            fte[1] = u8::try_from(fte.len() - 2).unwrap();
+            let rsne = crate::rsn::with_pmkid(&self.own, pmkid);
+            let mic = mic_with(&self.p.kck, S0KH, BSSID, 6, &rsne, &self.md, &fte, rsnxe).unwrap();
+            fte[4..20].copy_from_slice(&mic);
+            let mut ies = rsne.to_vec();
+            ies.extend(self.md);
+            ies.extend(&fte);
+            ies.extend(rsnxe);
+            ies
+        }
+    }
+
+    /// F4: FT-SAE with H2E: RSNXE in the reassociation request ("RSNXE
+    /// Used", counted and covered by the MIC); the response is checked for
+    /// R1KH-ID, PMKR1Name, element count, RSNXE against the beacon and the
+    /// MIC over the elements present; GTK RSC taken from the subelement.
+    #[test]
+    fn transition_with_rsnxe() {
+        let pmk = [0x42u8; 32];
+        let own = crate::rsn::build_rsne(crate::rsn::Akm::FtSae, 0xC0);
+        let r0 = R0::derive(&pmk, b"Yard", [0xA1, 0xB2], b"r0kh", S0KH).unwrap();
+        let md = mde([0xA1, 0xB2], 1);
+        let h2e = [RSNXE_ID, 1, 0x20];
+        let mut t =
+            Transition::new(r0.clone(), S0KH, BSSID, &own, md, [0x11; 32]).with_rsnxe(&h2e, &h2e);
+        let anonce = [0x22; 32];
+        let (r1, r1n) = pmk_r1(&r0.pmk_r0, &r0.r0_name, R1KH, S0KH);
+        let (p, _) = ptk(&r1, &r1n, &[0x11; 32], &anonce, S0KH, BSSID);
+        let mut f = [0u8; 160];
+        let m = build_fte(
+            0,
+            &[0; 16],
+            &anonce,
+            &[0x11; 32],
+            Some(R1KH),
+            b"r0kh",
+            &mut f,
+        )
+        .unwrap();
+        let auth = |pmkid: &[u8; 16]| {
+            let mut v = crate::rsn::with_pmkid(&own, pmkid).to_vec();
+            v.extend(md);
+            v.extend(&f[..m]);
+            v
+        };
+        let mut rq = [0u8; 300];
+        // Authentication response naming another PMKR0Name: refused.
+        assert_eq!(
+            t.on_auth_response(&auth(&[0xEE; 16]), &mut rq),
+            Err(FtError::PmkName)
+        );
+        let rn = t.on_auth_response(&auth(&r0.r0_name), &mut rq).unwrap();
+        let rsne1 = find(&rq[..rn], 48).unwrap();
+        let fte1 = find(&rq[..rn], FTE_ID).unwrap();
+        assert_eq!(find(&rq[..rn], RSNXE_ID), Some(&h2e[..]));
+        assert_eq!(
+            (fte1[2], fte1[3]),
+            (MIC_CTRL_RSNXE_USED, 4),
+            "RSNXE Used, four elements"
+        );
+        let want = mic_with(&p.kck, S0KH, BSSID, 5, rsne1, &md, fte1, &h2e).unwrap();
+        assert_eq!(parse_fte(fte1).unwrap().mic, want);
+
+        let target = Target {
+            p,
+            anonce,
+            md,
+            own: own.clone(),
+        };
+        let k = t
+            .on_reassoc_response(&target.response(4, R1KH, &r1n, &h2e))
+            .unwrap();
+        assert_eq!((k.gtk.index, k.gtk.rsc), (1, 9));
+        assert_eq!(
+            t.on_reassoc_response(&target.response(3, R1KH, &r1n, &h2e)),
+            Err(FtError::ElementCount)
+        );
+        assert_eq!(
+            t.on_reassoc_response(&target.response(3, R1KH, &r1n, &[])),
+            Err(FtError::Rsnxe),
+            "RSNXE stripped"
+        );
+        assert_eq!(
+            t.on_reassoc_response(&target.response(4, [9; 6], &r1n, &h2e)),
+            Err(FtError::KeyHolder)
+        );
+        assert_eq!(
+            t.on_reassoc_response(&target.response(4, R1KH, &[0xEE; 16], &h2e)),
+            Err(FtError::PmkName)
+        );
+    }
+
+    /// Without RSNXE of ours in the request (FT-PSK, SAE without H2E) the
+    /// target may leave its RSNXE out of the reassociation response, as
+    /// hostapd does, even when its beacon has one; one that is there must
+    /// still be the beacon's.
+    #[test]
+    fn missing_rsnxe_tolerated_when_ours_was_not_sent() {
+        let pmk = [0x42u8; 32];
+        let own = crate::rsn::build_rsne(crate::rsn::Akm::FtPsk, 0);
+        let r0 = R0::derive(&pmk, b"Yard", [0xA1, 0xB2], b"r0kh", S0KH).unwrap();
+        let md = mde([0xA1, 0xB2], 1);
+        let beacon_rsnxe = [RSNXE_ID, 1, 0x20];
+        let mut t = Transition::new(r0.clone(), S0KH, BSSID, &own, md, [0x11; 32])
+            .with_rsnxe(&[], &beacon_rsnxe);
+        let anonce = [0x22; 32];
+        let (r1, r1n) = pmk_r1(&r0.pmk_r0, &r0.r0_name, R1KH, S0KH);
+        let (p, _) = ptk(&r1, &r1n, &[0x11; 32], &anonce, S0KH, BSSID);
+        let mut f = [0u8; 160];
+        let m = build_fte(
+            0,
+            &[0; 16],
+            &anonce,
+            &[0x11; 32],
+            Some(R1KH),
+            b"r0kh",
+            &mut f,
+        )
+        .unwrap();
+        let mut auth = crate::rsn::with_pmkid(&own, &r0.r0_name).to_vec();
+        auth.extend(md);
+        auth.extend(&f[..m]);
+        let mut rq = [0u8; 300];
+        let rn = t.on_auth_response(&auth, &mut rq).unwrap();
+        assert_eq!(find(&rq[..rn], RSNXE_ID), None, "no RSNXE of ours");
+        let target = Target {
+            p,
+            anonce,
+            md,
+            own: own.clone(),
+        };
+        // hostapd: no RSNXE back, three elements under the MIC.
+        let k = t
+            .on_reassoc_response(&target.response(3, R1KH, &r1n, &[]))
+            .unwrap();
+        assert_eq!(k.gtk.index, 1);
+        // Present: the beacon's, counted and under the MIC.
+        assert!(
+            t.on_reassoc_response(&target.response(4, R1KH, &r1n, &beacon_rsnxe))
+                .is_ok()
+        );
+        // Present but not the beacon's: refused.
+        assert_eq!(
+            t.on_reassoc_response(&target.response(4, R1KH, &r1n, &[RSNXE_ID, 1, 0x00])),
+            Err(FtError::Rsnxe)
+        );
     }
 
     #[test]

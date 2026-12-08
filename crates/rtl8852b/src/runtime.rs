@@ -83,11 +83,11 @@ use longfred_80211::data::{
     Amsdu, ethernet_to_data, ethernet_to_qos_data, parse_data, snap_to_ethernet,
 };
 use longfred_80211::files::FirmwareFiles;
-use longfred_80211::keys::{StaKeys, add_ccmp_header, sta_key, unprotect};
+use longfred_80211::keys::{RxPn, StaKeys, add_ccmp_header, data_tid, open, sta_rx_key, unprotect};
 use longfred_80211::mgmt::{BEACON_INT, BEACON_MAX, DTIM_PERIOD};
 use longfred_80211::net::{NetBridge, TxGate};
 use longfred_80211::phy::{PhyCaps, Width};
-use longfred_80211::rxq::RxReorder;
+use longfred_80211::rxq::{Released, RxReorder};
 use longfred_80211::sme::{
     Bss, ETHERTYPE_EAPOL, EapolFrame, Key, MgmtFrame, Radio as SmeRadio, Received,
 };
@@ -915,7 +915,7 @@ where
                                     .map_err(|e| StartError::Role(role::RoleError::H2c(e)))?;
                                 shared.rq.lock(|q| {
                                     q.borrow_mut().set(tid, start.is_some(), &mut |e| {
-                                        let _ = net.deliver(e);
+                                        deliver_checked(&st.keys, net, e);
                                     });
                                 });
                             }
@@ -1087,7 +1087,7 @@ async fn receive<B: BulkIn, const RX: usize, const TX: usize>(
                     if let Either::First(()) = select(Timer::at(at), rearm.wait()).await {
                         shared.rq.lock(|q| {
                             q.borrow_mut().on_timer(Instant::now(), &mut |e| {
-                                let _ = net.deliver(e);
+                                deliver_checked(&st.keys, net, e);
                             });
                         });
                     }
@@ -1167,25 +1167,16 @@ async fn receive_frames<B: BulkIn, const RX: usize, const TX: usize>(
                     let Some(&fc) = f.first() else { continue };
                     let protected = f.get(1).is_some_and(|b| b & 0x40 != 0);
                     let is_ap = st.ap.borrow().is_some();
+                    // packet number of protected unicast data: replay-checked
+                    // where it leaves Block Ack reordering (per TID)
+                    let mut data_pn: Option<u64> = None;
                     let f = if protected {
                         // `RX_FLAG_DECRYPTED` unless left to software
                         let hw = d.hw_dec && !d.sw_dec;
-                        let n = if is_ap {
-                            // from a client: its pairwise key and counter
-                            let mut aps = st.ap.borrow_mut();
-                            let Some(peer) = aps
-                                .as_mut()
-                                .and_then(|x| x.peer(f.get(10..16).unwrap_or(&[])))
-                            else {
-                                continue;
-                            };
-                            unprotect(f, hw, peer.tk, &mut peer.rx_pn, &mut plain)
-                        } else {
-                            let mut k = st.keys.borrow_mut();
-                            sta_key(f, &mut k, *mac)
-                                .and_then(|(key, last)| unprotect(f, hw, key, last, &mut plain))
+                        let Some((n, pn)) = open_rx(st, f, hw, *mac, &mut plain) else {
+                            continue;
                         };
-                        let Some(n) = n else { continue };
+                        data_pn = pn;
                         &plain[..n]
                     } else {
                         f
@@ -1206,7 +1197,13 @@ async fn receive_frames<B: BulkIn, const RX: usize, const TX: usize>(
                             }
                         }
                         0x08 if is_ap => ap_data_rx(shared, f, protected, *mac, st, net, &mut eth),
-                        0x08 => data_rx(shared, f, protected, *mac, st, net, &mut eth, rearm),
+                        0x08 => {
+                            let rx = DataRx {
+                                protected,
+                                pn: data_pn,
+                            };
+                            data_rx(shared, f, rx, *mac, st, net, &mut eth, rearm);
+                        }
                         _ => {}
                     }
                 }
@@ -1218,14 +1215,62 @@ async fn receive_frames<B: BulkIn, const RX: usize, const TX: usize>(
     }
 }
 
+/// Plaintext of a protected frame into `plain` (`None` = drop): a
+/// client's frame checked against its counter (Soft-AP); the station's
+/// unicast data comes with its packet number, replay-checked later per TID,
+/// everything else is checked here.
+fn open_rx(
+    st: &State,
+    f: &[u8],
+    hw: bool,
+    mac: [u8; 6],
+    plain: &mut [u8],
+) -> Option<(usize, Option<u64>)> {
+    if let Some(a) = st.ap.borrow_mut().as_mut() {
+        let peer = a.peer(f.get(10..16).unwrap_or(&[]))?;
+        return unprotect(f, hw, peer.tk, &mut peer.rx_pn, plain).map(|n| (n, None));
+    }
+    let mut k = st.keys.borrow_mut();
+    let (key, class) = sta_rx_key(f, &k, mac)?;
+    let (n, pn) = open(f, hw, key, plain)?;
+    if let RxPn::Data(_) = class {
+        return Some((n, Some(pn)));
+    }
+    k.accept(class, pn).then_some((n, None))
+}
+
+/// Protection of a received data frame.
+#[derive(Clone, Copy)]
+struct DataRx {
+    /// Arrived encrypted.
+    protected: bool,
+    /// Its CCMP packet number, not yet replay-checked.
+    pn: Option<u64>,
+}
+
+/// A data frame out of the reorder buffer: replay-checked against the
+/// counter of its TID, then to the stack.
+fn deliver_checked<const RX: usize, const TX: usize>(
+    keys: &RefCell<StaKeys>,
+    net: &NetBridge<RX, TX>,
+    r: Released<'_>,
+) {
+    if r.pn
+        .is_none_or(|pn| keys.borrow_mut().accept(RxPn::Data(Some(r.tid)), pn))
+    {
+        let _ = net.deliver(r.eth);
+    }
+}
+
 /// A data frame from the AP (From-DS): EAPOL to the SME, the rest to the
 /// stack once the port is open (`QoS` data of a Block Ack session through
-/// the reorder buffer).
+/// the reorder buffer). The packet number is checked per TID where the
+/// frame leaves for the stack or the SME.
 #[allow(clippy::too_many_arguments, reason = "the receive loop's state")]
 fn data_rx<const RX: usize, const TX: usize>(
     shared: &Shared,
     f: &[u8],
-    protected: bool,
+    rx: DataRx,
     mac: [u8; 6],
     st: &State,
     net: &NetBridge<RX, TX>,
@@ -1244,35 +1289,46 @@ fn data_rx<const RX: usize, const TX: usize>(
         return;
     }
     // With a pairwise key in, unencrypted data is dropped (mac80211
-    // `ieee80211_drop_unencrypted`; EAPOL is the control port).
-    let keyed = st.keys.borrow().tk.is_some();
-    let port = l.is_some_and(|l| l.port) && (protected || !keyed);
+    // `ieee80211_drop_unencrypted`), EAPOL too (`wpa_supplicant` 2.11: no
+    // injected message 1 once the pairwise key is in); during the first
+    // handshake (no key yet) it passes.
+    let clear_ok = rx.protected || st.keys.borrow().tk.is_none();
+    let port = l.is_some_and(|l| l.port) && clear_ok;
     if f.get(4..10) == Some(&mac[..]) {
         st.count(false, f.len());
     }
-    let to_stack = |eth: &[u8], reorder: bool| {
+    let class = RxPn::Data(data_tid(f));
+    let fresh = |pn: Option<u64>| pn.is_none_or(|pn| st.keys.borrow_mut().accept(class, pn));
+    let to_stack = |eth: &[u8], reorder: bool, pn: Option<u64>| {
         if eth[12..14] == ETHERTYPE_EAPOL {
-            if let Ok(e) = EapolFrame::from_slice(eth) {
+            if clear_ok
+                && fresh(pn)
+                && let Ok(e) = EapolFrame::from_slice(eth)
+            {
                 let _ = shared.eapol_rx.try_send(e);
             }
         } else if port && reorder && shared.rq.lock(|q| q.borrow().active(d.tid)) {
             shared.rq.lock(|q| {
-                q.borrow_mut().push(d.tid, d.seq, eth, &mut |e| {
-                    let _ = net.deliver(e);
+                q.borrow_mut().push(d.tid, d.seq, eth, pn, &mut |e| {
+                    deliver_checked(&st.keys, net, e);
                 });
             });
             rearm.signal(());
-        } else if port {
+        } else if port && fresh(pn) {
             let _ = net.deliver(eth);
         }
     };
     if d.amsdu {
+        // the MPDU's packet number checked once for all subframes
+        if !fresh(rx.pn) {
+            return;
+        }
         for sub in Amsdu::new(d.body) {
             if sub.sa != mac
                 && let Some(m) = snap_to_ethernet(&sub.da, &sub.sa, sub.llc, eth)
             {
                 // A-MSDU only outside Block Ack (ADDBA response)
-                to_stack(&eth[..m], false);
+                to_stack(&eth[..m], false, None);
             }
         }
         return;
@@ -1283,7 +1339,7 @@ fn data_rx<const RX: usize, const TX: usize>(
     }
     let qos = f.first().is_some_and(|b| b & 0x80 != 0);
     if let Some(m) = snap_to_ethernet(&d.da, &d.sa, d.body, eth) {
-        to_stack(&eth[..m], qos);
+        to_stack(&eth[..m], qos, rx.pn);
     }
 }
 

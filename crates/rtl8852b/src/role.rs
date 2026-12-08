@@ -1002,7 +1002,7 @@ pub async fn set_key<O: H2cOut>(
     use longfred_80211::sme::Key;
     let (pairwise, index, k) = match *key {
         Key::Pairwise(k) => (true, 0, k),
-        Key::Group { index, key } => (false, index & 3, key),
+        Key::Group { index, key, .. } => (false, index & 3, key),
     };
     let idx = if pairwise {
         PAIRWISE_SEC_CAM

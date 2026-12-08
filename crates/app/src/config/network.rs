@@ -42,6 +42,10 @@ pub const RECONNECT_MAX_MS: u64 = 5_000;
 /// after the connect timeout, so the connection task can still service
 /// WIFI_CTRL (scan / connect) instead of blocking forever.
 pub const WIFI_SETTLE_TIMEOUT_MS: u64 = 3_000;
+/// A Wi-Fi link that lasted this long is rejoined at once when it drops
+/// (no backoff before the first attempt); one that dropped sooner backs off
+/// like a failed attempt (an AP that keeps kicking us gets no tight loop).
+pub const WIFI_LINK_STABLE_MS: u64 = 10_000;
 
 // --- WiFi 6 (bigfred event infrastructure) ---
 /// Enable 802.11ax on 2.4 GHz for OFDMA scheduling with WiFi 6 APs.

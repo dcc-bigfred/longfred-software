@@ -12,6 +12,11 @@ pub const RSNE_WPA2_PSK_CCMP: [u8; 22] = [
 const KDE_GTK: [u8; 4] = [0x00, 0x0F, 0xAC, 0x01];
 /// IGTK KDE: data type 9 (§12.7.2, PMF).
 const KDE_IGTK: [u8; 4] = [0x00, 0x0F, 0xAC, 0x09];
+/// CCMP-128 key length (the only group cipher joined).
+const CCMP_KEY_LEN: usize = 16;
+/// Suites kept per list of [`RsnInfo`]; past it unknown suites give way
+/// to known ones.
+pub const MAX_SUITES: usize = 8;
 
 /// Suite selectors (OUI 00-0F-AC).
 pub mod suite {
@@ -116,9 +121,9 @@ pub struct RsnInfo {
     /// Group data cipher.
     pub group: [u8; 4],
     /// Pairwise ciphers.
-    pub pairwise: heapless::Vec<[u8; 4], 4>,
+    pub pairwise: heapless::Vec<[u8; 4], MAX_SUITES>,
     /// AKM suites.
-    pub akms: heapless::Vec<[u8; 4], 4>,
+    pub akms: heapless::Vec<[u8; 4], MAX_SUITES>,
     /// RSN capabilities.
     pub caps: u16,
     /// PMKIDs (FT: PMK-R0Name / PMK-R1Name), at most one kept.
@@ -155,7 +160,11 @@ impl RsnInfo {
         } else {
             return Some(r);
         }
-        if !read_list(b, &mut p, &mut r.pairwise)? || !read_list(b, &mut p, &mut r.akms)? {
+        let known_cipher = |s: [u8; 4]| s == suite::CCMP;
+        let known_akm = |s: [u8; 4]| Akm::from_suite(s).is_some();
+        if !read_list(b, &mut p, &mut r.pairwise, known_cipher)?
+            || !read_list(b, &mut p, &mut r.akms, known_akm)?
+        {
             return Some(r);
         }
         if let Some(c) = b.get(p..p + 2) {
@@ -196,7 +205,14 @@ impl RsnInfo {
 }
 
 /// Suite count + list at `*p`; `Some(false)` when the field is absent.
-fn read_list(b: &[u8], p: &mut usize, list: &mut heapless::Vec<[u8; 4], 4>) -> Option<bool> {
+/// A list longer than [`MAX_SUITES`] keeps the suites `known` accepts: a
+/// known one replaces an unknown one already kept (never the reverse).
+fn read_list(
+    b: &[u8],
+    p: &mut usize,
+    list: &mut heapless::Vec<[u8; 4], MAX_SUITES>,
+    known: impl Fn([u8; 4]) -> bool,
+) -> Option<bool> {
     let Some(n) = b.get(*p..*p + 2) else {
         return Some(false);
     };
@@ -204,7 +220,12 @@ fn read_list(b: &[u8], p: &mut usize, list: &mut heapless::Vec<[u8; 4], 4>) -> O
     *p += 2;
     for _ in 0..n {
         let s: [u8; 4] = b.get(*p..*p + 4)?.try_into().ok()?;
-        let _ = list.push(s);
+        if list.push(s).is_err()
+            && known(s)
+            && let Some(slot) = list.iter_mut().find(|x| !known(**x))
+        {
+            *slot = s;
+        }
         *p += 4;
     }
     Some(true)
@@ -365,9 +386,15 @@ pub struct Gtk {
     pub index: u8,
     /// Key bytes (16 for CCMP).
     pub key: heapless::Vec<u8, 32>,
+    /// Receive sequence counter: last packet number the AP sent with this
+    /// key (Key RSC of the EAPOL-Key frame, RSC of the FT GTK subelement);
+    /// frames up to it are replays.
+    pub rsc: u64,
 }
 
-/// Walk decrypted key data and return the GTK KDE, if any.
+/// Walk decrypted key data and return the GTK KDE, if any. Only a CCMP-128
+/// key (16 bytes) is taken: the group cipher joined is CCMP. The RSC comes
+/// from the frame, not the KDE (set by the caller).
 #[must_use]
 pub fn find_gtk(key_data: &[u8]) -> Option<Gtk> {
     let mut i = 0;
@@ -380,10 +407,13 @@ pub fn find_gtk(key_data: &[u8]) -> Option<Gtk> {
         }
         let body = key_data.get(i + 2..i + 2 + len)?;
         if id == 0xDD && len >= 6 && body[..4] == KDE_GTK {
+            if len != 6 + CCMP_KEY_LEN {
+                return None;
+            }
             let index = body[4] & 0x03;
             let mut key = heapless::Vec::new();
             key.extend_from_slice(&body[6..]).ok()?;
-            return Some(Gtk { index, key });
+            return Some(Gtk { index, key, rsc: 0 });
         }
         i += 2 + len;
     }
@@ -458,6 +488,82 @@ mod tests {
         assert_eq!(short.group, suite::CCMP);
     }
 
+    /// An AP offering more AKMs than the list holds (W3): the known ones
+    /// survive, whatever their position.
+    #[test]
+    fn long_akm_lists_keep_the_known_suites() {
+        let unknown = |n: u8| [0x00, 0x0F, 0xAC, 0x40 + n];
+        let mut akms: Vec<[u8; 4]> = (0..6).map(unknown).collect();
+        akms.extend([
+            suite::AKM_PSK,
+            suite::AKM_FT_PSK,
+            suite::AKM_PSK_SHA256,
+            suite::AKM_SAE,
+            suite::AKM_FT_SAE,
+        ]);
+        let mut body = vec![1, 0];
+        body.extend(suite::CCMP);
+        body.extend([1, 0]);
+        body.extend(suite::CCMP);
+        body.extend(u16::try_from(akms.len()).unwrap_or(0).to_le_bytes());
+        for a in &akms {
+            body.extend(a);
+        }
+        body.extend(CAP_MFPC.to_le_bytes());
+        let mut e = vec![0x30, u8::try_from(body.len()).unwrap_or(0)];
+        e.extend(body);
+        let r = RsnInfo::parse(&e).unwrap_or_default();
+        assert_eq!(r.akms.len(), MAX_SUITES);
+        for a in [
+            suite::AKM_PSK,
+            suite::AKM_FT_PSK,
+            suite::AKM_PSK_SHA256,
+            suite::AKM_SAE,
+            suite::AKM_FT_SAE,
+        ] {
+            assert!(r.has_akm(a), "{a:02x?} kept");
+        }
+        assert_eq!(r.caps, CAP_MFPC, "fields after the list still parsed");
+        // The five of the review (no unknown ones): FT-SAE is the fifth.
+        let five = [
+            suite::AKM_PSK,
+            suite::AKM_FT_PSK,
+            suite::AKM_PSK_SHA256,
+            suite::AKM_SAE,
+            suite::AKM_FT_SAE,
+        ];
+        let mut body = vec![1, 0];
+        body.extend(suite::CCMP);
+        body.extend([1, 0]);
+        body.extend(suite::CCMP);
+        body.extend(5u16.to_le_bytes());
+        for a in five {
+            body.extend(a);
+        }
+        body.extend(CAP_MFPC.to_le_bytes());
+        let mut e = vec![0x30, u8::try_from(body.len()).unwrap_or(0)];
+        e.extend(body);
+        let r = RsnInfo::parse(&e).unwrap_or_default();
+        assert_eq!(r.akms.as_slice(), &five);
+        assert_eq!(
+            select_sae(&r, true),
+            Some((Akm::FtSae, CAP_MFPC | CAP_MFPR))
+        );
+    }
+
+    #[test]
+    fn gtk_kde_must_carry_a_ccmp_key() {
+        for len in [0usize, 5, 32] {
+            let mut kd: heapless::Vec<u8, 64> = heapless::Vec::new();
+            let _ = kd.extend_from_slice(&[0xDD, u8::try_from(6 + len).unwrap_or(0)]);
+            let _ = kd.extend_from_slice(&KDE_GTK);
+            let _ = kd.extend_from_slice(&[1, 0]);
+            let _ = kd.extend_from_slice(&[0x42; 32][..len]);
+            let _ = pad_key_data(&mut kd);
+            assert_eq!(find_gtk(&kd), None, "key of {len} bytes");
+        }
+    }
+
     #[test]
     fn igtk_kde_roundtrip() {
         let g = Igtk {
@@ -477,7 +583,11 @@ mod tests {
         let _ = kd.extend_from_slice(&RSNE_WPA2_PSK_CCMP);
         let mut key = heapless::Vec::new();
         let _ = key.extend_from_slice(&[9u8; 16]);
-        let gtk = Gtk { index: 1, key };
+        let gtk = Gtk {
+            index: 1,
+            key,
+            rsc: 0,
+        };
         assert!(push_gtk_kde(&mut kd, &gtk).is_some());
         assert!(pad_key_data(&mut kd).is_some());
         assert_eq!(kd.len() % 8, 0);

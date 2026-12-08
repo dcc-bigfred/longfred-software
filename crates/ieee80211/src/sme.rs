@@ -20,6 +20,7 @@ use longfred_wpa::rsn::{self, CAP_MFPC, Igtk, RsnInfo};
 use longfred_wpa::sae::{self, Sae, SaeError};
 
 use crate::phy::{self, ChanDef, PhyCaps, PhyInfo};
+use crate::policy::{self, ROAM_HOME_DWELL, ROAM_SCAN_PORTION};
 use crate::roam::{self, Action, Neighbors, STA_CAPS};
 
 use crate::mgmt::{W, find_ie};
@@ -50,6 +51,11 @@ pub const PASSIVE_DWELL: Duration = Duration::from_millis(110);
 /// `IEEE80211_AUTH_TIMEOUT` 200 ms, 3 tries).
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_millis(200);
 pub const TRIES: u8 = 3;
+/// Wait for the AP's SAE commit: it computes the password element and a
+/// scalar multiplication first (mac80211 gives SAE 2 s per try; less here,
+/// the whole connect has to fit the caller's limit). The confirm is cheap
+/// and keeps [`RESPONSE_TIMEOUT`] (a wrong password gets no confirm).
+pub const SAE_COMMIT_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Link lost after this long without a beacon of the AP.
 pub const BEACON_LOSS: Duration = Duration::from_secs(3);
 /// Time for the Null frame to leave before the radio tunes away (mac80211
@@ -129,6 +135,71 @@ impl Bss {
     pub fn is_open(&self) -> bool {
         self.rsne.is_empty() && self.capability & CAP_PRIVACY == 0
     }
+
+    /// A candidate for credentials with a passphrase (`with_password`) or
+    /// without: a passphrase needs an RSN network (never an open twin with
+    /// the same SSID), no passphrase an open one. For connects, roams and
+    /// BTM targets alike.
+    #[must_use]
+    pub fn security_fits(&self, with_password: bool) -> bool {
+        if with_password {
+            !self.rsne.is_empty()
+        } else {
+            self.is_open()
+        }
+    }
+}
+
+/// Which APs of a scan may be joined with the configured credentials: the
+/// SSID and security that fits the passphrase ([`Bss::security_fits`]).
+/// One rule for connects, roams and BTM targets. WPA2-only and WPA3 APs of
+/// one SSID are equal candidates (a mixed network is normal: an extender
+/// or a band without WPA3; owner's decision on review W5); each is joined
+/// with the best security it offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candidates<'a> {
+    pub ssid: &'a str,
+    pub with_password: bool,
+}
+
+impl Candidates<'_> {
+    /// `b` may be joined.
+    #[must_use]
+    pub fn fits(&self, b: &Bss) -> bool {
+        b.ssid == self.ssid && b.security_fits(self.with_password)
+    }
+
+    /// The strongest fitting BSS of `table` other than `exclude`, at least
+    /// `min_rssi` strong.
+    #[must_use]
+    pub fn best(&self, table: &[Bss], exclude: Option<[u8; 6]>, min_rssi: i8) -> Option<Bss> {
+        table
+            .iter()
+            .filter(|b| self.fits(b) && Some(b.bssid) != exclude && b.rssi >= min_rssi)
+            .max_by_key(|b| b.rssi)
+            .cloned()
+    }
+
+    /// Indices of up to `N` fitting BSSs of `table`, strongest first, to
+    /// try in turn (R2); `blocked` ones (they sent us away, R4) only when
+    /// no other AP of the network fits ([`policy::ranked`]).
+    #[must_use]
+    pub fn ranked<const N: usize>(
+        &self,
+        table: &[Bss],
+        blocked: impl Fn(&[u8; 6]) -> bool,
+    ) -> Vec<usize, N> {
+        policy::ranked(table, |b| self.fits(b), |b| b.rssi, |b| blocked(&b.bssid))
+    }
+
+    /// Channels of the network's fitting APs in `table`, strongest first
+    /// (to learn: [`policy::KnownChannels::learn`]).
+    pub fn channels<'t>(&'t self, table: &'t [Bss]) -> impl Iterator<Item = u8> + 't {
+        let order: Vec<usize, 24> = self.ranked(table, |_| false);
+        order
+            .into_iter()
+            .filter_map(|i| table.get(i).map(|b| b.channel))
+    }
 }
 
 const CAP_ESS: u16 = 1 << 0;
@@ -177,11 +248,16 @@ pub fn parse_bss(f: &[u8], ch: u8, rssi: i8) -> Option<Bss> {
     if let Ok(t) = core::str::from_utf8(ssid) {
         let _ = s.push_str(t);
     }
+    // An RSNE too long to keep stays empty (never a bare header): with the
+    // privacy bit such a BSS is neither open nor joinable.
     let mut rsne = Vec::new();
-    if let Some(r) = find_ie(ies, 48) {
-        let _ = rsne.push(48);
-        let _ = rsne.push(u8::try_from(r.len()).unwrap_or(0));
-        let _ = rsne.extend_from_slice(r);
+    if let Some(r) = find_ie(ies, 48)
+        && (rsne
+            .extend_from_slice(&[48, u8::try_from(r.len()).unwrap_or(0)])
+            .is_err()
+            || rsne.extend_from_slice(r).is_err())
+    {
+        rsne.clear();
     }
     let mde = find_ie(ies, ft::MDE_ID).and_then(|m| {
         let b: [u8; 3] = m.try_into().ok()?;
@@ -419,8 +495,9 @@ pub enum Received {
 pub enum Key {
     /// Pairwise CCMP key of the AP.
     Pairwise([u8; 16]),
-    /// Group CCMP key (index 1–3).
-    Group { index: u8, key: [u8; 16] },
+    /// Group CCMP key (index 1–3) and its RSC (last packet number the AP
+    /// sent with it: frames up to it are replays).
+    Group { index: u8, key: [u8; 16], rsc: u64 },
 }
 
 /// What the SME needs from a `SoftMAC` chip.
@@ -600,9 +677,19 @@ impl<E> From<E> for JoinError<E> {
 async fn wait_for<R: Radio, T>(
     radio: &mut R,
     bssid: &[u8; 6],
+    pick: impl FnMut(StaIn<'_>) -> Option<T>,
+) -> Result<Option<T>, R::Error> {
+    wait_for_in(radio, bssid, RESPONSE_TIMEOUT, pick).await
+}
+
+/// [`wait_for`] for up to `timeout`.
+async fn wait_for_in<R: Radio, T>(
+    radio: &mut R,
+    bssid: &[u8; 6],
+    timeout: Duration,
     mut pick: impl FnMut(StaIn<'_>) -> Option<T>,
 ) -> Result<Option<T>, R::Error> {
-    let end = Instant::now() + RESPONSE_TIMEOUT;
+    let end = Instant::now() + timeout;
     while let Some(left) = end.checked_duration_since(Instant::now()) {
         let Ok(r) = with_timeout(left, radio.rx_mgmt()).await else {
             return Ok(None);
@@ -668,6 +755,144 @@ pub fn sae_pwe(
         ))
     } else {
         sae::pwe_hunting_and_pecking(password, mac, bssid)
+    }
+}
+
+/// PMKSAs kept by [`SaeCache`] (one per AP of the network).
+pub const PMKSA_ENTRIES: usize = 4;
+/// Password elements kept by [`SaeCache`] (one per AP).
+pub const PWE_ENTRIES: usize = 4;
+/// Association status "invalid PMKID": the AP no longer has the PMKSA.
+pub const STATUS_INVALID_PMKID: u16 = 53;
+
+/// A PMKSA of SAE: the PMK and PMKID agreed with one AP.
+#[derive(Clone, Copy)]
+struct Pmksa {
+    bssid: [u8; 6],
+    pmk: [u8; 32],
+    pmkid: [u8; 16],
+}
+
+/// WPA3 state worth keeping between associations with the APs of one
+/// network (review S4), RAM only:
+///
+/// - the PMKSA of each AP (PMK and PMKID of an SAE exchange): the next
+///   association with that AP uses Open System authentication with the
+///   PMKID in the RSNE and goes straight to the 4-way handshake; the AP's
+///   refusal (status 53, or any other) falls back to a full SAE;
+/// - the H2E password-derived point PT (SSID and password only, every AP);
+/// - the password element of each AP (hunting-and-pecking or H2E: password,
+///   own MAC, BSSID).
+///
+/// Bound to the credentials and the own MAC: other ones empty it.
+pub struct SaeCache {
+    /// Hash of SSID and password the entries belong to.
+    creds: u32,
+    mac: [u8; 6],
+    pt: Option<sae::Pt>,
+    pwe: Vec<([u8; 6], bool, sae::Pwe), PWE_ENTRIES>,
+    pmksa: Vec<Pmksa, PMKSA_ENTRIES>,
+}
+
+impl Default for SaeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn creds_hash(ssid: &[u8], password: &[u8]) -> u32 {
+    // FNV-1a over SSID, 0, password: only tells credentials apart.
+    ssid.iter()
+        .chain(&[0u8])
+        .chain(password)
+        .fold(0x811C_9DC5u32, |h, &x| {
+            (h ^ u32::from(x)).wrapping_mul(0x0100_0193)
+        })
+}
+
+impl SaeCache {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            creds: 0,
+            mac: [0; 6],
+            pt: None,
+            pwe: Vec::new(),
+            pmksa: Vec::new(),
+        }
+    }
+
+    /// Forget everything (other credentials).
+    pub fn clear(&mut self) {
+        self.pt = None;
+        self.pwe.clear();
+        self.pmksa.clear();
+    }
+
+    /// Drop what does not belong to `ssid` / `password` / `mac`.
+    fn bind(&mut self, ssid: &[u8], password: &[u8], mac: [u8; 6]) {
+        let creds = creds_hash(ssid, password);
+        if creds != self.creds || mac != self.mac {
+            self.clear();
+            self.creds = creds;
+            self.mac = mac;
+        }
+    }
+
+    /// The password element for SAE with `bssid` ([`sae_pwe`]), from the
+    /// cache when it was computed before (also the PT for H2E).
+    ///
+    /// # Errors
+    /// [`SaeError::NoPwe`].
+    pub fn pwe(
+        &mut self,
+        ssid: &[u8],
+        password: &[u8],
+        mac: &[u8; 6],
+        bssid: &[u8; 6],
+        h2e: bool,
+    ) -> Result<sae::Pwe, SaeError> {
+        self.bind(ssid, password, *mac);
+        if let Some((_, _, p)) = self.pwe.iter().find(|(b, h, _)| b == bssid && *h == h2e) {
+            return Ok(*p);
+        }
+        let pwe = if h2e {
+            let pt = match self.pt {
+                Some(pt) => pt,
+                None => *self.pt.insert(sae::pt(ssid, password, None)),
+            };
+            sae::pwe_from_pt(&pt, mac, bssid)
+        } else {
+            sae::pwe_hunting_and_pecking(password, mac, bssid)?
+        };
+        if self.pwe.is_full() {
+            let _ = self.pwe.remove(0);
+        }
+        let _ = self.pwe.push((*bssid, h2e, pwe));
+        Ok(pwe)
+    }
+
+    fn pmksa(&self, bssid: [u8; 6]) -> Option<Pmksa> {
+        self.pmksa.iter().find(|p| p.bssid == bssid).copied()
+    }
+
+    /// A PMKSA with `bssid` is kept.
+    #[must_use]
+    pub fn has_pmksa(&self, bssid: &[u8; 6]) -> bool {
+        self.pmksa(*bssid).is_some()
+    }
+
+    fn add_pmksa(&mut self, bssid: [u8; 6], pmk: [u8; 32], pmkid: [u8; 16]) {
+        self.forget_pmksa(bssid);
+        if self.pmksa.is_full() {
+            let _ = self.pmksa.remove(0);
+        }
+        let _ = self.pmksa.push(Pmksa { bssid, pmk, pmkid });
+    }
+
+    /// Drop the PMKSA with `bssid` (refused or failed).
+    pub fn forget_pmksa(&mut self, bssid: [u8; 6]) {
+        self.pmksa.retain(|p| p.bssid != bssid);
     }
 }
 
@@ -801,10 +1026,15 @@ async fn sae_auth<R: Radio>(
     password: &[u8],
     h2e: bool,
     random: &mut dyn FnMut() -> [u8; 32],
+    cache: Option<&mut SaeCache>,
 ) -> Result<([u8; 32], [u8; 16]), ConnectError<R::Error>> {
     let mac = radio.mac();
-    let pwe =
-        sae_pwe(bss.ssid.as_bytes(), password, &mac, &bss.bssid, h2e).map_err(ConnectError::Sae)?;
+    let ssid = bss.ssid.as_bytes();
+    let pwe = match cache {
+        Some(c) => c.pwe(ssid, password, &mac, &bss.bssid, h2e),
+        None => sae_pwe(ssid, password, &mac, &bss.bssid, h2e),
+    }
+    .map_err(ConnectError::Sae)?;
     embassy_futures::yield_now().await;
     let mut x = SaeExchange::new(&pwe, h2e, mac, bss.bssid, random).map_err(ConnectError::Sae)?;
     embassy_futures::yield_now().await;
@@ -828,7 +1058,12 @@ async fn sae_auth<R: Radio>(
             .await
             .map_err(ConnectError::Radio)?;
         sent += 1;
-        let step = wait_for(radio, &bss.bssid, |s| match s {
+        let timeout = if confirming {
+            RESPONSE_TIMEOUT
+        } else {
+            SAE_COMMIT_TIMEOUT
+        };
+        let step = wait_for_in(radio, &bss.bssid, timeout, |s| match s {
             StaIn::Auth {
                 alg: sae::ALG_SAE,
                 seq,
@@ -955,8 +1190,33 @@ pub enum LinkLoss<E> {
     /// No beacon for [`BEACON_LOSS`].
     BeaconLoss,
     /// The AP asked to move (802.11v BTM, accepted with the first
-    /// candidate); roam to one of these, best first.
+    /// candidate; or "disassociation imminent" without candidates, then
+    /// empty); roam to one of these, best first. From
+    /// [`supervise_until`] the association is still up.
     Steered(Neighbors),
+    /// PMF: an unprotected deauthentication / disassociation and no answer
+    /// to the SA Query that followed (the AP no longer knows us; reason
+    /// code of the unprotected frame).
+    SaQueryTimeout(u16),
+}
+
+/// SA Query of the station (PMF, `wpa_supplicant` `sme_sa_query`): a
+/// request every [`SA_QUERY_RETRY`] until [`SA_QUERY_TIMEOUT`] without an
+/// answer ends the link; at most one procedure per [`SA_QUERY_INTERVAL`]
+/// (an attacker's unprotected deauthentications cannot flood the AP).
+pub const SA_QUERY_RETRY: Duration = Duration::from_millis(201);
+pub const SA_QUERY_TIMEOUT: Duration = Duration::from_millis(1000);
+pub const SA_QUERY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// SA Query procedure in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SaQuery {
+    id: [u8; 2],
+    /// Reason code of the unprotected frame that started it.
+    reason: u16,
+    started: Instant,
+    /// Next request due.
+    next: Instant,
 }
 
 /// Supervision state of an association (kept across [`supervise`] calls,
@@ -969,6 +1229,13 @@ pub struct LinkState {
     pub rssi: i8,
     /// Neighbor report of the AP (802.11k), best first.
     pub neighbors: Neighbors,
+    /// SA Query in progress (PMF).
+    sa_query: Option<SaQuery>,
+    /// Start of the last SA Query procedure (rate limit).
+    last_sa_query: Option<Instant>,
+    /// Beacon signals since [`LinkState::take_mean`]: sum and count.
+    rssi_sum: i32,
+    rssi_n: u16,
 }
 
 impl LinkState {
@@ -979,7 +1246,27 @@ impl LinkState {
             last_beacon: Instant::now(),
             rssi,
             neighbors: Neighbors::new(),
+            sa_query: None,
+            last_sa_query: None,
+            rssi_sum: 0,
+            rssi_n: 0,
         }
+    }
+
+    /// Mean signal (dBm) of the AP's beacons since the last call (`None`:
+    /// no beacon meanwhile): one sample of the roaming average (F2), less
+    /// noisy than the last beacon alone.
+    pub fn take_mean(&mut self) -> Option<i8> {
+        let n = core::mem::take(&mut self.rssi_n);
+        let sum = core::mem::take(&mut self.rssi_sum);
+        let mean = sum.checked_div(i32::from(n))?;
+        i8::try_from(mean).ok()
+    }
+
+    /// An SA Query is waiting for the AP's answer.
+    #[must_use]
+    pub const fn sa_query_pending(&self) -> bool {
+        self.sa_query.is_some()
     }
 }
 
@@ -1012,6 +1299,14 @@ impl Rsn {
     }
 }
 
+/// 32-byte blocks for SAE ([`Auth::Sae`]) from a `seed` of a healthy
+/// hardware RNG, `HMAC-SHA256(seed, counter)` ([`sae::drbg`]); the seed
+/// must stay secret (not the `SNonce`).
+pub fn sae_random(seed: [u8; 32]) -> impl FnMut() -> [u8; 32] {
+    let mut ctr = 0u32;
+    move || sae::drbg(&seed, &mut ctr)
+}
+
 /// Why [`connect`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectError<E> {
@@ -1025,11 +1320,30 @@ pub enum ConnectError<E> {
     Handshake,
     /// SAE exchange failed (a confirm timeout is [`Self::Handshake`]).
     Sae(SaeError),
+    /// Deauthenticated / disassociated by the AP during the 4-way
+    /// handshake (reason code; a wrong passphrase, mostly).
+    Kicked(u16),
 }
 
 impl<E> From<JoinError<E>> for ConnectError<E> {
     fn from(e: JoinError<E>) -> Self {
         Self::Join(e)
+    }
+}
+
+impl<E> ConnectError<E> {
+    /// The AP itself may be the problem (no answer, refused, security the
+    /// station does not do there): another AP of the network may work
+    /// (R2). Not so for what points at the credentials (4-way or SAE
+    /// confirm failed, a deauthentication during the handshake: the next AP
+    /// would fail the same way and the user must see it) or at the radio.
+    #[must_use]
+    pub const fn other_ap_may_work(&self) -> bool {
+        matches!(
+            self,
+            Self::Join(JoinError::Timeout | JoinError::Auth(_) | JoinError::Assoc(_))
+                | Self::Unsupported
+        )
     }
 }
 
@@ -1045,11 +1359,12 @@ fn eapol_eth(own: [u8; 6], ap: [u8; 6], body: &[u8]) -> Option<EapolFrame> {
     Some(e)
 }
 
-/// Group key of a handshake as a radio key.
+/// Group key of a handshake as a radio key (with its RSC).
 fn group_key(g: &rsn::Gtk) -> Option<Key> {
     Some(Key::Group {
         index: g.index,
         key: g.key.get(..16)?.try_into().ok()?,
+        rsc: g.rsc,
     })
 }
 
@@ -1058,9 +1373,13 @@ pub enum Auth<'a> {
     /// WPA2-PSK / PSK-SHA256 / FT-PSK with this PMK (`None` for open
     /// networks).
     Psk(Option<[u8; 32]>),
-    /// WPA3-SAE / FT-SAE: the password and 32 bytes of a hardware RNG per
-    /// call.
-    Sae(&'a [u8], &'a mut dyn FnMut() -> [u8; 32]),
+    /// WPA3-SAE / FT-SAE: the password, 32 bytes of a hardware RNG per
+    /// call and the station's [`SaeCache`] (`None`: nothing kept).
+    Sae(
+        &'a [u8],
+        &'a mut dyn FnMut() -> [u8; 32],
+        Option<&'a mut SaeCache>,
+    ),
 }
 
 /// Join `bss` and, for an RSN network, run the 4-way handshake with `pmk`
@@ -1091,7 +1410,7 @@ pub async fn connect_sae<R: Radio>(
     random: &mut dyn FnMut() -> [u8; 32],
     snonce: [u8; 32],
 ) -> Result<Rsn, ConnectError<R::Error>> {
-    connect_auth(radio, bss, Auth::Sae(password, random), snonce)
+    connect_auth(radio, bss, Auth::Sae(password, random, None), snonce)
         .await?
         .ok_or(ConnectError::Unsupported)
 }
@@ -1108,7 +1427,9 @@ pub async fn connect_auth<R: Radio>(
     snonce: [u8; 32],
 ) -> Result<Option<Rsn>, ConnectError<R::Error>> {
     if bss.rsne.is_empty() {
-        if bss.capability & CAP_PRIVACY != 0 || matches!(auth, Auth::Sae(..)) {
+        // Open only when asked for open: credentials never go to (or
+        // fall back on) an open BSS.
+        if bss.capability & CAP_PRIVACY != 0 || !matches!(auth, Auth::Psk(None)) {
             return Err(ConnectError::Unsupported);
         }
         let mut extra: Vec<u8, 96> = Vec::new();
@@ -1130,41 +1451,48 @@ pub async fn connect_auth<R: Radio>(
         return Err(ConnectError::Unsupported);
     }
     let own = rsn::build_rsne(akm, caps);
-    let mut extra: Vec<u8, 160> = Vec::new();
-    let _ = extra.extend_from_slice(&own);
-    if let Some(m) = ft_mde {
-        let _ = extra.extend_from_slice(&m);
-    }
     let sae = matches!(auth, Auth::Sae(..));
-    if sae && bss.h2e {
-        let _ = extra.extend_from_slice(&sae::RSNXE_H2E);
-    }
-    sta_extra(radio, bss, &mut extra);
-    let (pmk, ies) = match auth {
+    let own_rsnxe: &[u8] = if sae && bss.h2e { &sae::RSNXE_H2E } else { &[] };
+    let elems = Elems {
+        own: &own,
+        mde: ft_mde,
+        rsnxe: own_rsnxe,
+    };
+    let mut sae_cache: Option<&mut SaeCache> = None;
+    let j = match auth {
         Auth::Psk(pmk) => {
             let pmk = pmk.ok_or(ConnectError::NoPmk)?;
-            (pmk, join_ies(radio, bss, &extra).await?.1)
+            let extra = assoc_elems(radio, bss, &elems, None);
+            Joined {
+                pmk,
+                ies: join_ies(radio, bss, &extra).await?.1,
+                sent_rsne: own.clone(),
+                cached: false,
+                fresh: None,
+            }
         }
-        Auth::Sae(password, random) => {
-            let r: Result<_, ConnectError<R::Error>> = async {
-                radio.join(bss).await.map_err(ConnectError::Radio)?;
-                // Own frame: the P-256 temporaries are not on the stack
-                // during the association below.
-                let (pmk, _) = outlined(sae_auth(radio, bss, password, bss.h2e, random)).await?;
-                Ok((pmk, associate(radio, bss, &extra).await?.1))
-            }
-            .await;
-            if r.is_err() {
-                let _ = radio.leave().await;
-            }
-            r?
+        Auth::Sae(password, random, cache) => {
+            sae_cache = cache;
+            let ft = akm.ft();
+            sae_join(
+                radio,
+                bss,
+                &elems,
+                ft,
+                password,
+                random,
+                sae_cache.as_deref_mut(),
+            )
+            .await?
         }
     };
-    let mut sup = Supplicant::new(pmk, bss.bssid, radio.mac(), &own, snonce);
+    let (pmk, ies) = (j.pmk, j.ies);
+    // Message 2 repeats the RSNE of the request (PMKID under PMKSA caching).
+    let mut sup = Supplicant::new(pmk, bss.bssid, radio.mac(), &j.sent_rsne, snonce);
     sup.expect_ap_rsne(&bss.rsne);
-    if sae && bss.h2e {
-        sup.set_rsnxe(&sae::RSNXE_H2E, &bss.rsnxe);
-    }
+    // Message 3 brings the beacon's RSNXE back, also none for none
+    // (downgrade check, not only with H2E); ours only with SAE H2E.
+    sup.set_rsnxe(own_rsnxe, &bss.rsnxe);
     if let Some(m) = ft_mde {
         let fte = find_elem(&ies, ft::FTE_ID);
         let r = fte.and_then(|fte| {
@@ -1187,7 +1515,121 @@ pub async fn connect_auth<R: Radio>(
     if r.is_err() {
         let _ = disconnect(radio, bss, None).await;
     }
+    if let Some(c) = sae_cache {
+        match (&r, j.fresh) {
+            // A PMKSA that got no handshake is not tried again.
+            (Err(_), _) if j.cached => c.forget_pmksa(bss.bssid),
+            (Ok(_), Some((pmk, pmkid))) => c.add_pmksa(bss.bssid, pmk, pmkid),
+            _ => {}
+        }
+    }
     r.map(Some)
+}
+
+/// Our elements of an association request: RSNE, MDE (FT), RSNXE (SAE
+/// H2E).
+struct Elems<'e> {
+    own: &'e [u8],
+    mde: Option<[u8; 5]>,
+    rsnxe: &'e [u8],
+}
+
+/// Authenticated and associated: PMK, the association response's
+/// elements, the RSNE sent (with the PMKID under PMKSA caching), a cached
+/// PMKSA used, a fresh PMKSA to keep after the handshake.
+struct Joined {
+    pmk: [u8; 32],
+    ies: RespIes,
+    sent_rsne: Vec<u8, 64>,
+    cached: bool,
+    fresh: Option<([u8; 32], [u8; 16])>,
+}
+
+/// Elements after the fixed fields of an association request: RSNE (with
+/// `pmkid` under PMKSA caching), MDE, RSNXE, then [`sta_extra`].
+fn assoc_elems<R: Radio>(
+    radio: &R,
+    bss: &Bss,
+    e: &Elems<'_>,
+    pmkid: Option<&[u8; 16]>,
+) -> Vec<u8, 192> {
+    let mut extra: Vec<u8, 192> = Vec::new();
+    match pmkid {
+        Some(id) => {
+            let _ = extra.extend_from_slice(&rsn::with_pmkid(e.own, id));
+        }
+        None => {
+            let _ = extra.extend_from_slice(e.own);
+        }
+    }
+    if let Some(m) = e.mde {
+        let _ = extra.extend_from_slice(&m);
+    }
+    let _ = extra.extend_from_slice(e.rsnxe);
+    sta_extra(radio, bss, &mut extra);
+    extra
+}
+
+/// WPA3 authentication and association with `bss`: with a PMKSA of the AP
+/// (S4; not with FT) Open System authentication and the PMKID in the RSNE,
+/// no SAE; without one, or when the AP refuses it (status 53, mostly), a
+/// full SAE exchange.
+///
+/// # Errors
+/// [`ConnectError`]; the radio is left on failure.
+async fn sae_join<R: Radio>(
+    radio: &mut R,
+    bss: &Bss,
+    e: &Elems<'_>,
+    ft: bool,
+    password: &[u8],
+    random: &mut dyn FnMut() -> [u8; 32],
+    mut cache: Option<&mut SaeCache>,
+) -> Result<Joined, ConnectError<R::Error>> {
+    let pmksa = cache
+        .as_deref()
+        .filter(|_| !ft)
+        .and_then(|c| c.pmksa(bss.bssid));
+    if let Some(p) = pmksa {
+        let extra = assoc_elems(radio, bss, e, Some(&p.pmkid));
+        match join_ies(radio, bss, &extra).await {
+            Ok((_, ies)) => {
+                return Ok(Joined {
+                    pmk: p.pmk,
+                    ies,
+                    sent_rsne: rsn::with_pmkid(e.own, &p.pmkid),
+                    cached: true,
+                    fresh: None,
+                });
+            }
+            Err(JoinError::Radio(x)) => return Err(ConnectError::Radio(x)),
+            Err(_) => {
+                if let Some(c) = cache.as_deref_mut() {
+                    c.forget_pmksa(bss.bssid);
+                }
+            }
+        }
+    }
+    let extra = assoc_elems(radio, bss, e, None);
+    let r: Result<_, ConnectError<R::Error>> = async {
+        radio.join(bss).await.map_err(ConnectError::Radio)?;
+        // Own frame: the P-256 temporaries are not on the stack during the
+        // association below.
+        let (pmk, pmkid) = outlined(sae_auth(radio, bss, password, bss.h2e, random, cache)).await?;
+        Ok((pmk, pmkid, associate(radio, bss, &extra).await?.1))
+    }
+    .await;
+    if r.is_err() {
+        let _ = radio.leave().await;
+    }
+    let (pmk, pmkid, ies) = r?;
+    Ok(Joined {
+        pmk,
+        ies,
+        sent_rsne: Vec::from_slice(e.own).unwrap_or_default(),
+        cached: false,
+        fresh: (!ft).then_some((pmk, pmkid)),
+    })
 }
 
 /// Element `id` with its header.
@@ -1216,10 +1658,23 @@ async fn handshake<R: Radio>(
         let left = end
             .checked_duration_since(Instant::now())
             .ok_or(ConnectError::Handshake)?;
-        let eth = with_timeout(left, radio.rx_eapol())
+        let got = with_timeout(left, radio.rx())
             .await
             .map_err(|_| ConnectError::Handshake)?
             .map_err(ConnectError::Radio)?;
+        let eth = match got {
+            Received::Eapol(e) => e,
+            // The AP gives up (wrong passphrase): no point in waiting on.
+            Received::Mgmt(f, _) => {
+                if let StaIn::Leave { bssid, reason } = parse_sta(&f)
+                    && bssid == bss.bssid
+                    && f.get(4..10) == Some(&mac[..])
+                {
+                    return Err(ConnectError::Kicked(reason));
+                }
+                continue;
+            }
+        };
         if eth.get(6..12) != Some(&bss.bssid[..]) || eth.get(12..14) != Some(&ETHERTYPE_EAPOL[..]) {
             continue;
         }
@@ -1261,119 +1716,233 @@ fn ipn_of(i: &Igtk) -> u64 {
 /// Supervise an association until it ends: beacons of the AP update
 /// `link`; deauthentication / disassociation (protected or BIP-verified
 /// under PMF, otherwise any from the AP) or beacon loss end it (the radio
-/// is then left). Group rekeys and SA Query are answered. Cancel-safe:
-/// dropping the future keeps `link` and `rsn`.
+/// is then left). Group and PTK rekeys and SA Query are answered; under PMF
+/// an unprotected deauthentication / disassociation from the AP starts an
+/// SA Query of our own (no answer ends the link). Cancel-safe between
+/// frames: dropping the future keeps `link` and `rsn` (prefer
+/// [`supervise_until`], which never cuts a reaction short).
 pub async fn supervise<R: Radio>(
     radio: &mut R,
     bss: &Bss,
     link: &mut LinkState,
     mut rsn: Option<&mut Rsn>,
 ) -> LinkLoss<R::Error> {
+    loop {
+        let never = core::future::pending::<()>();
+        if let Some(l) = supervise_until(radio, bss, link, rsn.as_deref_mut(), never).await {
+            if matches!(l, LinkLoss::Steered(_)) {
+                // Nobody here roams: the association ends.
+                let _ = radio.leave().await;
+            }
+            return l;
+        }
+    }
+}
+
+/// [`supervise`] until `stop` resolves: `None` then, the association kept.
+/// `stop` only races the wait for the next frame; a frame being handled
+/// (rekey, SA Query, ADDBA, BTM response: frames out and keys in over USB)
+/// is always handled to the end, as the AIC8800 station does.
+///
+/// [`LinkLoss::Steered`] keeps the association too (the radio is not
+/// left): the caller scans for the target while still on the AP (F7) and
+/// stays when it finds none.
+pub async fn supervise_until<R: Radio>(
+    radio: &mut R,
+    bss: &Bss,
+    link: &mut LinkState,
+    mut rsn: Option<&mut Rsn>,
+    stop: impl core::future::Future<Output = ()>,
+) -> Option<LinkLoss<R::Error>> {
+    let mut stop = core::pin::pin!(stop);
     let mac = radio.mac();
     let pmf = rsn.as_ref().is_some_and(|r| r.pmf);
     let r = loop {
-        let left = (link.last_beacon + BEACON_LOSS).checked_duration_since(Instant::now());
-        let Some(left) = left else {
+        let now = Instant::now();
+        let beacon_end = link.last_beacon + BEACON_LOSS;
+        if now >= beacon_end {
             break LinkLoss::BeaconLoss;
-        };
-        let got = with_timeout(left, async {
+        }
+        let mut wake = beacon_end;
+        if let Some(q) = link.sa_query.as_mut() {
+            if now >= q.started + SA_QUERY_TIMEOUT {
+                break LinkLoss::SaQueryTimeout(q.reason);
+            }
+            if now >= q.next {
+                q.next = now + SA_QUERY_RETRY;
+                let mut b = [0u8; 28];
+                let n = sa_query_frame(mac, bss.bssid, 0, q.id, &mut b);
+                if let Err(e) = radio.tx_mgmt_protected(&b[..n]).await {
+                    break LinkLoss::Radio(e);
+                }
+            }
+            wake = wake.min(q.next).min(q.started + SA_QUERY_TIMEOUT);
+        }
+        let left = wake.saturating_duration_since(Instant::now());
+        let rx = with_timeout(left, async {
             if rsn.is_some() {
                 radio.rx().await
             } else {
                 radio.rx_mgmt().await.map(|(f, s)| Received::Mgmt(f, s))
             }
-        })
-        .await;
+        });
+        let got = match embassy_futures::select::select(rx, &mut stop).await {
+            embassy_futures::select::Either::First(g) => g,
+            embassy_futures::select::Either::Second(()) => return None,
+        };
         let got = match got {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => break LinkLoss::Radio(e),
-            Err(_) => break LinkLoss::BeaconLoss,
+            // A deadline: beacon loss or the SA Query, checked above.
+            Err(_) => continue,
         };
-        match got {
-            Received::Mgmt(f, sig) => match mgmt_event(&f, bss, mac, pmf, rsn.as_deref_mut()) {
-                Event::Beacon => {
-                    link.last_beacon = Instant::now();
-                    link.rssi = sig;
-                }
-                Event::Leave(reason) => break LinkLoss::Kicked(reason),
-                Event::SaQuery(id) => {
-                    let mut b = [0u8; 28];
-                    let n = sa_query_response(mac, bss.bssid, id, &mut b);
-                    if let Err(e) = radio.tx_mgmt_protected(&b[..n]).await {
-                        break LinkLoss::Radio(e);
-                    }
-                }
-                Event::Neighbors(n) => link.neighbors = n,
-                Event::AddBa {
-                    token,
-                    tid,
-                    ssn,
-                    timeout,
-                } => {
-                    // Accept: immediate policy, no A-MSDU in A-MPDU, buffer
-                    // as the radio reorders it.
-                    let mut b = [0u8; 40];
-                    let n = addba_response(mac, bss.bssid, token, tid, timeout, &mut b);
-                    let r = async {
-                        radio.rx_ba(tid, Some((ssn, BA_BUFFER))).await?;
-                        if pmf {
-                            radio.tx_mgmt_protected(&b[..n]).await
-                        } else {
-                            radio.tx_mgmt(&b[..n]).await
-                        }
-                    }
-                    .await;
-                    if let Err(e) = r {
-                        break LinkLoss::Radio(e);
-                    }
-                }
-                Event::DelBa(tid) => {
-                    if let Err(e) = radio.rx_ba(tid, None).await {
-                        break LinkLoss::Radio(e);
-                    }
-                }
-                Event::Btm {
-                    token,
-                    imminent,
-                    candidates,
-                } => {
-                    // Accept with the best candidate (or reject without one);
-                    // the caller roams.
-                    let target = candidates.first().map(|c| c.bssid);
-                    let mut b = [0u8; 40];
-                    if let Some(n) = roam::btm_response(mac, bss.bssid, token, target, &mut b) {
-                        let r = if pmf {
-                            radio.tx_mgmt_protected(&b[..n]).await
-                        } else {
-                            radio.tx_mgmt(&b[..n]).await
-                        };
-                        if let Err(e) = r {
-                            break LinkLoss::Radio(e);
-                        }
-                    }
-                    if target.is_some() || imminent {
-                        break LinkLoss::Steered(candidates);
-                    }
-                }
-                Event::None => {}
-            },
-            Received::Eapol(eth) => {
-                if let Some(r) = rsn.as_deref_mut()
-                    && let Err(e) = rekey(radio, bss, &mac, r, &eth).await
-                {
-                    break LinkLoss::Radio(e);
-                }
+        // From here the frame is handled to the end (no `stop`).
+        let reaction = match got {
+            Received::Mgmt(f, sig) => {
+                let ev = mgmt_event(&f, bss, mac, pmf, rsn.as_deref_mut());
+                react(radio, bss, mac, pmf, link, ev, sig).await
             }
+            Received::Eapol(eth) => match rsn.as_deref_mut() {
+                Some(r) => rekey(radio, bss, &mac, r, &eth)
+                    .await
+                    .err()
+                    .map(LinkLoss::Radio),
+                None => None,
+            },
+        };
+        if let Some(l) = reaction {
+            break l;
         }
     };
-    let _ = radio.leave().await;
-    r
+    if !matches!(r, LinkLoss::Steered(_)) {
+        let _ = radio.leave().await;
+    }
+    Some(r)
+}
+
+/// The answer to one management frame of the AP; `Some` ends the link.
+#[allow(clippy::too_many_lines, reason = "one dispatcher over the event kinds")]
+async fn react<R: Radio>(
+    radio: &mut R,
+    bss: &Bss,
+    mac: [u8; 6],
+    pmf: bool,
+    link: &mut LinkState,
+    ev: Event,
+    sig: i8,
+) -> Option<LinkLoss<R::Error>> {
+    match ev {
+        Event::Beacon => {
+            link.last_beacon = Instant::now();
+            link.rssi = sig;
+            if link.rssi_n < u16::MAX {
+                link.rssi_n += 1;
+                link.rssi_sum += i32::from(sig);
+            }
+        }
+        Event::Leave(reason) => return Some(LinkLoss::Kicked(reason)),
+        Event::UnprotectedLeave(reason) => {
+            let now = Instant::now();
+            let recent = link
+                .last_sa_query
+                .is_some_and(|t| now.saturating_duration_since(t) < SA_QUERY_INTERVAL);
+            if link.sa_query.is_none() && !recent {
+                // The first request goes out at the top of the loop.
+                link.last_sa_query = Some(now);
+                link.sa_query = Some(SaQuery {
+                    id: sa_query_id(),
+                    reason,
+                    started: now,
+                    next: now,
+                });
+            }
+        }
+        Event::SaQueryResponse(id) => {
+            if link.sa_query.is_some_and(|q| q.id == id) {
+                link.sa_query = None;
+            }
+        }
+        Event::SaQuery(id) => {
+            let mut b = [0u8; 28];
+            let n = sa_query_frame(mac, bss.bssid, 1, id, &mut b);
+            if let Err(e) = radio.tx_mgmt_protected(&b[..n]).await {
+                return Some(LinkLoss::Radio(e));
+            }
+        }
+        Event::Neighbors(n) => link.neighbors = n,
+        Event::AddBa {
+            token,
+            tid,
+            ssn,
+            timeout,
+        } => {
+            // Accept: immediate policy, no A-MSDU in A-MPDU, buffer as the
+            // radio reorders it.
+            let mut b = [0u8; 40];
+            let n = addba_response(mac, bss.bssid, token, tid, timeout, &mut b);
+            let r = async {
+                radio.rx_ba(tid, Some((ssn, BA_BUFFER))).await?;
+                if pmf {
+                    radio.tx_mgmt_protected(&b[..n]).await
+                } else {
+                    radio.tx_mgmt(&b[..n]).await
+                }
+            }
+            .await;
+            if let Err(e) = r {
+                return Some(LinkLoss::Radio(e));
+            }
+        }
+        Event::DelBa(tid) => {
+            if let Err(e) = radio.rx_ba(tid, None).await {
+                return Some(LinkLoss::Radio(e));
+            }
+        }
+        Event::Btm {
+            token,
+            imminent,
+            candidates,
+        } => {
+            // Accept with the best candidate (or reject without one); the
+            // caller roams.
+            let target = candidates.first().map(|c| c.bssid);
+            let mut b = [0u8; 40];
+            if let Some(n) = roam::btm_response(mac, bss.bssid, token, target, &mut b) {
+                let r = if pmf {
+                    radio.tx_mgmt_protected(&b[..n]).await
+                } else {
+                    radio.tx_mgmt(&b[..n]).await
+                };
+                if let Err(e) = r {
+                    return Some(LinkLoss::Radio(e));
+                }
+            }
+            if target.is_some() || imminent {
+                return Some(LinkLoss::Steered(candidates));
+            }
+        }
+        Event::None => {}
+    }
+    None
+}
+
+/// Transaction identifier of an SA Query of ours (unique per procedure;
+/// the answer is protected, so it need not be secret).
+fn sa_query_id() -> [u8; 2] {
+    let t = Instant::now().as_ticks();
+    let id = u16::try_from(t & 0xFFFF).unwrap_or(0) ^ u16::try_from(t >> 16 & 0xFFFF).unwrap_or(0);
+    id.to_le_bytes()
 }
 
 enum Event {
     Beacon,
     Leave(u16),
+    /// PMF: deauthentication / disassociation from the AP without
+    /// protection (forged, or the AP lost our keys).
+    UnprotectedLeave(u16),
     SaQuery([u8; 2]),
+    /// Answer to our SA Query (protected).
+    SaQueryResponse([u8; 2]),
     Neighbors(Neighbors),
     /// ADDBA request: dialog token, TID, starting sequence, timeout.
     AddBa {
@@ -1420,18 +1989,22 @@ fn mgmt_event(f: &[u8], bss: &Bss, mac: [u8; 6], pmf: bool, rsn: Option<&mut Rsn
                 r.ipn = ipn;
                 return Event::Leave(reason);
             }
-            Event::None
+            // Does the AP still know us? (`wpa_supplicant`
+            // `sme_event_unprot_disconnect`)
+            Event::UnprotectedLeave(reason)
         }
-        // SA Query request (category 8, action 0), protected, from the AP.
+        // SA Query request / response (category 8, action 0 / 1),
+        // protected, from the AP.
         _ if f.first() == Some(&0xD0)
             && protected
             && to_us
             && f.get(16..22) == Some(&bss.bssid[..])
-            && f.get(24..26) == Some(&[8, 0][..]) =>
+            && f.get(24) == Some(&8) =>
         {
-            match f.get(26..28) {
-                Some(id) => Event::SaQuery([id[0], id[1]]),
-                None => Event::None,
+            match (f.get(25), f.get(26..28)) {
+                (Some(0), Some(id)) => Event::SaQuery([id[0], id[1]]),
+                (Some(1), Some(id)) => Event::SaQueryResponse([id[0], id[1]]),
+                _ => Event::None,
             }
         }
         // Block Ack (robust: protected under PMF).
@@ -1501,11 +2074,18 @@ fn addba_response(
     w.n
 }
 
-/// SA Query response (unprotected form; the radio protects it).
-fn sa_query_response(sa: [u8; 6], bssid: [u8; 6], id: [u8; 2], out: &mut [u8; 28]) -> usize {
+/// SA Query request (`action` 0) or response (1), unprotected form (the
+/// radio protects it).
+fn sa_query_frame(
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    action: u8,
+    id: [u8; 2],
+    out: &mut [u8; 28],
+) -> usize {
     let mut w = W { out, n: 0 };
     let _ = w.header(0xD0, bssid, sa, bssid);
-    let _ = w.put(&[8, 1, id[0], id[1]]);
+    let _ = w.put(&[8, action, id[0], id[1]]);
     w.n
 }
 
@@ -1524,17 +2104,28 @@ async fn rekey<R: Radio>(
     let Ok(ev) = r.sup.on_eapol(eth.get(14..).unwrap_or(&[]), &mut reply) else {
         return Ok(());
     };
+    // Message 4 / group message 2 under the keys in use, then the new
+    // ones.
     if let Some(out) = eapol_eth(*mac, bss.bssid, &reply) {
         radio.tx_eapol(&out, true).await?;
     }
-    if let SuppEvent::GroupRekey { gtk, igtk } = ev {
-        if let Some(g) = group_key(&gtk) {
-            radio.set_key(&g).await?;
+    let (gtk, igtk) = match ev {
+        // PTK rekey by the AP: its new TK (counters from zero), GTK, IGTK.
+        SuppEvent::Completed { tk, gtk, igtk } => {
+            radio.set_key(&Key::Pairwise(tk)).await?;
+            (gtk, igtk)
         }
-        if let Some(i) = igtk {
-            r.ipn = ipn_of(&i);
-            r.igtk = Some(i);
-        }
+        SuppEvent::GroupRekey { gtk, igtk } => (gtk, igtk),
+        SuppEvent::Reply => return Ok(()),
+    };
+    if let Some(g) = group_key(&gtk) {
+        radio.set_key(&g).await?;
+    }
+    if let Some(i) = igtk
+        && r.igtk.as_ref().is_none_or(|old| old.key != i.key)
+    {
+        r.ipn = ipn_of(&i);
+        r.igtk = Some(i);
     }
     Ok(())
 }
@@ -1608,6 +2199,47 @@ pub async fn return_to<R: Radio>(
     Ok(())
 }
 
+/// Roaming scan while associated with `bss` (review F3): `channels` in
+/// portions of [`ROAM_SCAN_PORTION`] away from the AP ([`scan_away`]), each
+/// followed by [`return_to`] and [`ROAM_HOME_DWELL`] of [`supervise_until`]
+/// on its channel, so the absence stays short and the AP's buffered frames,
+/// beacons, rekeys or a deauthentication are served in between. Ends on the
+/// AP's channel, awake.
+///
+/// # Errors
+/// The loss that ended the association meanwhile (the radio was left, but
+/// [`LinkLoss::Steered`] keeps it, as from [`supervise_until`]).
+pub async fn roam_scan<R: Radio>(
+    radio: &mut R,
+    bss: &Bss,
+    link: &mut LinkState,
+    mut rsn: Option<&mut Rsn>,
+    channels: &[u8],
+    ssid: &[u8],
+    out: &mut ScanTable,
+) -> Result<(), LinkLoss<R::Error>> {
+    let mut portions = channels.chunks(ROAM_SCAN_PORTION).peekable();
+    while let Some(p) = portions.next() {
+        let r = match outlined(scan_away(radio, bss, p, ssid, out)).await {
+            Ok(()) => return_to(radio, bss, link).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = r {
+            let _ = radio.leave().await;
+            return Err(LinkLoss::Radio(e));
+        }
+        if portions.peek().is_some() {
+            let home = Timer::after(ROAM_HOME_DWELL);
+            if let Some(l) =
+                outlined(supervise_until(radio, bss, link, rsn.as_deref_mut(), home)).await
+            {
+                return Err(l);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Why an FT transition failed (the caller falls back to a full connect).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoamError<E> {
@@ -1659,7 +2291,15 @@ async fn ft_roam_inner<R: Radio>(
         .filter(|_| to.ft_mdid() == Some(r0.mdid))
         .ok_or(RoamError::NotFt)?;
     let mac = radio.mac();
-    let mut t = ft::Transition::new(r0, mac, to.bssid, &rsn.own_rsne, mde, snonce);
+    // FT-SAE with H2E: our RSNXE in the reassociation request ("RSNXE
+    // Used"); the target's must come back unchanged in the response.
+    let own_rsnxe: &[u8] = if rsn.sae() && to.h2e {
+        &sae::RSNXE_H2E
+    } else {
+        &[]
+    };
+    let mut t = ft::Transition::new(r0, mac, to.bssid, &rsn.own_rsne, mde, snonce)
+        .with_rsnxe(own_rsnxe, &to.rsnxe);
     // Leave the current AP (no deauthentication: FT keeps the domain keys).
     radio.leave().await?;
     radio.join(to).await?;

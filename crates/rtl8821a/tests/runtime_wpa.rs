@@ -106,7 +106,8 @@ impl Air {
                 r.extend([0, 0, 2, 0, 0, 0]);
                 self.deliver(&r);
             }
-            0x00 => {
+            // Association request (not the zeroed reserved-page download).
+            0x00 if f[4..10] == AP => {
                 let mut r = hdr(0x10, STA);
                 r.extend([0x11, 0, 0, 0, 0x03, 0xC0]);
                 self.deliver(&r);
@@ -118,7 +119,11 @@ impl Air {
                     AP,
                     STA,
                     &Self::rsne(),
-                    Gtk { index: 1, key: gk },
+                    Gtk {
+                        index: 1,
+                        key: gk,
+                        rsc: 0,
+                    },
                     [0x44; 32],
                 );
                 let mut m1 = Frame::new();
@@ -300,4 +305,98 @@ fn wpa2_keys_ccmp_and_port() {
         .unwrap();
     assert_eq!(&d[64..72], &ccmp::ccmp_header(1, 0));
     assert_eq!((d[6] >> 6) & 3, 3);
+}
+
+/// QoS data (TID 0) from the AP as the hardware delivers it after
+/// decryption: header, CCMP header with `pn`, plaintext, MIC.
+fn qos_decrypted(seq: u16, pn: u64, payload: &[u8]) -> Vec<u8> {
+    let mut d = vec![0x88, 0x42, 0, 0];
+    d.extend(STA);
+    d.extend(AP);
+    d.extend(PEER);
+    d.extend((seq << 4).to_le_bytes());
+    d.extend([0, 0]);
+    d.extend(ccmp::ccmp_header(pn, 0));
+    d.extend([0xAA, 0xAA, 3, 0, 0, 0, 0x08, 0x00]);
+    d.extend(payload);
+    d.extend([0xEE; 8]);
+    d
+}
+
+/// W2: once the pairwise key is in, a plaintext EAPOL frame (an injected
+/// message 1) does not reach the SME; an encrypted one does. W4: with a
+/// Block Ack session, a subframe retransmitted after later ones (lower PN)
+/// is delivered in order; a replay is not.
+#[test]
+fn keyed_eapol_must_be_encrypted_and_ba_replay_check_after_reordering() {
+    use embassy_time::{Duration, with_timeout};
+    use longfred_80211::sme::Radio;
+    let air = RefCell::new(Air::default());
+    let shared = Shared::new();
+    let net: NetBridge<8, 4> = NetBridge::new();
+    let mut sim = Sim::new();
+    let (mut bin, mut bout) = (In(&air), Out(&air));
+    let sme_side = async {
+        let mut radio = loop {
+            if let Some(r) = shared.radio() {
+                break r;
+            }
+            Timer::after_millis(1).await;
+        };
+        let mut t = ScanTable::new();
+        sme::scan(&mut radio, &[6], b"", &mut t).await.unwrap();
+        let pmk = pmk_from_passphrase(PASS, b"Yard");
+        assert!(
+            sme::connect(&mut radio, &t[0], Some(pmk), [0x11; 32])
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // Plaintext EAPOL-Key frame from the AP's address: dropped.
+        let forged = air.borrow_mut().data(AP, [0x88, 0x8E], &[2, 3, 0, 0x5F]);
+        air.borrow_mut().deliver(&forged);
+        let r = with_timeout(Duration::from_millis(100), radio.rx_eapol()).await;
+        assert!(r.is_err(), "plaintext EAPOL reached the SME");
+        // Encrypted (hardware-decrypted) EAPOL: passes.
+        let mut e = air.borrow_mut().data(AP, [0x88, 0x8E], &[2, 3, 0, 0x5F]);
+        e[1] |= 0x40;
+        let mut f = e[..24].to_vec();
+        f.extend(ccmp::ccmp_header(1, 0));
+        f.extend(&e[24..]);
+        f.extend([0xEE; 8]);
+        air.borrow_mut().deliver_with(&f, 4 << 20);
+        let r = with_timeout(Duration::from_millis(500), radio.rx_eapol()).await;
+        assert!(matches!(r, Ok(Ok(_))), "encrypted EAPOL lost");
+
+        radio.rx_ba(0, Some((50, 8))).await.unwrap();
+        {
+            let mut a = air.borrow_mut();
+            for (seq, pn, ip) in [(50, 10, 50u8), (52, 12, 52), (51, 11, 51)] {
+                a.deliver_with(&qos_decrypted(seq, pn, &[ip]), 4 << 20);
+            }
+            // Replays: delivered frame again (old sequence number) and an
+            // in-window sequence number with a used PN.
+            a.deliver_with(&qos_decrypted(51, 11, &[151]), 4 << 20);
+            a.deliver_with(&qos_decrypted(53, 12, &[153]), 4 << 20);
+            a.deliver_with(&qos_decrypted(54, 14, &[54]), 4 << 20);
+        }
+        let mut dev = net.device();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut got = vec![];
+        for _ in 0..300 {
+            if let Some((rx, _)) = dev.receive(&mut cx) {
+                got.push(rx.consume(|b: &mut [u8]| b[14]));
+            }
+            Timer::after_millis(1).await;
+        }
+        got
+    };
+    let r = block_on(select(
+        runtime::serve(&shared, &mut sim, &mut bin, &mut bout, &net, up()),
+        sme_side,
+    ));
+    let Either::Second(got) = r else {
+        panic!("serve ended")
+    };
+    assert_eq!(got, [50, 51, 52, 54]);
 }

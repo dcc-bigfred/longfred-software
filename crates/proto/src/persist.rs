@@ -35,11 +35,14 @@ const TAG_EXT_FIRST: u8 = 12;
 const TAG_AP_PSK: u8 = 12;
 const TAG_PMK_CACHE: u8 = 13;
 const TAG_DISPLAY: u8 = 14;
+const TAG_NET_CHANNELS: u8 = 15;
 
 /// Soft-AP WPA2 passphrase length (8 chars `[a-z0-9]`, generated on first boot).
 pub const AP_PSK_LEN: usize = 8;
 /// WPA PMK length (PBKDF2-SHA1 output).
 pub const PMK_LEN: usize = 32;
+/// Channels remembered for one network ([`NetChannels`]).
+pub const MAX_NET_CHANNELS: usize = 8;
 
 /// UI language (stored in NVS).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -218,6 +221,22 @@ pub fn pmk_cache_key(ssid: &str, passphrase: &str) -> u32 {
     !crc
 }
 
+/// Channels on which the last joined network was seen (a mesh of several
+/// APs: one SSID, several channels), so the next connect scans those first.
+///
+/// `key` is [`net_channels_key`] of the SSID; another SSID ignores the list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NetChannels {
+    pub key: u32,
+    pub channels: heapless::Vec<u8, MAX_NET_CHANNELS>,
+}
+
+/// Key of [`NetChannels`]: CRC32 of the SSID.
+#[must_use]
+pub fn net_channels_key(ssid: &str) -> u32 {
+    crc32(ssid.as_bytes())
+}
+
 /// Display options stored in NVS (`TAG_DISPLAY`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct DisplaySettings {
@@ -354,6 +373,8 @@ pub struct PersistRecord {
     pub pmk_cache: Option<PmkCacheEntry>,
     /// Display options (v6).
     pub display: DisplaySettings,
+    /// Channels of the last joined network (v6 extension tag).
+    pub net_channels: Option<NetChannels>,
 }
 
 impl Default for PersistRecord {
@@ -376,6 +397,7 @@ impl Default for PersistRecord {
             ap_psk: heapless::String::new(),
             pmk_cache: None,
             display: DisplaySettings::default(),
+            net_channels: None,
         }
     }
 }
@@ -532,6 +554,12 @@ impl PersistRecord {
         if self.display != DisplaySettings::default() {
             let flags = u8::from(self.display.rotate_180);
             off = write_ext(buf, off, TAG_DISPLAY, &[flags])?;
+        }
+        if let Some(n) = &self.net_channels {
+            let mut payload = [0u8; 4 + MAX_NET_CHANNELS];
+            payload[..4].copy_from_slice(&n.key.to_le_bytes());
+            payload[4..4 + n.channels.len()].copy_from_slice(&n.channels);
+            off = write_ext(buf, off, TAG_NET_CHANNELS, &payload[..4 + n.channels.len()])?;
         }
 
         let crc = crc32(&buf[0..off]);
@@ -753,6 +781,16 @@ impl PersistRecord {
             TAG_DISPLAY => {
                 if let Some(&flags) = payload.first() {
                     self.display.rotate_180 = flags & 1 != 0;
+                }
+            }
+            TAG_NET_CHANNELS => {
+                if let (Some(k), Some(ch)) = (payload.get(..4), payload.get(4..))
+                    && let Ok(channels) = heapless::Vec::from_slice(ch)
+                    && !channels.is_empty()
+                    && !channels.contains(&0)
+                {
+                    let key = u32::from_le_bytes([k[0], k[1], k[2], k[3]]);
+                    self.net_channels = Some(NetChannels { key, channels });
                 }
             }
             _ => {}
@@ -1329,6 +1367,48 @@ mod tests {
         let decoded = PersistRecord::decode(&bytes).unwrap();
         assert!(decoded.ap_psk.is_empty());
         assert!(decoded.pmk_cache.is_none());
+    }
+
+    /// S1: the channel list of the network round-trips next to the PMK
+    /// cache; a record written before it (no tag) still loads without one,
+    /// and a damaged payload leaves the rest of the record intact.
+    #[test]
+    fn net_channels_roundtrip_and_old_records() {
+        let mut rec = PersistRecord::default();
+        rec.set_password("Hall", "secret123");
+        rec.pmk_cache = Some(PmkCacheEntry {
+            key: pmk_cache_key("Hall", "secret123"),
+            pmk: [0x5A; PMK_LEN],
+        });
+        let mut old = [0u8; 512];
+        let n_old = rec.encode(&mut old).unwrap();
+        let decoded = PersistRecord::decode(&old[..n_old]).unwrap();
+        assert_eq!(decoded.net_channels, None, "record from before the tag");
+        assert_eq!(decoded.pmk_cache, rec.pmk_cache);
+
+        rec.net_channels = Some(NetChannels {
+            key: net_channels_key("Hall"),
+            channels: heapless::Vec::from_slice(&[1, 6, 11, 36, 100]).unwrap(),
+        });
+        let mut buf = [0u8; 512];
+        let n = rec.encode(&mut buf).unwrap();
+        assert_eq!(n, n_old + 2 + 4 + 5, "one TLV more");
+        assert_eq!(PersistRecord::decode(&buf[..n]).unwrap(), rec);
+        assert_ne!(net_channels_key("Hall"), net_channels_key("Hall2"));
+
+        // Nine channels (one too many), a zero channel, a short key: ignored.
+        for bad in [
+            &[TAG_NET_CHANNELS, 13, 1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 9][..],
+            &[TAG_NET_CHANNELS, 6, 1, 2, 3, 4, 6, 0],
+            &[TAG_NET_CHANNELS, 3, 1, 2, 3],
+        ] {
+            let mut r = PersistRecord::default();
+            r.set_password("Hall", "secret123");
+            let bytes = encode_patched(&r, VERSION, bad);
+            let d = PersistRecord::decode(&bytes).unwrap();
+            assert_eq!(d.net_channels, None);
+            assert_eq!(d.find_password("Hall"), Some("secret123"));
+        }
     }
 
     #[test]

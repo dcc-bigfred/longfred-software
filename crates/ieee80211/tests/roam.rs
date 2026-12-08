@@ -84,7 +84,11 @@ fn eth(ap: [u8; 6], body: &[u8]) -> EapolFrame {
 fn gtk() -> Gtk {
     let mut k = heapless::Vec::new();
     k.extend_from_slice(&[0x33; 16]).unwrap();
-    Gtk { index: 1, key: k }
+    Gtk {
+        index: 1,
+        key: k,
+        rsc: 0,
+    }
 }
 
 impl Air {
@@ -318,7 +322,8 @@ fn ft_initial_association_then_transition() {
             Key::Pairwise(tk),
             Key::Group {
                 index: 1,
-                key: [0x55; 16]
+                key: [0x55; 16],
+                rsc: 0
             }
         ]
     );
@@ -413,4 +418,92 @@ fn roaming_scan_away_and_back_then_ft() {
     );
     assert_eq!(air.keys.len(), 2);
     assert!(air.port);
+}
+
+/// F3: a roaming scan leaves the AP for at most `ROAM_SCAN_PORTION`
+/// channels at a time, comes back to its channel awake in between (the
+/// link is served there) and ends on it; the other AP is found.
+#[test]
+fn roam_scan_returns_home_between_portions() {
+    use longfred_80211::policy::ROAM_SCAN_PORTION;
+    let mut air = Air::default();
+    let (ap1, _) = scan(&mut air);
+    let pmk = pmk_from_passphrase(PASS, SSID);
+    let mut rsn = block_on(sme::connect(&mut air, &ap1, Some(pmk), [0x11; 32]))
+        .unwrap()
+        .unwrap();
+    let mut link = sme::LinkState::new(-75);
+    let from = air.sent.len();
+    let mut t = ScanTable::new();
+    let chans = [2, 3, 4, 5, 6, 7, 8];
+    block_on(sme::roam_scan(
+        &mut air,
+        &ap1,
+        &mut link,
+        Some(&mut rsn),
+        &chans,
+        SSID,
+        &mut t,
+    ))
+    .unwrap();
+    assert_eq!(air.channel, 1, "back on the AP's channel");
+    assert_eq!(air.left, 0, "still associated");
+    assert!(t.iter().any(|b| b.bssid == AP2), "AP 2 on channel 6");
+    // Frames: Null (PM) on 1, probes, Null (awake) on 1, ... per portion.
+    let sent = &air.sent[from..];
+    let on = &air.sent_on[from..];
+    let mut away = 0;
+    let mut portions = 0;
+    for (f, &ch) in sent.iter().zip(on) {
+        match (f[0], f[1] & 0x10 != 0) {
+            (0x48, true) => {
+                assert_eq!(ch, 1);
+                portions += 1;
+                away = 0;
+            }
+            (0x48, false) => assert_eq!(ch, 1, "awake again at home"),
+            (0x40, _) => {
+                away += 1;
+                assert!(away <= ROAM_SCAN_PORTION, "at most a portion away");
+                assert!(chans.contains(&ch));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(portions, chans.len().div_ceil(ROAM_SCAN_PORTION));
+    assert_eq!(sent.last().unwrap()[..2], [0x48, 0x01], "ends awake");
+}
+
+/// F7: a BTM request with "disassociation imminent" and no candidates is
+/// rejected (no target) and reported as steering with the association
+/// kept, so the caller scans as for a roam instead of dropping the link.
+#[test]
+fn btm_imminent_without_candidates_keeps_the_link() {
+    let mut air = Air::default();
+    let (ap1, _) = scan(&mut air);
+    let pmk = pmk_from_passphrase(PASS, SSID);
+    let mut rsn = block_on(sme::connect(&mut air, &ap1, Some(pmk), [0x11; 32]))
+        .unwrap()
+        .unwrap();
+    let left = air.left;
+    let mut btm = hdr(0xD0, STA, AP1);
+    // Token 3, mode: disassociation imminent only (no candidate list).
+    btm.extend([10, 7, 3, 0x04, 0, 0, 0]);
+    air.rx.push_back(mgmt(&btm));
+    let mut link = sme::LinkState::new(-60);
+    let r = block_on(sme::supervise_until(
+        &mut air,
+        &ap1,
+        &mut link,
+        Some(&mut rsn),
+        core::future::pending::<()>(),
+    ));
+    assert_eq!(r, Some(LinkLoss::Steered(heapless::Vec::new())));
+    assert_eq!(air.left, left, "association kept for the roaming scan");
+    let resp = air
+        .sent
+        .iter()
+        .find(|f| f[0] == 0xD0 && f[24..26] == [10, 8])
+        .unwrap();
+    assert_eq!((resp[26], resp[27]), (3, 7), "rejected: no candidate");
 }

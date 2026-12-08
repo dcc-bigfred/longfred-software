@@ -7,7 +7,9 @@
 //! - [`data`] — data MPDU → Ethernet (LLC/SNAP, A-MSDU);
 //! - [`sme`] — station SME of `SoftMAC` chips (scan, join, supervision,
 //!   FT roaming); [`roam`] — 802.11k / 802.11v frames; [`softap`] — Soft-AP
-//!   SME (clients, WPA2 4-way per client);
+//!   SME (clients, WPA2 4-way per client); [`policy`] — where and when a
+//!   station of a mesh network looks for APs (known channels, roaming scan
+//!   channels, APs that sent us away, candidate order);
 //! - [`reorder`] — Block-Ack receive reordering window; [`rxq`] — the
 //!   per-TID reorder buffer of a station data path (frames in a small pool);
 //! - [`net`] — `embassy-net` driver bridge; [`phy`] — HT / VHT / WMM of a
@@ -27,6 +29,7 @@ pub mod mgmt;
 pub mod net;
 pub mod outline;
 pub mod phy;
+pub mod policy;
 pub mod reorder;
 pub mod roam;
 pub mod rxq;

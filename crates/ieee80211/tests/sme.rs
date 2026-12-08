@@ -48,6 +48,28 @@ struct FakeAp {
     sae_ap: Option<Sae>,
     sae_pmk: Option<[u8; 32]>,
     token_asked: bool,
+    /// Answer our SA Query requests (PMF).
+    answer_sa_query: bool,
+    /// `set_key` takes this long (USB round trips of a real dongle).
+    slow_keys_ms: u64,
+    /// Deauthenticate (reason 15) after a message 2 with a bad MIC.
+    deauth_on_bad_mic: bool,
+    /// PMKSA of the last SAE (PMKID, PMK): an association with that PMKID
+    /// after Open System authentication skips SAE; another PMKID is
+    /// refused with status 53.
+    pmksa: Option<([u8; 16], [u8; 32])>,
+}
+
+/// Element `id` (with its header) of an element list.
+fn find_ie_hdr(mut ies: &[u8], id: u8) -> Option<&[u8]> {
+    while ies.len() >= 2 {
+        let n = 2 + usize::from(ies[1]);
+        if ies[0] == id {
+            return ies.get(..n);
+        }
+        ies = ies.get(n..)?;
+    }
+    None
 }
 
 const PASS: &[u8] = b"secret-pw";
@@ -180,6 +202,7 @@ impl FakeAp {
         let ex = self.sae_ap.as_mut()?;
         ex.check_confirm(body).ok()?;
         self.sae_pmk = ex.pmk().map(|(p, _)| p);
+        self.pmksa = ex.pmk().map(|(p, id)| (id, p));
         let c = ex.write_confirm().unwrap();
         Some(reply(2, 0, &c))
     }
@@ -229,24 +252,53 @@ impl Radio for FakeAp {
                 self.rx.push_back(resp(0xB0, &b));
             }
             0x00 => {
+                // PMKSA caching: the station's RSNE names a PMKID.
+                let req_rsne = find_ie_hdr(&f[28..], 48).map(<[u8]>::to_vec);
+                let pmkid = req_rsne
+                    .as_deref()
+                    .and_then(rsn::RsnInfo::parse)
+                    .and_then(|i| i.pmkids.first().copied());
+                let cached = match (pmkid, self.pmksa) {
+                    (None, _) => None,
+                    (Some(id), Some((known, pmk))) if id == known => Some(pmk),
+                    (Some(_), _) => {
+                        // hostapd: "invalid PMKID".
+                        self.rx.push_back(resp(0x10, &[0x01, 0x04, 53, 0, 0, 0]));
+                        return Ok(());
+                    }
+                };
                 self.rx
                     .push_back(resp(0x10, &[0x01, 0x04, 0, 0, 0x05, 0xC0, 1, 1, 0x82]));
                 if let Some(r) = &self.rsne {
                     // The station's RSNE must be ours (same AKM / caps here).
                     let h2e = matches!(self.sae, Some((_, true, _)));
                     let rsnxe: &[u8] = if h2e { &sae::RSNXE_H2E } else { &[] };
-                    assert!(
-                        f.ends_with(&[&r[..], rsnxe, &longfred_80211::roam::STA_CAPS[..]].concat()),
-                        "own RSNE, (RSNXE,) then the 11k/v capabilities"
-                    );
-                    let pmk = match self.sae {
-                        Some(_) => self.sae_pmk.expect("SAE before association"),
-                        None => pmk_from_passphrase(PASS, b"LongNet"),
+                    if cached.is_none() {
+                        assert!(
+                            f.ends_with(
+                                &[&r[..], rsnxe, &longfred_80211::roam::STA_CAPS[..]].concat()
+                            ),
+                            "own RSNE, (RSNXE,) then the 11k/v capabilities"
+                        );
+                    }
+                    let pmk = match (cached, self.sae) {
+                        (Some(pmk), _) => pmk,
+                        (None, Some(_)) => self.sae_pmk.expect("SAE before association"),
+                        (None, None) => pmk_from_passphrase(PASS, b"LongNet"),
                     };
                     let mut gk = heapless::Vec::new();
                     gk.extend_from_slice(&[0x33; 16]).unwrap();
-                    let gtk = Gtk { index: 1, key: gk };
+                    let gtk = Gtk {
+                        index: 1,
+                        key: gk,
+                        rsc: 0,
+                    };
                     let mut a = Authenticator::new(pmk, AP, STA, r, gtk, [0x44; 32]);
+                    if cached.is_some()
+                        && let Some(sr) = &req_rsne
+                    {
+                        a = a.with_sta_rsne(sr);
+                    }
                     if let Some(i) = self.igtk.clone() {
                         a = a.with_igtk(i);
                     }
@@ -267,6 +319,12 @@ impl Radio for FakeAp {
 
     async fn tx_mgmt_protected(&mut self, f: &[u8]) -> Result<(), ()> {
         self.protected_sent.push(f.to_vec());
+        if self.answer_sa_query && f.get(24..26) == Some(&[8, 0]) {
+            let mut r = hdr(0xD0, STA, AP);
+            r[1] |= 0x40;
+            r.extend([8, 1, f[26], f[27]]);
+            self.rx.push_back(MgmtFrame::from_slice(&r).unwrap());
+        }
         Ok(())
     }
 
@@ -280,6 +338,11 @@ impl Radio for FakeAp {
         match a.on_eapol(&e[14..], &mut out) {
             Ok(AuthEvent::Send) => self.eapol.push_back(eth(&out)),
             Ok(AuthEvent::Completed { tk }) => self.ap_tk = Some(tk),
+            Err(longfred_wpa::fourway::HandshakeError::Mic) if self.deauth_on_bad_mic => {
+                let mut d = hdr(0xC0, STA, AP);
+                d.extend(15u16.to_le_bytes());
+                self.rx.push_back(MgmtFrame::from_slice(&d).unwrap());
+            }
             Err(_) => {}
         }
         Ok(())
@@ -303,6 +366,9 @@ impl Radio for FakeAp {
     }
 
     async fn set_key(&mut self, k: &Key) -> Result<(), ()> {
+        if self.slow_keys_ms > 0 {
+            embassy_time::Timer::after_millis(self.slow_keys_ms).await;
+        }
         self.keys.push(*k);
         Ok(())
     }
@@ -500,7 +566,8 @@ fn wpa2_connect_installs_keys_after_message_4() {
             Key::Pairwise(tk),
             Key::Group {
                 index: 1,
-                key: [0x33; 16]
+                key: [0x33; 16],
+                rsc: 0
             }
         ]
     );
@@ -559,8 +626,12 @@ fn pmf_rejects_forged_deauth_and_answers_sa_query() {
         block_on(sme::supervise(&mut ap, &b, &mut link, Some(&mut rsn))),
         LinkLoss::Kicked(2)
     );
-    assert_eq!(ap.protected_sent.len(), 1);
-    assert_eq!(&ap.protected_sent[0][24..], &[8, 1, 0xAB, 0xCD]);
+    // The unprotected unicast deauthentication started an SA Query of
+    // ours (R3; the broadcast one came while it ran); then the answer to
+    // the AP's.
+    assert_eq!(ap.protected_sent.len(), 2);
+    assert_eq!(&ap.protected_sent[0][24..26], &[8, 0]);
+    assert_eq!(&ap.protected_sent[1][24..], &[8, 1, 0xAB, 0xCD]);
     // A replayed BIP frame (same IPN) would now be ignored.
     assert!(longfred_wpa::bip::verify(&[0x5A; 16], &signed[..n]).is_ok());
 }
@@ -652,4 +723,352 @@ fn wpa3_wrong_password_gets_no_confirm() {
     assert!(ap.keys.is_empty());
     assert_eq!(ap.left, 1);
     assert!(ap.associated.is_none());
+}
+
+fn pmf_link(ap: &mut FakeAp) -> (Bss, sme::Rsn) {
+    let b = scanned_protected(ap);
+    let pmk = pmk_from_passphrase(PASS, b"LongNet");
+    let rsn = block_on(sme::connect(ap, &b, Some(pmk), [0x11; 32]))
+        .unwrap()
+        .unwrap();
+    assert!(rsn.pmf);
+    (b, rsn)
+}
+
+fn unprotected_deauth() -> MgmtFrame {
+    let mut d = hdr(0xC0, STA, AP);
+    d.extend(7u16.to_le_bytes());
+    MgmtFrame::from_slice(&d).unwrap()
+}
+
+/// R3: under PMF an unprotected deauthentication makes the station ask the
+/// AP (protected SA Query); an answer keeps the link, and a second one
+/// within the rate limit sends nothing.
+#[test]
+fn pmf_sa_query_answered_keeps_the_link() {
+    use embassy_time::Timer;
+    let mut ap = FakeAp {
+        answer_sa_query: true,
+        ..FakeAp::protected(true)
+    };
+    let (b, mut rsn) = pmf_link(&mut ap);
+    ap.rx.push_back(unprotected_deauth());
+    let mut link = sme::LinkState::new(-40);
+    let r = block_on(sme::supervise_until(
+        &mut ap,
+        &b,
+        &mut link,
+        Some(&mut rsn),
+        Timer::after_millis(1500),
+    ));
+    assert_eq!(r, None, "link kept");
+    assert!(!link.sa_query_pending());
+    assert_eq!(ap.protected_sent.len(), 1);
+    assert_eq!(&ap.protected_sent[0][24..26], &[8, 0]);
+    assert_eq!(ap.left, 0);
+    // Rate limit: another forged deauthentication right after: no query.
+    ap.rx.push_back(unprotected_deauth());
+    let r = block_on(sme::supervise_until(
+        &mut ap,
+        &b,
+        &mut link,
+        Some(&mut rsn),
+        Timer::after_millis(300),
+    ));
+    assert_eq!(r, None);
+    assert_eq!(ap.protected_sent.len(), 1);
+}
+
+/// R3: no answer to the SA Query in about a second ends the link (the AP
+/// restarted and forgot us); requests are retried meanwhile.
+#[test]
+fn pmf_sa_query_unanswered_ends_the_link() {
+    let mut ap = FakeAp::protected(true);
+    let (b, mut rsn) = pmf_link(&mut ap);
+    ap.rx.push_back(unprotected_deauth());
+    let mut link = sme::LinkState::new(-40);
+    let t0 = embassy_time::Instant::now();
+    assert_eq!(
+        block_on(sme::supervise(&mut ap, &b, &mut link, Some(&mut rsn))),
+        LinkLoss::SaQueryTimeout(7)
+    );
+    let ms = t0.elapsed().as_millis();
+    assert!((900..2000).contains(&ms), "{ms} ms");
+    let queries = ap
+        .protected_sent
+        .iter()
+        .filter(|f| f[24..26] == [8, 0])
+        .count();
+    assert!((3..=6).contains(&queries), "{queries} requests");
+    assert_eq!(ap.left, 1);
+}
+
+/// F1: the caller's tick only races the wait for the next frame: a group
+/// rekey whose key installation is still running when the tick comes is
+/// finished (group message 2 out and the GTK in, with its RSC).
+#[test]
+fn supervise_until_finishes_a_rekey_in_progress() {
+    use embassy_time::Timer;
+    let mut ap = FakeAp::protected(false);
+    let b = scanned_protected(&mut ap);
+    let pmk = pmk_from_passphrase(PASS, b"LongNet");
+    let mut rsn = block_on(sme::connect(&mut ap, &b, Some(pmk), [0x11; 32]))
+        .unwrap()
+        .unwrap();
+    let mut gk = heapless::Vec::new();
+    gk.extend_from_slice(&[0x66; 16]).unwrap();
+    let new = Gtk {
+        index: 2,
+        key: gk,
+        rsc: 77,
+    };
+    let mut g1 = Frame::new();
+    ap.auth
+        .as_mut()
+        .unwrap()
+        .group_rekey(&new, &mut g1)
+        .unwrap();
+    ap.eapol.push_back(eth(&g1));
+    ap.slow_keys_ms = 50;
+    let sent = ap.eapol_sent.len();
+    let mut link = sme::LinkState::new(-40);
+    let r = block_on(sme::supervise_until(
+        &mut ap,
+        &b,
+        &mut link,
+        Some(&mut rsn),
+        Timer::after_millis(5),
+    ));
+    assert_eq!(r, None);
+    assert_eq!(ap.eapol_sent.len(), sent + 1, "group message 2");
+    assert!(ap.eapol_sent.last().unwrap().1, "protected");
+    assert_eq!(
+        ap.keys.last(),
+        Some(&Key::Group {
+            index: 2,
+            key: [0x66; 16],
+            rsc: 77
+        })
+    );
+}
+
+/// W7: a PTK rekey started by the AP (new message 1 under the keys in
+/// use) installs the new TK after message 4.
+#[test]
+fn ptk_rekey_installs_the_new_tk() {
+    use embassy_time::Timer;
+    let mut ap = FakeAp::protected(false);
+    let b = scanned_protected(&mut ap);
+    let pmk = pmk_from_passphrase(PASS, b"LongNet");
+    let mut rsn = block_on(sme::connect(&mut ap, &b, Some(pmk), [0x11; 32]))
+        .unwrap()
+        .unwrap();
+    let old = ap.ap_tk.unwrap();
+    let a = ap.auth.as_mut().unwrap();
+    a.renew_anonce([0x99; 32]);
+    let mut m1 = Frame::new();
+    a.start(&mut m1).unwrap();
+    ap.eapol.push_back(eth(&m1));
+    let mut link = sme::LinkState::new(-40);
+    let r = block_on(sme::supervise_until(
+        &mut ap,
+        &b,
+        &mut link,
+        Some(&mut rsn),
+        Timer::after_millis(50),
+    ));
+    assert_eq!(r, None);
+    let new = ap.ap_tk.unwrap();
+    assert_ne!(new, old, "the AP completed the rekey");
+    assert!(ap.keys.contains(&Key::Pairwise(new)), "new TK installed");
+    // Messages 2 and 4 of the rekey went out under the old keys.
+    let n = ap.eapol_sent.len();
+    assert!(ap.eapol_sent[n - 2..].iter().all(|(_, p)| *p));
+}
+
+/// W1: credentials never go to an open BSS (an open twin of the network);
+/// without them an RSN network is no candidate either.
+#[test]
+fn credentials_never_go_to_an_open_bss() {
+    let mut ap = FakeAp::default();
+    let b = scanned(&mut ap);
+    assert!(b.security_fits(false) && !b.security_fits(true));
+    let pmk = pmk_from_passphrase(PASS, b"LongNet");
+    let r = block_on(sme::connect(&mut ap, &b, Some(pmk), [0x11; 32]));
+    assert!(matches!(r, Err(sme::ConnectError::Unsupported)));
+    assert!(ap.sent.iter().all(|f| f[0] != 0xB0), "no authentication");
+    let mut prot = FakeAp::protected(false);
+    let p = scanned_protected(&mut prot);
+    assert!(p.security_fits(true) && !p.security_fits(false));
+}
+
+/// S6: a deauthentication from the AP during the 4-way handshake (wrong
+/// passphrase) ends it at once instead of after the handshake timeout.
+#[test]
+fn deauth_during_the_handshake_ends_it_at_once() {
+    let mut ap = FakeAp {
+        deauth_on_bad_mic: true,
+        ..FakeAp::protected(false)
+    };
+    let b = scanned_protected(&mut ap);
+    let pmk = pmk_from_passphrase(b"wrong-pass", b"LongNet");
+    let t0 = embassy_time::Instant::now();
+    let r = block_on(sme::connect(&mut ap, &b, Some(pmk), [0x11; 32]));
+    assert!(matches!(r, Err(sme::ConnectError::Kicked(15))));
+    assert!(t0.elapsed().as_millis() < 1000);
+    assert!(ap.keys.is_empty());
+}
+
+/// W1: candidates of a network: no open twin with a passphrase, no RSN
+/// AP without one. W5 (owner's decision): a WPA2-only AP stays a candidate
+/// next to a WPA3 AP of the same SSID, chosen by signal; each is joined
+/// with what it offers.
+#[test]
+fn candidates_follow_the_credentials_wpa2_and_wpa3_alike() {
+    let mut open = FakeAp::default();
+    let mut twin = scanned(&mut open);
+    twin.bssid = [2, 0, 0, 0, 0, 0x77];
+    twin.rssi = -30;
+    let mut wpa2 = scanned_protected(&mut FakeAp::protected(true));
+    wpa2.rssi = -40;
+    let mut wpa3 = scanned_protected(&mut FakeAp::wpa3(b"wpa3-secret", false, false));
+    wpa3.bssid = [2, 0, 0, 0, 0, 0x33];
+    wpa3.rssi = -60;
+    let table = [twin.clone(), wpa2.clone(), wpa3.clone()];
+    let c = sme::Candidates {
+        ssid: "LongNet",
+        with_password: true,
+    };
+    assert!(wpa3.wpa3() && !wpa2.wpa3());
+    assert_eq!(c.best(&table, None, i8::MIN), Some(wpa2.clone()));
+    let order: heapless::Vec<usize, 4> = c.ranked(&table, |_| false);
+    assert_eq!(order.as_slice(), &[1, 2], "WPA2 (stronger), then WPA3");
+    assert_eq!(
+        c.best(&table, Some(wpa2.bssid), i8::MIN),
+        Some(wpa3.clone())
+    );
+    let open_only = sme::Candidates {
+        ssid: "LongNet",
+        with_password: false,
+    };
+    assert_eq!(open_only.best(&table, None, i8::MIN), Some(twin));
+}
+
+/// W5 (owner's decision): after a WPA3 association with one AP of the
+/// SSID, a WPA2-only AP of the same SSID is still joined (with WPA2-PSK).
+#[test]
+fn wpa2_only_ap_joinable_after_a_wpa3_ap_of_the_ssid() {
+    let mut ap3 = FakeAp::wpa3(b"secret-pw", false, false);
+    let b3 = scanned_protected(&mut ap3);
+    block_on(sme::connect_sae(
+        &mut ap3,
+        &b3,
+        b"secret-pw",
+        &mut sae_random(),
+        [0x11; 32],
+    ))
+    .unwrap();
+    let mut ap2 = FakeAp::protected(true);
+    let b2 = scanned_protected(&mut ap2);
+    let c = sme::Candidates {
+        ssid: "LongNet",
+        with_password: true,
+    };
+    assert!(c.fits(&b2), "still a candidate");
+    let pmk = pmk_from_passphrase(PASS, b"LongNet");
+    let rsn = block_on(sme::connect(&mut ap2, &b2, Some(pmk), [0x12; 32]))
+        .unwrap()
+        .unwrap();
+    assert!(!rsn.sae() && rsn.pmf);
+    assert!(ap2.port);
+}
+
+/// S4: after one SAE the next association with that AP uses the PMKSA
+/// (Open System authentication, the PMKID in the RSNE, no SAE frames, the
+/// 4-way with the cached PMK); an AP that lost it refuses with status 53
+/// and a full SAE follows in the same connect. The password element is
+/// computed once per AP.
+#[test]
+fn wpa3_pmksa_caching_skips_sae_and_falls_back() {
+    let mut cache = sme::SaeCache::new();
+    let mut ap = FakeAp::wpa3(b"wpa3-secret", true, false);
+    let b = scanned_protected(&mut ap);
+    let mut rnd = sae_random();
+    let auth = sme::Auth::Sae(b"wpa3-secret", &mut rnd, Some(&mut cache));
+    block_on(sme::connect_auth(&mut ap, &b, auth, [0x11; 32])).unwrap();
+    assert!(cache.has_pmksa(&AP));
+    let sae_frames = |a: &FakeAp| a.sent.iter().filter(|f| f[0] == 0xB0 && f[24] == 3).count();
+    assert_eq!(sae_frames(&ap), 2);
+
+    // Reconnect to the same AP, which kept the PMKSA.
+    let mut again = FakeAp::wpa3(b"wpa3-secret", true, false);
+    again.pmksa = ap.pmksa;
+    let mut rnd = sae_random();
+    let auth = sme::Auth::Sae(b"wpa3-secret", &mut rnd, Some(&mut cache));
+    let rsn = block_on(sme::connect_auth(&mut again, &b, auth, [0x12; 32]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(sae_frames(&again), 0, "no SAE");
+    let open_auth = again.sent.iter().filter(|f| f[0] == 0xB0).count();
+    assert_eq!(open_auth, 1, "Open System authentication");
+    let tk = again.ap_tk.expect("4-way with the cached PMK");
+    assert_eq!(again.keys[0], Key::Pairwise(tk));
+    assert!(again.port && rsn.pmf && rsn.sae());
+
+    // The AP restarted and forgot it: status 53, then SAE at once.
+    let mut fresh = FakeAp::wpa3(b"wpa3-secret", true, false);
+    let mut rnd = sae_random();
+    let auth = sme::Auth::Sae(b"wpa3-secret", &mut rnd, Some(&mut cache));
+    block_on(sme::connect_auth(&mut fresh, &b, auth, [0x13; 32])).unwrap();
+    let assocs = fresh.sent.iter().filter(|f| f[0] == 0x00).count();
+    assert_eq!(assocs, 2, "refused with the PMKID, then after SAE");
+    assert_eq!(sae_frames(&fresh), 2);
+    assert!(fresh.ap_tk.is_some() && fresh.port);
+    assert!(cache.has_pmksa(&AP), "the new PMKSA");
+}
+
+/// S4: the cached password element is the one computed directly (H2E via
+/// the cached PT, and hunting-and-pecking); other credentials or another
+/// own MAC are not served from the cache.
+#[test]
+fn sae_cache_password_elements() {
+    let mut c = sme::SaeCache::new();
+    for h2e in [true, false] {
+        let direct = sme::sae_pwe(b"LongNet", b"pw-one", &STA, &AP, h2e).unwrap();
+        let first = c.pwe(b"LongNet", b"pw-one", &STA, &AP, h2e).unwrap();
+        let again = c.pwe(b"LongNet", b"pw-one", &STA, &AP, h2e).unwrap();
+        assert_eq!(first.to_bytes(), direct.to_bytes());
+        assert_eq!(again.to_bytes(), direct.to_bytes());
+    }
+    let other = c.pwe(b"LongNet", b"pw-two", &STA, &AP, false).unwrap();
+    let want = sme::sae_pwe(b"LongNet", b"pw-two", &STA, &AP, false).unwrap();
+    assert_eq!(other.to_bytes(), want.to_bytes());
+    let mac2 = [2, 0, 0, 0, 0, 9];
+    let m = c.pwe(b"LongNet", b"pw-two", &mac2, &AP, true).unwrap();
+    let want = sme::sae_pwe(b"LongNet", b"pw-two", &mac2, &AP, true).unwrap();
+    assert_eq!(m.to_bytes(), want.to_bytes());
+}
+
+/// F2: the beacons of a supervision period give one mean signal (the
+/// sample of the roaming average); none without beacons.
+#[test]
+fn beacon_signal_mean_per_period() {
+    use embassy_time::Timer;
+    let mut ap = FakeAp::default();
+    let b = scanned(&mut ap);
+    for _ in 0..3 {
+        let f = ap.beacon(0x80, [0xFF; 6]);
+        ap.rx.push_back(f);
+    }
+    let mut link = sme::LinkState::new(-70);
+    let r = block_on(sme::supervise_until(
+        &mut ap,
+        &b,
+        &mut link,
+        None,
+        Timer::after_millis(20),
+    ));
+    assert_eq!(r, None);
+    assert_eq!(link.take_mean(), Some(-48));
+    assert_eq!(link.take_mean(), None, "taken");
 }

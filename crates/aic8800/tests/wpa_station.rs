@@ -32,6 +32,7 @@ fn four_way_installs_keys_and_opens_port() {
         Gtk {
             index: 1,
             key: gtk_key,
+            rsc: 0,
         },
         [0x11; 32],
     );

@@ -13,9 +13,9 @@ use embassy_sync::watch::Watch;
 use heapless::String;
 use log::{info, warn};
 use longfred_proto::persist::{
-    AP_PSK_LEN, DeviceIdentity, Language, MAX_SAVED_LOCOS, MAX_WIFI_HOSTNAME_LEN, PersistRecord,
-    PmkCacheEntry, RosterMode, SavedLoco, SavedServer, StaticIpConfig, ap_psk_from_entropy,
-    id_from_entropy, is_valid_ap_psk, wifi_hostname_from_entropy,
+    AP_PSK_LEN, DeviceIdentity, Language, MAX_SAVED_LOCOS, MAX_WIFI_HOSTNAME_LEN, NetChannels,
+    PersistRecord, PmkCacheEntry, RosterMode, SavedLoco, SavedServer, StaticIpConfig,
+    ap_psk_from_entropy, id_from_entropy, is_valid_ap_psk, wifi_hostname_from_entropy,
 };
 
 /// Latest NVS snapshot. `Watch` (not `Signal`) so domain **and** HTTP provisioning
@@ -50,6 +50,9 @@ pub enum StorageCmd {
     SaveServer(SavedServer),
     /// PMK of the network just joined (saves PBKDF2 at the next start).
     SavePmkCache(PmkCacheEntry),
+    /// Channels of the network just joined (the next connect scans them
+    /// first). Sent only when they changed: [`save_net_channels`].
+    SaveNetChannels(NetChannels),
     SetProgrammingMode(bool),
     /// Replace the whole record with the one queued by
     /// [`try_replace_record`] (not in the command: a 1.8 KiB variant made
@@ -83,6 +86,30 @@ pub fn try_replace_record(rec: PersistRecord) -> bool {
         return false;
     }
     true
+}
+
+/// The stored channel list of the network with `key`, if any.
+#[must_use]
+pub fn stored_net_channels(key: u32) -> Option<NetChannels> {
+    PERSIST_LOADED
+        .try_get()
+        .and_then(|r| r.net_channels)
+        .filter(|n| n.key == key)
+}
+
+/// Queue `entry` for the flash unless the stored record holds the same
+/// list already (a write per change, not per connect). `false`: the
+/// storage task is busy (the list stays in RAM, the next change retries).
+pub fn save_net_channels(entry: NetChannels) -> bool {
+    if PERSIST_LOADED
+        .try_get()
+        .is_some_and(|r| r.net_channels.as_ref() == Some(&entry))
+    {
+        return true;
+    }
+    STORAGE_CTRL
+        .try_send(StorageCmd::SaveNetChannels(entry))
+        .is_ok()
 }
 
 /// Boot-time NVS snapshot used to choose STA vs programming path.
@@ -186,6 +213,7 @@ pub fn apply_cmd(rec: &mut PersistRecord, cmd: StorageCmd, rng: &mut impl Entrop
         StorageCmd::SavePairingCode(code) => rec.bigfred_pairing_code = code,
         StorageCmd::SaveServer(server) => rec.last_server = Some(server),
         StorageCmd::SavePmkCache(entry) => rec.pmk_cache = Some(entry),
+        StorageCmd::SaveNetChannels(entry) => rec.net_channels = Some(entry),
         StorageCmd::SetProgrammingMode(on) => {
             rec.programming_mode = on;
             return true;
