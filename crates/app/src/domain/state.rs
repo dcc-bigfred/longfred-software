@@ -9,7 +9,7 @@ use longfred_proto::catalog::{
 };
 use longfred_proto::command::{ClientCommand, LocoId};
 use longfred_proto::events::ServerEvent;
-use longfred_proto::model::{Direction, LocoAddr, LongText, ShortText, TrackPower};
+use longfred_proto::model::{Direction, LocoAddr, LongText, ShortText};
 use longfred_proto::persist::{PersistRecord, SavedLoco, sort_static_roster_by_dcc_addr};
 
 use crate::config::{self, buttons, network, sizes};
@@ -27,8 +27,6 @@ pub struct DomainState {
     pub throttles: [ThrottleSlot; config::sizes::MAX_THROTTLES],
     pub current: usize,
     pub max_throttles: usize,
-    pub track_power: TrackPower,
-    pub speed_multiplier: u8,
     pub roster: heapless::Vec<RosterEntry, { sizes::MAX_ROSTER }>,
     pub roster_count: u16,
     message: Option<(LongText, Instant)>,
@@ -48,6 +46,10 @@ pub struct DomainState {
     /// Three-position direction lever is in the centre (STOP): speed-up is
     /// refused so reversing always passes through 0 (plan v1b D25).
     lever_neutral: bool,
+    /// Speed set for the current loco while the lever is in the centre and
+    /// the loco stands. `ThrottleSlot::speed` stays what was sent (0), so a
+    /// reconnect, handover or sleep never sends this one.
+    held_speed: Option<u8>,
     /// The board has a direction lever and reported its position: the lever
     /// alone sets the direction (no toggles from keys or the encoder push).
     lever_present: bool,
@@ -59,13 +61,10 @@ pub struct DomainState {
 
 impl DomainState {
     pub fn new() -> Self {
-        let speed_step = buttons::SPEED_STEP;
         Self {
-            throttles: core::array::from_fn(|_| ThrottleSlot::new(speed_step)),
+            throttles: core::array::from_fn(|_| ThrottleSlot::new()),
             current: 0,
             max_throttles: buttons::DEFAULT_THROTTLES,
-            track_power: TrackPower::Unknown,
-            speed_multiplier: 1,
             roster: heapless::Vec::new(),
             roster_count: 0,
             message: None,
@@ -81,6 +80,7 @@ impl DomainState {
             last_speed_sent_at: None,
             pending_speed: None,
             lever_neutral: false,
+            held_speed: None,
             lever_present: false,
             disturbance: super::disturbance::Gate::default(),
             last: LastLoco::default(),
@@ -92,6 +92,16 @@ impl DomainState {
     pub fn set_lever_neutral(&mut self, neutral: bool) {
         self.lever_neutral = neutral;
         self.lever_present = true;
+    }
+
+    /// Speed that waits for the lever to leave the centre, `None` when the
+    /// loco is driven directly (also: still running since a slot change).
+    #[must_use]
+    pub fn held_speed(&self) -> Option<u8> {
+        let waits = self.lever_neutral
+            && self.current_slot_has_loco()
+            && (self.held_speed.is_some() || self.current_slot().speed == 0);
+        waits.then(|| self.held_speed.unwrap_or(0))
     }
 
     pub fn current_slot(&self) -> &ThrottleSlot {
@@ -112,10 +122,6 @@ impl DomainState {
 
     pub fn current_forward(&self) -> bool {
         self.current_slot().direction == Direction::Forward
-    }
-
-    pub fn track_power_on(&self) -> bool {
-        model::track_power_on(self.track_power)
     }
 
     pub fn dead_man_switch_on(&self) -> bool {
@@ -159,7 +165,23 @@ impl DomainState {
                 }
             }
             Action::SpeedStop => self.speed_set(0, out),
-            // Lever in the centre: no speed-up; the encoder push only stops.
+            Action::LeverCentre => self.lever_centre(out),
+            // Lever in the centre: the encoder sets the speed for later.
+            Action::SpeedUp | Action::SpeedUpFast | Action::SpeedDown | Action::SpeedDownFast
+                if self.held_speed().is_some() =>
+            {
+                let held = self.held_speed().unwrap_or(0);
+                let fast = matches!(action, Action::SpeedUpFast | Action::SpeedDownFast);
+                let step = self.effective_speed_step(fast);
+                let speed = if matches!(action, Action::SpeedUp | Action::SpeedUpFast) {
+                    held.saturating_add(step)
+                } else {
+                    held.saturating_sub(step)
+                };
+                self.hold_speed(speed, out)
+            }
+            Action::SpeedSet(v) if self.held_speed().is_some() => self.hold_speed(v, out),
+            // Centre, but the loco still runs (slot changed): only slower.
             Action::SpeedUp | Action::SpeedUpFast if self.lever_neutral => false,
             Action::SpeedSet(v) if v > 0 && self.lever_neutral => false,
             Action::SpeedStopThenToggleDirection if self.lever_neutral => self.speed_set(0, out),
@@ -182,8 +204,8 @@ impl DomainState {
             Action::SpeedDown => self.speed_down(false, out),
             Action::SpeedUpFast => self.speed_up(true, out),
             Action::SpeedDownFast => self.speed_down(true, out),
-            Action::SpeedMultiplier => {
-                self.cycle_speed_multiplier();
+            Action::SetSpeedMultiplier(m) => {
+                self.persist.speed_multiplier = m;
                 true
             }
             Action::SpeedStopThenToggleDirection => self.stop_then_toggle_direction(out),
@@ -204,18 +226,12 @@ impl DomainState {
                 self.set_max_throttles(usize::from(n), out);
                 true
             }
-            Action::PowerToggle => {
-                let on = !matches!(self.track_power, TrackPower::On);
-                self.set_track_power(on, out)
-            }
-            Action::PowerOn => self.set_track_power(true, out),
-            Action::PowerOff => self.set_track_power(false, out),
             Action::NextThrottle => {
-                self.current = (self.current + 1) % self.max_throttles;
+                self.select_slot((self.current + 1) % self.max_throttles);
                 true
             }
             Action::Throttle(n) if n >= 1 && (n as usize) <= self.max_throttles => {
-                self.current = n as usize - 1;
+                self.select_slot(n as usize - 1);
                 true
             }
             Action::ShowHideBattery | Action::Sleep => false,
@@ -453,6 +469,15 @@ impl DomainState {
         true
     }
 
+    /// A held speed belongs to the loco it was set for: it ends with the slot
+    /// change, so coming back never starts a loco.
+    fn select_slot(&mut self, index: usize) {
+        if self.current != index {
+            self.held_speed = None;
+            self.current = index;
+        }
+    }
+
     fn set_max_throttles(&mut self, n: usize, out: &mut heapless::Vec<ClientCommand, CMD_BUF>) {
         let n = n.clamp(1, config::sizes::MAX_THROTTLES);
         while self.max_throttles > n {
@@ -462,7 +487,7 @@ impl DomainState {
         }
         self.max_throttles = n;
         if self.current >= n {
-            self.current = n - 1;
+            self.select_slot(n - 1);
         }
     }
 
@@ -622,6 +647,7 @@ impl DomainState {
             }
             info!("handover: stop and release throttle {throttle}");
             slot.speed = 0;
+            self.held_speed = None;
             push_cmd(
                 out,
                 ClientCommand::SetSpeed {
@@ -777,15 +803,6 @@ impl DomainState {
             ServerEvent::FunctionState { throttle, func, on } => {
                 self.on_function_state(throttle, func, on)
             }
-            ServerEvent::RosterFunctionLabels {
-                throttle,
-                first,
-                labels,
-            } => self.on_roster_function_labels(throttle, first, labels),
-            ServerEvent::TrackPower(tp) => {
-                self.track_power = tp;
-                true
-            }
             ServerEvent::RosterEntriesCount(n) => {
                 self.roster_count = n;
                 self.roster.clear();
@@ -886,6 +903,9 @@ impl DomainState {
     fn clear_consist(&mut self, index: usize) {
         self.last.clear_restoring(index);
         self.last.close_steal(index);
+        if index == self.current {
+            self.held_speed = None;
+        }
         let slot = &mut self.throttles[index];
         slot.consist.clear();
         slot.facing.clear();
@@ -979,6 +999,9 @@ impl DomainState {
             }
             if slot.consist.is_empty() {
                 slot.speed = 0;
+                if idx == self.current {
+                    self.held_speed = None;
+                }
             }
             return true;
         }
@@ -994,6 +1017,11 @@ impl DomainState {
                 && speed == self.last_speed_sent
                 && at.elapsed().as_millis() < SPEED_ECHO_DEBOUNCE_MS
             {
+                // Confirms the last command. It also undoes the late echo of an
+                // older one, unless a newer speed is waiting to be sent.
+                if self.pending_speed.is_none_or(|(i, _)| i != idx) {
+                    self.throttles[idx].speed = speed;
+                }
                 return false;
             }
         }
@@ -1036,29 +1064,6 @@ impl DomainState {
             return true;
         }
         false
-    }
-
-    fn on_roster_function_labels(
-        &mut self,
-        throttle: char,
-        first: u8,
-        labels: [longfred_proto::model::ShortText; longfred_proto::events::LABEL_CHUNK],
-    ) -> bool {
-        let Some(idx) = throttle_index(throttle) else {
-            return false;
-        };
-        let slot = &mut self.throttles[idx];
-        if first == 0 {
-            for label in &mut slot.labels {
-                label.clear();
-            }
-        }
-        for (i, label) in labels.into_iter().enumerate() {
-            if let Some(dst) = slot.labels.get_mut(usize::from(first) + i) {
-                *dst = label;
-            }
-        }
-        true
     }
 
     fn on_roster_entry(
@@ -1137,8 +1142,9 @@ impl DomainState {
         } else {
             1
         };
-        base.saturating_mul(mult)
-            .saturating_mul(self.speed_multiplier)
+        self.persist
+            .speed_multiplier
+            .apply(base.saturating_mul(mult))
     }
 
     fn speed_set(&mut self, speed: u8, out: &mut heapless::Vec<ClientCommand, CMD_BUF>) -> bool {
@@ -1148,6 +1154,7 @@ impl DomainState {
         let speed = speed.min(MAX_SPEED);
         // Always update local state immediately for responsive UI.
         self.current_slot_mut().speed = speed;
+        self.held_speed = None;
 
         let now = Instant::now();
         let window = Duration::from_millis(network::SPEED_COALESCE_WINDOW_MS);
@@ -1201,8 +1208,29 @@ impl DomainState {
         }
     }
 
-    /// Direction from the lever. A quick flip can pass the centre faster than
-    /// the debounce: a reversal at speed stops the loco first.
+    /// Lever in the centre: the loco stops, its speed is kept for later.
+    fn lever_centre(&mut self, out: &mut heapless::Vec<ClientCommand, CMD_BUF>) -> bool {
+        if !self.current_slot_has_loco() {
+            return false;
+        }
+        let held = self.held_speed.unwrap_or(self.current_slot().speed);
+        let _ = self.speed_set(0, out);
+        self.held_speed = Some(held);
+        true
+    }
+
+    /// Set the speed for when the lever leaves the centre; the loco stands.
+    fn hold_speed(&mut self, speed: u8, out: &mut heapless::Vec<ClientCommand, CMD_BUF>) -> bool {
+        if self.current_slot().speed != 0 {
+            let _ = self.speed_set(0, out);
+        }
+        self.held_speed = Some(speed.min(MAX_SPEED));
+        true
+    }
+
+    /// Direction from the lever, then the speed kept in the centre. A quick
+    /// flip can pass the centre faster than the debounce: a reversal at speed
+    /// stops the loco first and goes on at the same speed.
     fn lever_direction(
         &mut self,
         dir: Direction,
@@ -1212,12 +1240,22 @@ impl DomainState {
             return false;
         }
         let slot = self.current_slot();
-        let stopped = if slot.speed != 0 && slot.direction != dir {
-            self.speed_set(0, out)
+        let speed = slot.speed;
+        let reversal = speed != 0 && slot.direction != dir;
+        // Also called with the lever in the centre (loco just acquired).
+        let go_on = if self.lever_neutral {
+            None
         } else {
-            false
+            self.held_speed.take().or(reversal.then_some(speed))
         };
-        self.change_direction(self.current, dir, out) || stopped
+        if reversal {
+            let _ = self.speed_set(0, out);
+        }
+        let _ = self.change_direction(self.current, dir, out);
+        if let Some(speed) = go_on.filter(|s| *s > 0) {
+            let _ = self.speed_set(speed, out);
+        }
+        true
     }
 
     fn stop_then_toggle_direction(
@@ -1294,6 +1332,7 @@ impl DomainState {
     fn estop_all(&mut self, out: &mut heapless::Vec<ClientCommand, CMD_BUF>) -> bool {
         let mut changed = false;
         self.pending_speed = None;
+        self.held_speed = None;
         for i in 0..self.max_throttles {
             if self.throttles[i].has_loco() {
                 push_cmd(out, ClientCommand::EStop { throttle: i as u8 });
@@ -1309,6 +1348,7 @@ impl DomainState {
             return false;
         }
         self.pending_speed = None;
+        self.held_speed = None;
         push_cmd(
             out,
             ClientCommand::EStop {
@@ -1317,29 +1357,6 @@ impl DomainState {
         );
         self.current_slot_mut().speed = 0;
         true
-    }
-
-    fn set_track_power(
-        &mut self,
-        on: bool,
-        out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
-    ) -> bool {
-        push_cmd(out, ClientCommand::TrackPower(on));
-        self.track_power = if on { TrackPower::On } else { TrackPower::Off };
-        true
-    }
-
-    fn cycle_speed_multiplier(&mut self) {
-        let add = buttons::SPEED_STEP_ADDITIONAL_MULTIPLIER;
-        self.speed_multiplier = match self.speed_multiplier {
-            1 => add,
-            m if m == add => add.saturating_mul(2),
-            _ => 1,
-        };
-        let step = buttons::SPEED_STEP.saturating_mul(self.speed_multiplier);
-        for i in 0..config::sizes::MAX_THROTTLES {
-            self.throttles[i].speed_step = step;
-        }
     }
 }
 
@@ -1410,23 +1427,163 @@ mod tests {
             .collect()
     }
 
-    /// Lever in the centre: STOP and no speed-up until a direction is chosen.
-    #[test]
-    fn lever_centre_locks_speed() {
+    /// Loco 3 driven forward at `speed` with a three-position lever.
+    fn with_lever(speed: u8) -> DomainState {
         let mut state = DomainState::new();
         let mut out = heapless::Vec::new();
         assert!(state.acquire_addr("3", &mut out));
-        state.set_lever_neutral(true);
-        out.clear();
-        assert!(!state.apply_action(Action::SpeedUp, true, &mut out));
-        assert!(!state.apply_action(Action::SpeedSet(40), true, &mut out));
-        assert!(out.is_empty());
-        assert_eq!(state.current_slot().speed, 0);
-
         state.set_lever_neutral(false);
         assert!(state.apply_action(Action::DirectionForward, true, &mut out));
+        assert!(state.apply_action(Action::SpeedSet(speed), true, &mut out));
+        state.emit_speed(0, speed, &mut out, Instant::now());
+        state
+    }
+
+    fn centre(state: &mut DomainState) -> heapless::Vec<ClientCommand, CMD_BUF> {
+        let mut out = heapless::Vec::new();
+        state.set_lever_neutral(true);
+        assert!(state.apply_action(Action::LeverCentre, true, &mut out));
+        out
+    }
+
+    /// Move the lever to `action`'s direction and let the coalesced speed out.
+    fn leave_centre(
+        state: &mut DomainState,
+        action: Action,
+    ) -> heapless::Vec<ClientCommand, CMD_BUF> {
+        let mut out = heapless::Vec::new();
+        state.set_lever_neutral(false);
+        assert!(state.apply_action(action, true, &mut out));
+        state.last_speed_sent_at = None;
+        state.flush_pending_speed(&mut out);
+        out
+    }
+
+    #[test]
+    fn lever_centre_sends_zero_and_the_speed_comes_back_in_the_new_direction() {
+        let mut state = with_lever(40);
+        let out = centre(&mut state);
+        assert_eq!(speeds(&out).as_slice(), [0]);
+        assert_eq!(state.current_slot().speed, 0);
+        assert_eq!(state.held_speed(), Some(40));
+        assert!(!state.any_loco_moving());
+
+        let out = leave_centre(&mut state, Action::DirectionReverse);
+        assert_eq!(directions(&out).as_slice(), [Direction::Reverse]);
+        assert_eq!(speeds(&out).as_slice(), [40]);
+        assert!(matches!(
+            out.first(),
+            Some(ClientCommand::SetDirection { .. })
+        ));
+        assert_eq!(state.held_speed(), None);
+        assert_eq!(state.current_slot().speed, 40);
+    }
+
+    #[test]
+    fn the_encoder_sets_the_held_speed_without_a_command() {
+        let mut state = with_lever(40);
+        let _ = centre(&mut state);
+        let mut out = heapless::Vec::new();
         assert!(state.apply_action(Action::SpeedUp, true, &mut out));
-        assert!(state.current_slot().speed > 0);
+        assert!(state.apply_action(Action::SpeedUp, true, &mut out));
+        assert!(state.apply_action(Action::SpeedDown, true, &mut out));
+        assert_eq!(state.held_speed(), Some(44));
+        state.last_speed_sent_at = None;
+        state.flush_pending_speed(&mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // A second centre event keeps it.
+        assert_eq!(speeds(&centre(&mut state)).as_slice(), [0]);
+        let out = leave_centre(&mut state, Action::DirectionForward);
+        assert_eq!(speeds(&out).as_slice(), [44]);
+    }
+
+    #[test]
+    fn a_standing_loco_gets_its_speed_with_the_lever_in_the_centre() {
+        let mut state = DomainState::new();
+        let mut out = heapless::Vec::new();
+        state.set_lever_neutral(true);
+        assert!(state.acquire_addr("3", &mut out));
+        // The task sends the last direction after an acquire.
+        assert!(state.apply_action(Action::DirectionForward, true, &mut out));
+        assert!(state.apply_action(Action::SpeedUp, true, &mut out));
+        assert!(state.apply_action(Action::DirectionForward, true, &mut out));
+        assert!(speeds(&out).is_empty(), "still in the centre");
+        assert_eq!(state.held_speed(), Some(4));
+        let out = leave_centre(&mut state, Action::DirectionForward);
+        assert_eq!(speeds(&out).as_slice(), [4]);
+    }
+
+    #[test]
+    fn stops_forget_the_held_speed() {
+        for stop in [
+            Action::EStop,
+            Action::EStopCurrentLoco,
+            Action::SpeedStopThenToggleDirection,
+            Action::SpeedStop,
+        ] {
+            let mut state = with_lever(40);
+            let _ = centre(&mut state);
+            let mut out = heapless::Vec::new();
+            assert!(state.apply_action(stop, true, &mut out));
+            assert_eq!(state.held_speed(), Some(0), "{stop:?}");
+            let out = leave_centre(&mut state, Action::DirectionForward);
+            assert!(speeds(&out).is_empty(), "{stop:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn the_held_speed_is_not_sent_by_a_reconnect_or_kept_for_another_loco() {
+        let mut state = with_lever(40);
+        let _ = centre(&mut state);
+        let mut out = heapless::Vec::new();
+        assert!(!state.reacquire_session_locos(&mut out));
+        assert_eq!(speeds(&out).as_slice(), [0]);
+        assert_eq!(state.held_speed(), Some(40));
+
+        // Another slot and back: the loco stays stopped.
+        assert!(state.apply_action(Action::Throttle(2), true, &mut out));
+        assert!(state.apply_action(Action::Throttle(1), true, &mut out));
+        assert_eq!(state.held_speed(), Some(0));
+
+        // Another loco on the same slot.
+        assert!(state.apply_action(Action::SpeedUp, true, &mut out));
+        assert!(state.acquire_addr("9", &mut out));
+        assert_eq!(state.held_speed(), Some(0));
+    }
+
+    #[test]
+    fn a_loco_running_since_a_slot_change_only_gets_slower_in_the_centre() {
+        let mut state = with_lever(40);
+        let mut out = heapless::Vec::new();
+        assert!(state.apply_action(Action::Throttle(2), true, &mut out));
+        state.set_lever_neutral(true);
+        assert!(state.apply_action(Action::Throttle(1), true, &mut out));
+        assert_eq!(state.held_speed(), None);
+        assert!(!state.apply_action(Action::SpeedUp, true, &mut out));
+        assert!(state.apply_action(Action::SpeedDown, true, &mut out));
+        assert_eq!(state.current_slot().speed, 36);
+    }
+
+    #[test]
+    fn late_speed_echoes_do_not_stick() {
+        let echo = |speed| ServerEvent::Speed {
+            throttle: '0',
+            speed,
+        };
+        let mut state = with_lever(40);
+        let mut out = centre(&mut state);
+        // The echo of 40 arrives after the 0 was sent, then the echo of 0.
+        let _ = state.apply_event(echo(40), &mut out);
+        assert_eq!(state.held_speed(), Some(40));
+        let _ = state.apply_event(echo(0), &mut out);
+        assert_eq!(state.current_slot().speed, 0);
+        assert_eq!(state.held_speed(), Some(40));
+        // On again: the echo of 0 does not undo the 40 that waits to go out.
+        let mut out = heapless::Vec::new();
+        state.set_lever_neutral(false);
+        assert!(state.apply_action(Action::DirectionForward, true, &mut out));
+        let _ = state.apply_event(echo(0), &mut out);
+        assert_eq!(state.current_slot().speed, 40);
     }
 
     /// With a lever the encoder push only stops and other toggles are ignored,
@@ -1452,7 +1609,7 @@ mod tests {
     }
 
     /// Lever flipped from forward to reverse at speed (centre missed by the
-    /// debounce): stop first, then the new direction.
+    /// debounce): stop, the new direction, then the same speed.
     #[test]
     fn lever_reversal_at_speed_stops_first() {
         let mut state = DomainState::new();
@@ -1472,6 +1629,10 @@ mod tests {
             .iter()
             .position(|c| matches!(c, ClientCommand::SetDirection { .. }));
         assert!(stop.is_some_and(|s| dir.is_some_and(|d| s < d)));
+        out.clear();
+        state.last_speed_sent_at = None;
+        state.flush_pending_speed(&mut out);
+        assert_eq!(speeds(&out).as_slice(), [30]);
     }
 
     /// Boards without a lever keep the toggles.
@@ -1588,6 +1749,21 @@ mod tests {
             v
         };
         assert_eq!(released.as_slice(), &[2, 1]);
+    }
+
+    #[test]
+    fn speed_multiplier_sets_the_encoder_step() {
+        use longfred_proto::action::SpeedMultiplier;
+        for (m, speed) in SpeedMultiplier::ALL.into_iter().zip([2, 4, 8, 16, 32]) {
+            let mut state = DomainState::new();
+            let mut out = heapless::Vec::new();
+            assert!(state.acquire_addr("3", &mut out));
+            assert!(state.apply_action(Action::SetSpeedMultiplier(m), true, &mut out));
+            let _ = state.apply_action(Action::SpeedUp, true, &mut out);
+            assert_eq!(state.current_slot().speed, speed, "{m:?}");
+            let _ = state.apply_action(Action::SpeedDown, true, &mut out);
+            assert_eq!(state.current_slot().speed, 0, "{m:?}");
+        }
     }
 
     // --- Last locomotive (plan fast-boot B6-B10) ---

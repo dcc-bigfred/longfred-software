@@ -15,7 +15,6 @@ use crate::widgets::PagedList;
 #[derive(Clone, Copy)]
 enum ExtrasItem {
     Device,
-    HashFunctions,
     DeadManSwitch,
     SlotCount,
     Sleep,
@@ -29,9 +28,8 @@ enum ExtrasItem {
 }
 
 impl ExtrasItem {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 10] = [
         Self::Device,
-        Self::HashFunctions,
         Self::DeadManSwitch,
         Self::SlotCount,
         Self::Sleep,
@@ -46,7 +44,6 @@ impl ExtrasItem {
     fn label(self, s: &Strings, roster_mode: RosterMode) -> &'static str {
         match self {
             Self::Device => s.extras_device,
-            Self::HashFunctions => s.extras_fnc_key_tgl,
             Self::DeadManSwitch => s.extras_dead_man_tgl,
             Self::SlotCount => s.extras_slot_count,
             Self::Sleep => s.extras_off_sleep,
@@ -66,16 +63,6 @@ impl ExtrasItem {
     fn activate(self, cx: &mut ScreenCtx<'_>, nav: &mut Nav<'_>) {
         match self {
             Self::Device => nav.go(ScreenId::Device),
-            Self::HashFunctions => {
-                nav.emit(Intent::HashFunctionsToggle);
-                let on = !cx.session.hash_functions;
-                nav.overlay(if on {
-                    cx.s.overlay_fn_list
-                } else {
-                    cx.s.overlay_fn_direct
-                });
-                nav.root(ScreenId::Throttle);
-            }
             Self::DeadManSwitch => {
                 cx.session.choice = ChoiceKind::DeadMan;
                 nav.go(ScreenId::Choice);
@@ -94,9 +81,8 @@ impl ExtrasItem {
             Self::Diagnostics => nav.go(ScreenId::Diagnostics),
             Self::Battery => nav.go(ScreenId::Battery),
             Self::ApPassword => {
-                nav.emit(Intent::RegenerateApPsk);
-                nav.overlay(cx.s.overlay_ap_password_new);
-                nav.root(ScreenId::Throttle);
+                cx.session.choice = ChoiceKind::ApPassword;
+                nav.go(ScreenId::Choice);
             }
         }
     }
@@ -116,7 +102,7 @@ impl ExtrasScreen {
         }
     }
 
-    fn labels(cx: &ScreenCtx<'_>) -> [&'static str; 11] {
+    fn labels(cx: &ScreenCtx<'_>) -> [&'static str; 10] {
         ExtrasItem::ALL.map(|item| item.label(cx.s, cx.drive.persist.roster_mode))
     }
 

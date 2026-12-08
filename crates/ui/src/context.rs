@@ -1,10 +1,9 @@
 //! Borrowed render / input context (no `DomainState`, no embassy).
 
 use longfred_proto::LocoSource;
+use longfred_proto::action::SpeedMultiplier;
 use longfred_proto::input_map::FN_LOGICAL_KEYS;
-use longfred_proto::model::{
-    MAX_FOUND_SERVERS, MAX_FOUND_SSIDS, RosterEntry, ThrottleSlot, TrackPower,
-};
+use longfred_proto::model::{MAX_FOUND_SERVERS, MAX_FOUND_SSIDS, RosterEntry, ThrottleSlot};
 use longfred_proto::network::WitServer;
 use longfred_proto::network::{
     ConnState, NetStatus, PingStatus, ServerEndpoint, SsidInfo, StaNet, WifiLink,
@@ -25,14 +24,14 @@ pub struct DriveInfo<'a> {
     pub roster: &'a [RosterEntry],
     /// Session-resolved catalogue source (ARCHITECTURE.md §7). Not written back to NVS.
     pub effective_loco_source: LocoSource,
-    /// Track power as last reported by the station.
-    pub track_power: TrackPower,
     /// Persisted settings.
     pub persist: &'a PersistRecord,
     /// Optional status line (acquire error, …).
     pub message: Option<&'a str>,
-    /// Speed multiplier (`1`, `2`, `4`, …).
-    pub speed_multiplier: u8,
+    /// Size of one encoder step.
+    pub speed_multiplier: SpeedMultiplier,
+    /// Direction lever in the centre: the loco stands and this speed waits.
+    pub held_speed: Option<u8>,
     /// Active throttle slot count (`1..=MAX_THROTTLES`).
     pub max_throttles: usize,
     /// WiThrottle dead-man switch enabled (`*+` sent to station).
@@ -141,8 +140,6 @@ pub struct UiEnv {
     pub fw_version: &'static str,
     /// Map of `LongFred` logical Fn keys (all shift layers) to DCC function numbers.
     pub fn_to_dcc: [u8; FN_LOGICAL_KEYS],
-    /// `#` opens the function list on this variant.
-    pub hash_shows_functions: bool,
     /// SSIDs compiled into firmware.
     pub compiled_networks: &'static [CompiledNetwork],
     /// Default WIT IP for manual entry.

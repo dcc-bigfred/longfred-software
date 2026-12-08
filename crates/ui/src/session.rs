@@ -78,6 +78,8 @@ pub enum ChoiceKind {
     ServerConnect,
     /// Client IPv4 mode: DHCP / static.
     IpMode,
+    /// New Soft-AP password: keep the current one / change it.
+    ApPassword,
 }
 
 /// Drafts and flags shared across screens (Wi-Fi wizard, device, net config).
@@ -118,8 +120,6 @@ pub struct UiSession {
 
     /// Throttle battery icon mode.
     pub battery_mode: BatteryMode,
-    /// `#` opens the function list instead of a function toggle.
-    pub hash_functions: bool,
     /// Splash has already been dismissed this boot.
     pub splash_done: bool,
     /// First-boot language wizard is still active.
@@ -147,7 +147,6 @@ impl UiSession {
             manual_protocol: Protocol::WiThrottle,
             device: DeviceIdentity::empty(),
             battery_mode: BatteryMode::Icon,
-            hash_functions: false,
             splash_done: false,
             boot_language: false,
             choice: ChoiceKind::DeadMan,

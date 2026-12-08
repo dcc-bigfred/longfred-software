@@ -461,7 +461,7 @@ Płytek `longfred-v1` nie ma (O-A1), więc regresja v1 odpada.
 #### V1. Wejścia
 
 - [ ] Skan I²C: 0x20, 0x21, 0x6B; 0x3C tylko w trybie I²C J10.
-- [ ] 14 przycisków, joystick (kierunki — ewentualna zamiana bitów P10–P13), dźwignia: przód / środek (Stop + blokada jazdy, D25) / tył.
+- [ ] 14 przycisków, joystick (kierunki — ewentualna zamiana bitów P10–P13), dźwignia: przód / środek (prędkość 0 na torach, pilot pamięta ustawioną, D25) / tył.
 - [ ] EStop: oba źródła w logu; szpilka < 10 ms na GPIO15 nie wyzwala.
 - [ ] Enkoder: jeden zatrzask = jeden krok prędkości.
 - [ ] INT GPIO11: reakcja na przycisk < 20 ms (log), odczyt zapasowy co 50 ms przy odpiętym INT.

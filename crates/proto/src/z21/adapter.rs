@@ -3,7 +3,7 @@
 use crate::adapter::WireBuf;
 use crate::command::{ClientCommand, LocoId};
 use crate::events::ServerEvent;
-use crate::model::{Direction, LocoAddr, LongText, TrackPower, throttle_char};
+use crate::model::{Direction, LocoAddr, LongText, throttle_char};
 
 const HDR_XBUS: u16 = 0x0040;
 const MAX_LOCOS: usize = 16;
@@ -277,9 +277,6 @@ impl Z21Adapter {
                     }
                 }
             }
-            ClientCommand::TrackPower(on) => {
-                put_xbus(out, &[0x21, if *on { 0x81 } else { 0x80 }]);
-            }
             ClientCommand::SetDeadManSwitch(_)
             | ClientCommand::Steal { .. }
             | ClientCommand::Pair { .. } => {}
@@ -338,19 +335,6 @@ impl Z21Adapter {
             }
             match frame[4] {
                 0xEF => self.on_loco_info(&frame[4..frame.len() - 1], emit),
-                0x61 if frame.len() >= 7 => match frame[5] {
-                    0x00 => emit(ServerEvent::TrackPower(TrackPower::Off)),
-                    0x01 => emit(ServerEvent::TrackPower(TrackPower::On)),
-                    _ => {}
-                },
-                0x62 if frame.len() >= 8 && frame[5] == 0x22 => {
-                    let power = if frame[6] & 0x02 != 0 {
-                        TrackPower::Off
-                    } else {
-                        TrackPower::On
-                    };
-                    emit(ServerEvent::TrackPower(power));
-                }
                 0x81 => {
                     let mut msg = LongText::new();
                     let _ = msg.push_str("E-STOP");
@@ -558,14 +542,10 @@ mod tests {
             let _ = events.push(ev);
         };
         let mut pkt = WireBuf::new();
+        // A track power broadcast in front is skipped.
         put_xbus(&mut pkt, &[0x61, 0x01]);
         put_xbus(&mut pkt, &[0xEF, 0x00, 0x1F, 0x13, 0x80 | 40, 0x00]);
         adapter.decode(pkt.as_slice(), &mut emit);
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, ServerEvent::TrackPower(TrackPower::On)))
-        );
         assert!(
             events
                 .iter()
@@ -616,20 +596,5 @@ mod tests {
         adapter.encode(&command, &mut out, &mut |_| {});
         adapter.encode(&command, &mut out, &mut |_| {});
         assert_eq!(adapter.locos.len(), 1);
-    }
-
-    #[test]
-    fn status_changed_updates_track_power() {
-        let mut adapter = Z21Adapter::new();
-        let mut packet = WireBuf::new();
-        put_xbus(&mut packet, &[0x62, 0x22, 0x02]);
-        let mut events = heapless::Vec::<ServerEvent, 2>::new();
-        adapter.decode(packet.as_slice(), &mut |event| {
-            let _ = events.push(event);
-        });
-        assert_eq!(
-            events.first(),
-            Some(&ServerEvent::TrackPower(TrackPower::Off))
-        );
     }
 }

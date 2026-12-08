@@ -150,6 +150,16 @@ fn interpret(
         Intent::Action(Action::Sleep) => {
             request_device_sleep(state, out, SleepReason::Command);
         }
+        Intent::Action(a @ Action::SetSpeedMultiplier(m)) => {
+            if m != state.persist.speed_multiplier
+                && storage_tx
+                    .try_send(StorageCmd::SaveSpeedMultiplier(m))
+                    .is_err()
+            {
+                warn!("domain: storage queue full, speed steps not saved");
+            }
+            let _ = state.apply_action(a, true, out);
+        }
         Intent::Action(a) => {
             let _ = state.apply_action(a, true, out);
         }
@@ -249,9 +259,6 @@ fn interpret(
         }
         Intent::DeadManSwitchToggle => {
             let _ = state.toggle_dead_man_switch(out);
-        }
-        Intent::HashFunctionsToggle => {
-            session.hash_functions = !session.hash_functions;
         }
         Intent::Sleep => {
             request_device_sleep(state, out, SleepReason::Command);

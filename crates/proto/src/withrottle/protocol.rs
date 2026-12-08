@@ -138,10 +138,6 @@ pub fn estop(throttle: char, addr: &str) -> Cmd {
     mta_cmd(throttle, addr, "X")
 }
 
-pub fn track_power(on: bool) -> Cmd {
-    cmd(&["PPA", if on { "1" } else { "0" }])
-}
-
 pub fn send_raw(command: &str) -> Cmd {
     let mut s = Cmd::new();
     let _ = s.push_str(command);

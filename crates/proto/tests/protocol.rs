@@ -79,12 +79,6 @@ fn estop() {
 }
 
 #[test]
-fn power() {
-    assert_eq!(p::track_power(true).as_str(), "PPA1");
-    assert_eq!(p::track_power(false).as_str(), "PPA0");
-}
-
-#[test]
 fn add_loco() {
     assert_eq!(
         p::add_loco('T', "L341", "Big Boy").as_str(),

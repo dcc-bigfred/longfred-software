@@ -35,4 +35,4 @@ pub use catalog::{
 };
 pub use command::{ClientCommand, LocoId, Protocol};
 pub use events::ServerEvent;
-pub use model::{Direction, TrackPower};
+pub use model::Direction;

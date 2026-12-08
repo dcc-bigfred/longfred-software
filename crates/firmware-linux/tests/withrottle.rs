@@ -215,8 +215,6 @@ const PICK_LOCO: &str = "\
 wait 9000
 tap menu
 wait 300
-tap down
-wait 300
 tap push
 wait 300
 tap f3
@@ -744,6 +742,60 @@ fn shift1_and_shift2_with_f0_to_f8_toggle_functions_0_to_26_on_the_server() {
         .collect();
     let expected: Vec<String> = (0..27).map(|n| format!("M0A*<;>f1{n}")).collect();
     assert_eq!(commands, expected, "all lines: {seen:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_lever_in_the_centre_stops_the_loco_and_keeps_its_speed() {
+    let test = "the_lever_in_the_centre_stops_the_loco_and_keeps_its_speed";
+    if !namespaced(test) {
+        return;
+    }
+    let passt = passt().expect("passt, checked outside");
+    let passt = passt.to_str().expect("utf-8 path");
+    let dir = scratch("lever");
+    let server = WitServer::start();
+    first_run(&dir, passt, &server);
+    let _ = server.rest();
+
+    // Forward at 20, centre, two more steps there, then reverse.
+    write(
+        &dir.join("lever.script"),
+        "wait 9000\nlever fwd\nwait 400\nenc +5\nwait 800\nlever mid\nwait 500\n\
+         enc +2\nwait 800\nlever rev\nwait 1000\nquit\n",
+    );
+    let mut emulator = Emulator::start(&[
+        "--script",
+        dir.join("lever.script").to_str().expect("utf-8 path"),
+        "--state",
+        dir.join("state.bin").to_str().expect("utf-8 path"),
+        "--passt",
+        passt,
+    ]);
+    let _ = server
+        .wait_for("M0+S3<;>", Duration::from_secs(40))
+        .expect("the saved locomotive is acquired");
+    assert!(
+        emulator.finished(Duration::from_mins(1)),
+        "the script does not end"
+    );
+    let drive: Vec<String> = server
+        .rest()
+        .into_iter()
+        .filter(|l| l.contains("<;>V") || l.contains("<;>R"))
+        .collect();
+    let end: Vec<&str> = drive
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        end,
+        ["M0A*<;>V20", "M0A*<;>V0", "M0A*<;>R0", "M0A*<;>V28"],
+        "all: {drive:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -243,10 +243,10 @@ impl Router {
                 out
             }
             InputEvent::DirectionNeutral if driving(cx) => {
-                // Lever centre = STOP (speed 0, not EStop); the domain blocks
-                // speed-up until the lever leaves the centre (D25).
+                // Lever centre = speed 0 on the track (not EStop); the domain
+                // keeps the set speed until the lever leaves the centre.
                 let mut out = heapless::Vec::new();
-                let _ = out.push(Intent::Action(longfred_proto::action::Action::SpeedStop));
+                let _ = out.push(Intent::Action(longfred_proto::action::Action::LeverCentre));
                 out
             }
             InputEvent::DirectionToggle if driving(cx) => {

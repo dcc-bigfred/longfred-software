@@ -1,4 +1,4 @@
-use crate::events::{LABEL_CHUNK, ServerEvent};
+use crate::events::ServerEvent;
 use crate::model::*;
 
 /// Parses one line (without CR/LF). Lists call `emit` multiple times.
@@ -21,23 +21,21 @@ pub fn parse(line: &str, mut emit: impl FnMut(ServerEvent)) {
         _ if starts(line, "HM") => emit(ServerEvent::Alert(long(&line[2..]))),
         _ if starts(line, "Hm") => emit(ServerEvent::Message(long(&line[2..]))),
         _ if starts(line, "PW") => parse_web_port(&line[2..], &mut emit),
-        _ if starts(line, "PPA") && len > 3 => {
-            emit(ServerEvent::TrackPower(TrackPower::from_wire(b[3] as char)));
-        }
         _ if starts(line, "*") => parse_heartbeat(&line[1..], &mut emit),
         _ if starts(line, "RL") => parse_roster_list(&line[2..], &mut emit),
-        _ if starts(line, "PTL")
+        _ if starts(line, "PPA")
+            || starts(line, "PTL")
             || starts(line, "PRL")
             || starts(line, "PTA")
             || starts(line, "PRA") =>
         {
-            // Turnout/route frames from JMRI — ignored.
+            // Track power and turnout/route frames — ignored.
         }
         _ if len > 2 && b[0] == b'M' && b[2] == b'A' => {
             parse_loco_action(b[1] as char, &line[3..], &mut emit);
         }
         _ if len > 2 && b[0] == b'M' && b[2] == b'L' => {
-            parse_fn_labels(b[1] as char, &line[3..], &mut emit);
+            // Function labels — not shown.
         }
         _ if len > 2 && b[0] == b'M' && (b[2] == b'+' || b[2] == b'-') => {
             parse_add_remove(b[1] as char, &line[2..], &mut emit);
@@ -140,57 +138,6 @@ fn parse_loco_action(throttle: char, s: &str, emit: &mut impl FnMut(ServerEvent)
         }
         // 's' speed steps — not surfaced in ServerEvent (domain uses local config).
         _ => {}
-    }
-}
-
-fn parse_fn_labels(throttle: char, s: &str, emit: &mut impl FnMut(ServerEvent)) {
-    // Strip "{addr}<;>" or "*<;>" prefix (processRosterFunctionList).
-    let remainder = if let Some(sep) = s.find(PROPERTY_SEPARATOR) {
-        &s[sep + PROPERTY_SEPARATOR.len()..]
-    } else {
-        s
-    };
-
-    if !remainder.starts_with(']') {
-        return;
-    }
-
-    let mut labels = [const { ShortText::new() }; MAX_FUNCTIONS];
-    let mut count = 0usize;
-    let mut start = if remainder.starts_with(ENTRY_SEPARATOR) {
-        ENTRY_SEPARATOR.len()
-    } else {
-        3
-    };
-
-    while count < MAX_FUNCTIONS && start < remainder.len() {
-        let end = find_from(remainder, ENTRY_SEPARATOR, start).unwrap_or(remainder.len());
-        let _ = labels[count].push_str(&remainder[start..end]);
-        count += 1;
-        if end >= remainder.len() {
-            break;
-        }
-        start = end + ENTRY_SEPARATOR.len();
-    }
-
-    // At least one chunk so the receiver clears stale labels even when empty.
-    let mut first = 0usize;
-    loop {
-        let mut chunk = [const { ShortText::new() }; LABEL_CHUNK];
-        for (i, slot) in chunk.iter_mut().enumerate() {
-            if let Some(label) = labels.get(first + i) {
-                *slot = label.clone();
-            }
-        }
-        emit(ServerEvent::RosterFunctionLabels {
-            throttle,
-            first: first as u8,
-            labels: chunk,
-        });
-        first += LABEL_CHUNK;
-        if first >= count {
-            break;
-        }
     }
 }
 

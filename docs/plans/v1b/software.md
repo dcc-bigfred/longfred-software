@@ -36,7 +36,7 @@ Oznaczenia: **[DO WERYFIKACJI]** — fakt do potwierdzenia w UM11126, karcie alb
 | D22 | LocoNet → Wi-Fi | Po połączeniu z serwerem bieżący lok jest przejmowany z **ostatnią prędkością pilota** (tak jak dzisiejszy reacquire) |
 | D23 | Soft-AP | **WPA2-PSK, hasło 8 znaków `[a-z0-9]`** generowane przy pierwszym starcie i zapisane w NVS. Pokazywane na ekranie razem z kodem QR. **Dotyczy wszystkich wariantów**, także ESP |
 | D24 | Narzędzie PC | **Tylko strona Web Serial** (konfiguracja, wgranie bloba AIC, wejście w ISP) |
-| D25 | Dźwignia kierunku, środek | **Stop + blokada jazdy**: wejście w środek wysyła Stop (prędkość 0). Dopóki dźwignia jest w środku, enkoder nie podnosi prędkości |
+| D25 | Dźwignia kierunku, środek | **Pauza** (zmiana 2026-12-08): wejście w środek wysyła prędkość 0, a pilot pamięta ustawioną prędkość. Enkoder zmienia wtedy tylko zapamiętaną wartość; wysyła ją dopiero wyjście dźwigni ze środka, po kierunku. Szczegóły: `docs/plans/common/ux-improvements.md` |
 | D26 (2026-11-30) | Drugi chip Wi-Fi | **Realtek RTL8811AU** (wzorzec: TP-Link **Archer T2U Nano**, USB `2357:011E`, 802.11ac 1T1R, 2,4 + 5 GHz) obok AIC8800DW (TX1U). **Oba obsługiwane równolegle**: rodzina wykrywana po VID/PID przy enumeracji, ten sam `WifiControl`, Soft-AP i suplikant (§9.6) |
 | D27 | Gdy oba sterowniki nie mieszczą się we flashu | **Cechy kompilacji** `wifi-aic8800` i `wifi-rtl8821a` w `firmware-lpc55` (domyślnie obie). Jeśli obraz z obiema przekroczy bramkę §5.3, wydanie dostaje dwa obrazy (`longfred-v1b-aic`, `longfred-v1b-rtl`); kod wspólny i testy nie zależą od cech |
 | D28 | Źródło sterownika RTL | **Port z `rtw88`** (mainline, `rtw88_8821au`, licencja **GPL-2.0 OR BSD-3-Clause**). Sterownik producenta `8821au` (morrownr, v5.12.5.2) tylko jako odniesienie dla 802.11r/k/v (`rtw_ft.c`, `rtw_rm.c`, `rtw_wnm.c`) |
@@ -562,7 +562,6 @@ Skutki dla kodu:
 | `SetFunction` F5–F8 | `OPC_LOCO_SND` (0xA2) |
 | `SetFunction` F9–F12 | `OPC_IMM_PACKET` (0xED): pakiet DCC grupy funkcji 2b (`101x DDDD`) |
 | `SetFunction` F13–F20 / F21–F26 | `OPC_IMM_PACKET`: pakiety DCC 0xDE / 0xDF. Klawisze 0–8 z warstwami dają F0–F26 (`map_fn_key`) |
-| `TrackPower(on)` | `OPC_GPON` (0x83) / `OPC_GPOFF` (0x82) |
 | `ReleaseThrottle` | `OPC_SLOT_STAT1` (0xB5) ze statusem **COMMON** (lok jedzie dalej, jak „release” w Digitrax) |
 | `Steal` | NULL MOVE + `OPC_WR_SL_DATA` z naszym ID |
 
@@ -573,7 +572,7 @@ Zachowanie adaptera:
   - ACK1 = 0x7F → przyjęte.
 - **Odbiór:**
   - cudze `OPC_LOCO_SPD`/`DIRF`/`SND` dla naszego slotu → `Speed`/`DirectionLead`/`FunctionState` (centrala albo inny pilot zmienił stan);
-  - `OPC_GPON`/`GPOFF`/`OPC_IDLE` i bit TRK w danych slotu → `TrackPower`;
+  - `OPC_GPON`/`GPOFF` i bit TRK w danych slotu: ignorowane, pilot nie steruje zasilaniem torów (decyzja z 2026-12-08);
   - reszta (fast clock, czujniki, przełączniki) ignorowana.
 - **Odświeżanie:** jeśli przez **100 s** nic nie wysłaliśmy, `on_tick` wysyła ponownie `OPC_LOCO_SPD` z bieżącą prędkością. Centrala DT200 robi purge po ~200 s (006 §9). Sesja LocoNet wywołuje tick co 250 ms (jak `run_session`).
 - **Funkcje F9–F26** idą przez IMM, więc centrala ich nie pamięta i nie odświeża. Stan trzymamy lokalnie i wysyłamy przy zmianie. Po przejęciu slotu są wyczyszczone (§7.2). Rozszerzone sloty DCS240/DCS52 (0xE6/0xEE, funkcje 0xD4) to rozszerzenie na później.
@@ -589,11 +588,11 @@ Zachowanie adaptera:
 
 ### 8.4 Dźwignia: środek (D25)
 
-- Nowe `InputEvent::DirectionNeutral` → router (`passthrough`, przy `driving`) → `Intent::Action(Action::Stop)` (prędkość 0, nie EStop).
+- Nowe `InputEvent::DirectionNeutral` → router (`passthrough`, przy `driving`) → `Intent::Action(Action::LeverCentre)` (prędkość 0, nie EStop).
 - Domena trzyma flagę `lever_neutral`. Kasuje ją `DirectionSet`.
-- Dopóki flaga jest ustawiona, `SpeedUp` i `SpeedAbsolute > 0` są **ignorowane** (`SpeedDown` też nic nie robi przy 0). Zmiana kierunku zawsze przechodzi więc przez 0.
+- Dopóki flaga jest ustawiona, enkoder zmienia tylko zapamiętaną prędkość (`held_speed`), a do centrali idzie 0. Zmiana kierunku zawsze przechodzi więc przez 0, potem wraca zapamiętana prędkość.
 - Stan początkowy dźwigni z pierwszego odczytu U6 jest wysyłany przy starcie.
-- Dotyczy wariantów z dźwignią 3-pozycyjną (v1a i v1b). Pierwsze zdarzenie z dźwigni ustawia w domenie `lever_present`: od tej chwili kierunek ustawia tylko dźwignia. Wciśnięcie enkodera tylko zatrzymuje, `DirectionToggle` (np. `*`) jest ignorowany, a przestawienie na przeciwny kierunek przy prędkości > 0 (środek przeskoczony szybciej niż debounce) najpierw wysyła prędkość 0.
+- Dotyczy wariantów z dźwignią 3-pozycyjną (v1a i v1b). Pierwsze zdarzenie z dźwigni ustawia w domenie `lever_present`: od tej chwili kierunek ustawia tylko dźwignia. Wciśnięcie enkodera tylko zatrzymuje, `DirectionToggle` (np. `*`) jest ignorowany, a przestawienie na przeciwny kierunek przy prędkości > 0 (środek przeskoczony szybciej niż debounce) najpierw wysyła prędkość 0, a po zmianie kierunku poprzednią prędkość.
 - Domena śledzi pozycję dźwigni także na splashu i przy wygaszonym ekranie. Ruch dźwigni budzi ekran i od razu działa na loka.
 
 ### 8.5 Odporność jazdy (002 §5.6)

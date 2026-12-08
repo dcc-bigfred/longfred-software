@@ -1,7 +1,7 @@
 //! Integration tests for WiThrottle line parsing.
 
 use longfred_proto::ServerEvent;
-use longfred_proto::model::{Direction, TrackPower};
+use longfred_proto::model::Direction;
 use longfred_proto::withrottle::parser::parse;
 
 fn collect(line: &str) -> Vec<ServerEvent> {
@@ -30,13 +30,10 @@ fn heartbeat_config() {
 }
 
 #[test]
-fn power_on() {
-    assert_eq!(collect("PPA1")[0], ServerEvent::TrackPower(TrackPower::On));
-}
-
-#[test]
-fn power_off() {
-    assert_eq!(collect("PPA0")[0], ServerEvent::TrackPower(TrackPower::Off));
+fn track_power_and_function_labels_are_ignored() {
+    for line in ["PPA0", "PPA1", "MTLL341<;>]\\[Headlight]\\[Bell"] {
+        assert!(collect(line).is_empty(), "{line}");
+    }
 }
 
 #[test]
@@ -167,35 +164,6 @@ fn steal_needed() {
         collect("MTSL341<;>L341")[0],
         ServerEvent::StealNeeded { .. }
     ));
-}
-
-#[test]
-fn roster_function_labels() {
-    let line = "MTLL341<;>]\\[Headlight]\\[Bell";
-    let events = collect(line);
-    assert_eq!(events.len(), 1, "two labels fit one chunk");
-    if let ServerEvent::RosterFunctionLabels { first, labels, .. } = &events[0] {
-        assert_eq!(*first, 0);
-        assert_eq!(labels[0].as_str(), "Headlight");
-        assert_eq!(labels[1].as_str(), "Bell");
-    } else {
-        panic!("expected function labels");
-    }
-}
-
-#[test]
-fn roster_function_labels_are_chunked() {
-    let line = "MTLL341<;>]\\[F0]\\[F1]\\[F2]\\[F3]\\[F4]\\[F5";
-    let events = collect(line);
-    assert_eq!(events.len(), 2);
-    if let ServerEvent::RosterFunctionLabels { first, labels, .. } = &events[1] {
-        assert_eq!(*first, 4);
-        assert_eq!(labels[0].as_str(), "F4");
-        assert_eq!(labels[1].as_str(), "F5");
-        assert!(labels[2].is_empty());
-    } else {
-        panic!("expected function labels");
-    }
 }
 
 #[test]

@@ -53,31 +53,6 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackPower {
-    Off,
-    On,
-    Unknown,
-}
-
-impl TrackPower {
-    pub fn from_wire(c: char) -> Self {
-        match c {
-            '0' => TrackPower::Off,
-            '1' => TrackPower::On,
-            _ => TrackPower::Unknown,
-        }
-    }
-
-    pub fn to_wire(self) -> &'static str {
-        match self {
-            TrackPower::Off => "0",
-            TrackPower::On => "1",
-            TrackPower::Unknown => "0",
-        }
-    }
-}
-
 /// Throttle slot index (`0..MAX_THROTTLES`) to WiThrottle throttle character (`'0'`..`'8'`).
 pub fn throttle_char(index: usize) -> char {
     (b'0' + index as u8) as char
@@ -107,11 +82,6 @@ pub fn opposite(dir: Direction) -> Direction {
     }
 }
 
-/// Whether track power is known-on.
-pub fn track_power_on(tp: TrackPower) -> bool {
-    matches!(tp, TrackPower::On)
-}
-
 /// Roster entry from the command station.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterEntry {
@@ -130,24 +100,26 @@ pub struct ThrottleSlot {
     /// Per-loco "facing" direction in the consist (parallel to `consist`).
     pub facing: heapless::Vec<Direction, MAX_LOCOS>,
     pub functions: [bool; MAX_FUNCTIONS],
-    pub labels: [ShortText; MAX_FUNCTIONS],
     pub consist: heapless::Vec<LocoAddr, MAX_LOCOS>,
-    pub speed_step: u8,
     /// Cursor in the effective loco catalogue for HUD list-walk. Independent of slot index.
     pub list_idx: Option<usize>,
 }
 
+impl Default for ThrottleSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ThrottleSlot {
-    pub fn new(speed_step: u8) -> Self {
+    pub fn new() -> Self {
         Self {
             speed: 0,
             direction: Direction::Forward,
             name: ShortText::new(),
             facing: heapless::Vec::new(),
             functions: [false; MAX_FUNCTIONS],
-            labels: core::array::from_fn(|_| ShortText::new()),
             consist: heapless::Vec::new(),
-            speed_step,
             list_idx: None,
         }
     }
@@ -167,6 +139,6 @@ mod tests {
 
     #[test]
     fn new_throttle_slot_has_no_loco_name() {
-        assert!(ThrottleSlot::new(4).name.is_empty());
+        assert!(ThrottleSlot::new().name.is_empty());
     }
 }

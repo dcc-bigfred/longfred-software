@@ -12,6 +12,7 @@ use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
 use heapless::String;
 use log::{info, warn};
+use longfred_proto::action::SpeedMultiplier;
 use longfred_proto::persist::{
     AP_PSK_LEN, DeviceIdentity, Language, MAX_SAVED_LOCOS, MAX_WIFI_HOSTNAME_LEN, NetChannels,
     PersistRecord, PmkCacheEntry, RosterMode, SavedLoco, SavedServer, StaticIpConfig,
@@ -46,6 +47,7 @@ pub enum StorageCmd {
     RegenerateApPsk,
     SaveLanguage(Language),
     SaveRosterMode(RosterMode),
+    SaveSpeedMultiplier(SpeedMultiplier),
     SavePairingCode(String<6>),
     SaveServer(SavedServer),
     /// PMK of the network just joined (saves PBKDF2 at the next start).
@@ -210,6 +212,7 @@ pub fn apply_cmd(rec: &mut PersistRecord, cmd: StorageCmd, rng: &mut impl Entrop
             rec.language_chosen = true;
         }
         StorageCmd::SaveRosterMode(mode) => rec.roster_mode = mode,
+        StorageCmd::SaveSpeedMultiplier(m) => rec.speed_multiplier = m,
         StorageCmd::SavePairingCode(code) => rec.bigfred_pairing_code = code,
         StorageCmd::SaveServer(server) => rec.last_server = Some(server),
         StorageCmd::SavePmkCache(entry) => rec.pmk_cache = Some(entry),

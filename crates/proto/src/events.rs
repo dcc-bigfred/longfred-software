@@ -1,8 +1,5 @@
 use crate::model::*;
 
-/// Function labels per [`ServerEvent::RosterFunctionLabels`] event.
-pub const LABEL_CHUNK: usize = 4;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
     HeartbeatConfig {
@@ -14,7 +11,6 @@ pub enum ServerEvent {
     Message(LongText),
     Alert(LongText),
     WebPort(u16),
-    TrackPower(TrackPower),
 
     Speed {
         throttle: char,
@@ -33,14 +29,6 @@ pub enum ServerEvent {
         throttle: char,
         func: u8,
         on: bool,
-    },
-    /// Function labels of one throttle in chunks of [`LABEL_CHUNK`] (keeps the
-    /// event small: the firmware queues up to 96 events). `first` is the function
-    /// number of `labels[0]`; the chunk with `first == 0` replaces all labels.
-    RosterFunctionLabels {
-        throttle: char,
-        first: u8,
-        labels: [ShortText; LABEL_CHUNK],
     },
 
     RosterEntriesCount(u16),

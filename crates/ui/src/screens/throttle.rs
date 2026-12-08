@@ -106,7 +106,7 @@ impl Screen for ThrottleScreen {
                     }
                 }
                 (
-                    s.speed,
+                    cx.drive.held_speed.unwrap_or(s.speed),
                     s.direction == longfred_proto::model::Direction::Forward,
                     s.consist.len().try_into().unwrap_or(u8::MAX),
                 )
@@ -116,6 +116,7 @@ impl Screen for ThrottleScreen {
         UiView::Throttle(ThrottleView {
             list_index: list_index(cx),
             speed,
+            held: cx.drive.held_speed.is_some(),
             forward,
             consist_len,
             conn: cx.net.conn,
@@ -139,14 +140,10 @@ impl Screen for ThrottleScreen {
     /// Back is unused on the drive HUD.
     fn on_cancel(&mut self, _cx: &mut ScreenCtx<'_>, _nav: &mut Nav<'_>) {}
 
-    /// With loco: function list or direct commands. Without: acquire typed address.
+    /// With loco: direct commands. Without: acquire typed address.
     fn on_select(&mut self, cx: &mut ScreenCtx<'_>, nav: &mut Nav<'_>) {
         if has_loco(cx) {
-            if cx.session.hash_functions {
-                nav.go(ScreenId::FunctionList);
-            } else {
-                nav.go(ScreenId::DirectCommands);
-            }
+            nav.go(ScreenId::DirectCommands);
             return;
         }
         let _ = self.addr_kbd.ok();

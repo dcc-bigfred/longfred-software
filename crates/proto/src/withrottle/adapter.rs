@@ -103,9 +103,6 @@ impl WtAdapter {
             } => {
                 self.encode_function(*throttle, *func, *on, true, out);
             }
-            ClientCommand::TrackPower(on) => {
-                self.push_line(out, &protocol::track_power(*on));
-            }
             ClientCommand::SetDeadManSwitch(on) => {
                 self.dead_man_switch_on = *on;
                 self.push_line(out, &protocol::dead_man_switch_enable(*on));

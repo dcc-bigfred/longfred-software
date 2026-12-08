@@ -37,25 +37,6 @@ pub fn has_loco(cx: &ScreenCtx<'_>) -> bool {
         .is_some_and(longfred_proto::model::ThrottleSlot::has_loco)
 }
 
-/// Next encoder step multiplier (`1 → 2 → 4 → 1`), matching firmware.
-#[must_use]
-pub fn next_speed_multiplier(current: u8) -> u8 {
-    match current {
-        1 => 2,
-        2 => 4,
-        _ => 1,
-    }
-}
-
-/// `prefix` plus a small decimal (overlay status lines).
-#[must_use]
-pub fn overlay_prefixed_count(prefix: &str, n: usize) -> heapless::String<64> {
-    let mut s = heapless::String::new();
-    let _ = s.push_str(prefix);
-    let _ = write!(s, "{n}");
-    s
-}
-
 /// Overlay body: `prefix` `{n}` `suffix`.
 #[must_use]
 pub fn overlay_count_message(prefix: &str, n: usize, suffix: &str) -> heapless::String<64> {
@@ -472,14 +453,6 @@ mod tests {
     fn parse_ip_digits_rejects_out_of_range_octet() {
         assert!(parse_ip_digits("999000000000").is_none());
         assert_eq!(parse_ip_digits("255255255255"), Some([255, 255, 255, 255]));
-    }
-
-    #[test]
-    fn next_speed_multiplier_cycles_1_2_4() {
-        assert_eq!(next_speed_multiplier(1), 2);
-        assert_eq!(next_speed_multiplier(2), 4);
-        assert_eq!(next_speed_multiplier(4), 1);
-        assert_eq!(next_speed_multiplier(0), 1);
     }
 
     #[test]

@@ -34,8 +34,6 @@ pub enum Intent {
     ServerManual,
     /// Toggle WiThrottle dead-man switch (`*+` / `*-` on the wire).
     DeadManSwitchToggle,
-    /// Toggle whether `#` opens the function list.
-    HashFunctionsToggle,
     /// Request device sleep.
     Sleep,
     /// Reconnect to [`longfred_proto::persist::PersistRecord::last_server`].

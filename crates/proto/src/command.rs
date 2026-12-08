@@ -112,7 +112,6 @@ pub enum ClientCommand {
         on: bool,
         all: bool,
     },
-    TrackPower(bool),
     SetDeadManSwitch(bool),
     Steal {
         throttle: u8,

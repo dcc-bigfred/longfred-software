@@ -47,8 +47,8 @@ pub enum ScreenId {
     Pairing,
     /// `BigFred` pairing sequence in progress.
     PairingWait,
-    /// DCC function list.
-    FunctionList,
+    /// Encoder step size (0.5x … 8x).
+    SpeedMultiplier,
     /// Direct command list (`MarkWTech` extra keys).
     DirectCommands,
     /// Field-by-field IPv4 editor.

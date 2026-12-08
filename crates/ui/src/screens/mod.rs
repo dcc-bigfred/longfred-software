@@ -10,7 +10,6 @@ mod diagnostics;
 mod direct;
 mod extras;
 mod firmware;
-mod functions;
 pub(crate) mod helpers;
 mod ip_edit;
 mod language;
@@ -24,6 +23,7 @@ mod server_list;
 mod server_menu;
 mod server_proto;
 mod slot_count;
+mod speed_multiplier;
 mod splash;
 mod steal_confirm;
 mod throttle;
@@ -51,7 +51,6 @@ pub use diagnostics::DiagnosticsScreen;
 pub use direct::DirectCommandsScreen;
 pub use extras::ExtrasScreen;
 pub use firmware::FirmwareUpdateScreen;
-pub use functions::FunctionListScreen;
 pub use ip_edit::IpEditScreen;
 pub use language::LanguageScreen;
 pub use menu::MenuScreen;
@@ -64,6 +63,7 @@ pub use server_list::ServerListScreen;
 pub use server_menu::ServerMenuScreen;
 pub use server_proto::ServerProtoScreen;
 pub use slot_count::SlotCountEditScreen;
+pub use speed_multiplier::SpeedMultiplierScreen;
 pub use splash::SplashScreen;
 pub use steal_confirm::StealConfirmScreen;
 pub use throttle::ThrottleScreen;
@@ -98,7 +98,7 @@ pub enum ScreenState {
     AddrEdit(AddrEditScreen),
     Pairing(PairingScreen),
     PairingWait(PairingWaitScreen),
-    FunctionList(FunctionListScreen),
+    SpeedMultiplier(SpeedMultiplierScreen),
     DirectCommands(DirectCommandsScreen),
     IpEdit(IpEditScreen),
     Device(DeviceScreen),
@@ -137,7 +137,7 @@ pub fn new_screen(id: ScreenId) -> ScreenState {
         ScreenId::AddrEdit => ScreenState::AddrEdit(AddrEditScreen::new()),
         ScreenId::Pairing => ScreenState::Pairing(PairingScreen::new()),
         ScreenId::PairingWait => ScreenState::PairingWait(PairingWaitScreen),
-        ScreenId::FunctionList => ScreenState::FunctionList(FunctionListScreen::new()),
+        ScreenId::SpeedMultiplier => ScreenState::SpeedMultiplier(SpeedMultiplierScreen::new()),
         ScreenId::DirectCommands => ScreenState::DirectCommands(DirectCommandsScreen::new()),
         ScreenId::IpEdit => ScreenState::IpEdit(IpEditScreen::new()),
         ScreenId::Device => ScreenState::Device(DeviceScreen::new()),
@@ -177,7 +177,7 @@ macro_rules! dispatch_screen {
             ScreenState::AddrEdit(s) => s.$method($($arg),*),
             ScreenState::Pairing(s) => s.$method($($arg),*),
             ScreenState::PairingWait(s) => s.$method($($arg),*),
-            ScreenState::FunctionList(s) => s.$method($($arg),*),
+            ScreenState::SpeedMultiplier(s) => s.$method($($arg),*),
             ScreenState::DirectCommands(s) => s.$method($($arg),*),
             ScreenState::IpEdit(s) => s.$method($($arg),*),
             ScreenState::Device(s) => s.$method($($arg),*),

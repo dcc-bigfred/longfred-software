@@ -1,55 +1,6 @@
-//! Host-testable helpers for menu FSM (stage 9).
+//! Host-testable helpers for values typed in the menus.
 
 pub const PW_BLANK_CHAR: u8 = 164;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MenuFinish {
-    None,
-    AcquireAddr(heapless::String<8>),
-    RosterList,
-    ReleaseAll,
-    DirectionToggle,
-    SpeedMultiplier,
-    PowerToggle,
-    FunctionPress(u8),
-    FunctionList,
-}
-
-/// Interprets `menu_cmd` after `#` (without a leading asterisk).
-pub fn finish_menu(cmd: &str) -> MenuFinish {
-    if cmd.is_empty() {
-        return MenuFinish::None;
-    }
-    let mut bytes = cmd.as_bytes().iter();
-    // `cmd.is_empty()` is checked above, so indexing [0] is in-bounds.
-    let first = cmd.as_bytes()[0] as char;
-    let _ = bytes.next();
-    let mut rest = heapless::String::<8>::new();
-    let _ = rest.push_str(cmd.get(1..).unwrap_or(""));
-    match first {
-        '0' => {
-            if rest.is_empty() {
-                MenuFinish::FunctionList
-            } else if let Ok(f) = rest.parse::<u8>() {
-                MenuFinish::FunctionPress(f)
-            } else {
-                MenuFinish::None
-            }
-        }
-        '1' => {
-            if rest.is_empty() {
-                MenuFinish::RosterList
-            } else {
-                MenuFinish::AcquireAddr(rest)
-            }
-        }
-        '2' => MenuFinish::ReleaseAll,
-        '3' => MenuFinish::DirectionToggle,
-        '4' => MenuFinish::SpeedMultiplier,
-        '5' => MenuFinish::PowerToggle,
-        _ => MenuFinish::None,
-    }
-}
 
 /// Parses 17 digits `###.###.###.###:#####` (no separators).
 pub fn parse_ip_endpoint(digits: &str) -> Option<([u8; 4], u16)> {
@@ -90,22 +41,6 @@ pub fn step_pw_char(cur: u8, cw: bool) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn menu_acquire_addr() {
-        let f = finish_menu("1222");
-        assert!(matches!(f, MenuFinish::AcquireAddr(ref a) if a.as_str() == "222"));
-    }
-
-    #[test]
-    fn menu_roster_list() {
-        assert_eq!(finish_menu("1"), MenuFinish::RosterList);
-    }
-
-    #[test]
-    fn menu_power_toggle() {
-        assert_eq!(finish_menu("5"), MenuFinish::PowerToggle);
-    }
 
     #[test]
     fn ip_endpoint() {

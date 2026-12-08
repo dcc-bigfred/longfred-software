@@ -3,10 +3,10 @@
 // production code only).
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
-use longfred_proto::action::Action;
+use longfred_proto::action::{Action, SpeedMultiplier};
 use longfred_proto::command::Protocol;
 use longfred_proto::input_map::FN_LOGICAL_KEYS;
-use longfred_proto::model::{RosterEntry, ThrottleSlot, TrackPower};
+use longfred_proto::model::{RosterEntry, ThrottleSlot};
 use longfred_proto::network::{ConnState, NetStatus, PingStatus, WitServer};
 use longfred_proto::persist::{Language, PersistRecord, StaticIpConfig};
 
@@ -36,12 +36,14 @@ struct Fixture {
     battery: Option<BatteryInfo>,
     battery_history: heapless::Vec<u8, 30>,
     link: LinkView,
+    speed_multiplier: SpeedMultiplier,
+    held_speed: Option<u8>,
 }
 
 impl Fixture {
     fn new() -> Self {
         Self {
-            slots: [ThrottleSlot::new(4)],
+            slots: [ThrottleSlot::new()],
             roster: heapless::Vec::new(),
             persist: PersistRecord::default(),
             scanned: heapless::Vec::new(),
@@ -54,7 +56,6 @@ impl Fixture {
                 app_name: "LongFred",
                 fw_version: "0.1.0",
                 fn_to_dcc: std::array::from_fn(|k| u8::try_from(k).expect("fits in u8")),
-                hash_shows_functions: false,
                 compiled_networks: &[],
                 default_wit_ip: [192, 168, 4, 1],
                 default_wit_port: 2560,
@@ -70,6 +71,8 @@ impl Fixture {
             battery: None,
             battery_history: heapless::Vec::new(),
             link: LinkView::default(),
+            speed_multiplier: SpeedMultiplier::default(),
+            held_speed: None,
         }
     }
 
@@ -80,10 +83,10 @@ impl Fixture {
                 current: 0,
                 roster: &self.roster,
                 effective_loco_source: longfred_proto::LocoSource::AddressOnly,
-                track_power: TrackPower::Unknown,
                 persist: &self.persist,
                 message: None,
-                speed_multiplier: 1,
+                speed_multiplier: self.speed_multiplier,
+                held_speed: self.held_speed,
                 max_throttles: 2,
                 dead_man_switch_on: true,
             },
@@ -209,8 +212,8 @@ fn menu_extras_pushes_stack() {
     let mut router = Router::new(&LONGFRED, ScreenId::Menu);
     {
         let mut cx = fx.ctx();
-        // items are 1-based numbered: 6 = Extras (index 5)
-        let _ = router.handle(InputEvent::Digit('6'), &mut cx);
+        // items are 1-based numbered: 4 = Extras (index 3)
+        let _ = router.handle(InputEvent::Digit('4'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Extras);
     {
@@ -276,7 +279,7 @@ fn extras_ok_opens_device() {
 fn extras_last_row_opens_diagnostics() {
     let mut fx = Fixture::new();
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
-    for _ in 0..8 {
+    for _ in 0..7 {
         let mut cx = fx.ctx();
         let _ = router.handle(InputEvent::Nav(NavDir::Down), &mut cx);
     }
@@ -284,14 +287,14 @@ fn extras_last_row_opens_diagnostics() {
         let cx = fx.ctx();
         let view = router.view(&cx);
         assert!(
-            grid_line(&view, 3).starts_with("9:"),
-            "diagnostics row should be numbered 9, got {}",
-            grid_line(&view, 3)
+            grid_line(&view, 2).starts_with("8:"),
+            "diagnostics row should be numbered 8, got {}",
+            grid_line(&view, 2)
         );
         assert!(
-            grid_line(&view, 3).contains("Diagnostics"),
+            grid_line(&view, 2).contains("Diagnostics"),
             "got {}",
-            grid_line(&view, 3)
+            grid_line(&view, 2)
         );
     }
     {
@@ -318,7 +321,7 @@ fn extras_slot_count_saves_and_overlays() {
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('4'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::SlotCountEdit);
     let intents = {
@@ -341,7 +344,7 @@ fn extras_slot_count_rejects_zero() {
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('4'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
     }
     let intents = {
         let mut cx = fx.ctx();
@@ -353,13 +356,13 @@ fn extras_slot_count_rejects_zero() {
 }
 
 #[test]
-fn extras_star_nine_opens_diagnostics() {
+fn extras_star_eight_opens_diagnostics() {
     let mut fx = Fixture::new();
     let mut router = Router::new(&MARKWTECH, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
         let _ = router.handle(InputEvent::Digit('*'), &mut cx);
-        let _ = router.handle(InputEvent::Digit('9'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('8'), &mut cx);
         let view = router.view(&cx);
         assert!(
             grid_line(&view, 0).contains('*'),
@@ -372,12 +375,12 @@ fn extras_star_nine_opens_diagnostics() {
 }
 
 #[test]
-fn extras_fn_nine_opens_diagnostics() {
+fn extras_fn_eight_opens_diagnostics() {
     let mut fx = Fixture::new();
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::FnPress(9), &mut cx);
+        let _ = router.handle(InputEvent::FnPress(8), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Diagnostics);
 }
@@ -399,7 +402,7 @@ fn extras_roster_opens_choice_static() {
     use longfred_proto::persist::RosterMode;
     let mut fx = Fixture::new();
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
-    for _ in 0..6 {
+    for _ in 0..5 {
         let mut cx = fx.ctx();
         let _ = router.handle(InputEvent::Nav(NavDir::Down), &mut cx);
     }
@@ -414,17 +417,6 @@ fn extras_roster_opens_choice_static() {
     };
     assert!(intents.contains(&Intent::SetRosterMode(RosterMode::Static)));
     assert_eq!(router.screen_id(), ScreenId::Extras);
-}
-
-#[test]
-fn menu_digit_opens_function_list() {
-    let mut fx = Fixture::new();
-    let mut router = Router::new(&LONGFRED, ScreenId::Menu);
-    {
-        let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('1'), &mut cx);
-    }
-    assert_eq!(router.screen_id(), ScreenId::FunctionList);
 }
 
 #[test]
@@ -873,7 +865,7 @@ fn server_menu_manual_opens_proto_then_z21_port() {
     let mut router = Router::new(&LONGFRED, ScreenId::Menu);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('2'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::ServerMenu);
     {
@@ -1016,10 +1008,10 @@ fn diagnostics_rssi_and_ping_chart_pages() {
 #[test]
 fn menu_digit_index_opens_expected_screen() {
     for (digit, want) in [
-        ('1', ScreenId::FunctionList),
-        ('2', ScreenId::AddrEdit),
-        ('3', ScreenId::ServerMenu),
-        ('6', ScreenId::Extras),
+        ('1', ScreenId::AddrEdit),
+        ('2', ScreenId::ServerMenu),
+        ('3', ScreenId::SpeedMultiplier),
+        ('4', ScreenId::Extras),
     ] {
         let mut fx = Fixture::new();
         let mut router = Router::new(&LONGFRED, ScreenId::Menu);
@@ -1032,13 +1024,13 @@ fn menu_digit_index_opens_expected_screen() {
 }
 
 #[test]
-fn menu_digit_two_opens_roster_when_server_source() {
+fn menu_digit_one_opens_roster_when_server_source() {
     let mut fx = Fixture::new();
     let mut router = Router::new(&LONGFRED, ScreenId::Menu);
     {
         let mut cx = fx.ctx();
         cx.drive.effective_loco_source = longfred_proto::LocoSource::ServerRoster;
-        let _ = router.handle(InputEvent::Digit('2'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('1'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::RosterList);
 }
@@ -1126,7 +1118,7 @@ fn stack_overflow_drops_oldest() {
         ScreenId::Diagnostics,
         ScreenId::FirmwareUpdate,
         ScreenId::WifiSettings,
-        ScreenId::FunctionList,
+        ScreenId::SpeedMultiplier,
         ScreenId::RosterList,
         ScreenId::DirectCommands,
         ScreenId::Diagnostics,
@@ -1270,30 +1262,79 @@ fn overlay_skips_empty_and_whitespace() {
 }
 
 #[test]
-fn menu_speed_mult_shows_overlay_and_returns_to_throttle() {
+fn speed_steps_list_starts_on_the_value_in_use() {
     let mut fx = Fixture::new();
+    fx.speed_multiplier = SpeedMultiplier::X4;
     let mut router = Router::new(&LONGFRED, ScreenId::Menu);
-    let intents = {
-        let mut cx = fx.ctx();
-        router.handle(InputEvent::Digit('4'), &mut cx)
-    };
-    assert!(intents.contains(&Intent::Action(Action::SpeedMultiplier)));
+    let _ = handle(&mut router, &mut fx, InputEvent::Digit('3'));
+    let view = router.view(&fx.ctx());
+    assert_eq!(grid_line(&view, 0), "Speed steps");
+    for (row, label) in (1..).zip(["0.5x", "1x", "2x", "4x", "8x"]) {
+        assert_eq!(grid_line(&view, row), label);
+    }
+    let intents = handle(&mut router, &mut fx, InputEvent::Ok);
+    assert_eq!(
+        intents.as_slice(),
+        &[Intent::Action(Action::SetSpeedMultiplier(
+            SpeedMultiplier::X4
+        ))]
+    );
     assert_eq!(router.screen_id(), ScreenId::Throttle);
-    let cx = fx.ctx();
-    assert_eq!(overlay_first_line(&router.view(&cx)), "Speed x2");
+    assert_eq!(
+        overlay_first_line(&router.view(&fx.ctx())),
+        "Speed steps: 4x"
+    );
 }
 
 #[test]
-fn menu_power_shows_overlay_on() {
+fn speed_steps_keys_pick_the_value_that_starts_with_the_digit() {
+    for (k, m) in [
+        (0, SpeedMultiplier::Half),
+        (1, SpeedMultiplier::X1),
+        (2, SpeedMultiplier::X2),
+        (4, SpeedMultiplier::X4),
+        (8, SpeedMultiplier::X8),
+    ] {
+        for ev in [
+            InputEvent::FnPress(k),
+            InputEvent::Digit(char::from(b'0' + k)),
+        ] {
+            let mut fx = Fixture::new();
+            let mut router = Router::new(&LONGFRED, ScreenId::SpeedMultiplier);
+            let intents = handle(&mut router, &mut fx, ev);
+            assert_eq!(
+                intents.as_slice(),
+                &[Intent::Action(Action::SetSpeedMultiplier(m))],
+                "{ev:?}"
+            );
+        }
+    }
     let mut fx = Fixture::new();
+    let mut router = Router::new(&LONGFRED, ScreenId::SpeedMultiplier);
+    assert!(handle(&mut router, &mut fx, InputEvent::FnPress(3)).is_empty());
+    assert_eq!(router.screen_id(), ScreenId::SpeedMultiplier);
+}
+
+#[test]
+fn speed_steps_fit_and_go_back_on_a_small_panel() {
+    let mut fx = Fixture::new();
+    fx.env.geometry = LAYOUT_128X32;
     let mut router = Router::new(&LONGFRED, ScreenId::Menu);
-    let intents = {
-        let mut cx = fx.ctx();
-        router.handle(InputEvent::Digit('5'), &mut cx)
-    };
-    assert!(intents.contains(&Intent::Action(Action::PowerToggle)));
-    let cx = fx.ctx();
-    assert_eq!(overlay_first_line(&router.view(&cx)), "Trk power ON");
+    let _ = handle(&mut router, &mut fx, InputEvent::Digit('3'));
+    for _ in 0..3 {
+        let _ = handle(&mut router, &mut fx, InputEvent::Nav(NavDir::Down));
+    }
+    let intents = handle(&mut router, &mut fx, InputEvent::Ok);
+    assert_eq!(
+        intents.as_slice(),
+        &[Intent::Action(Action::SetSpeedMultiplier(
+            SpeedMultiplier::X8
+        ))]
+    );
+    let mut router = Router::new(&LONGFRED, ScreenId::Menu);
+    let _ = handle(&mut router, &mut fx, InputEvent::Digit('3'));
+    let _ = handle(&mut router, &mut fx, InputEvent::Back);
+    assert_eq!(router.screen_id(), ScreenId::Menu);
 }
 
 #[test]
@@ -1302,7 +1343,7 @@ fn extras_dead_man_opens_choice_and_off_toggles() {
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('2'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Choice);
     {
@@ -1327,32 +1368,32 @@ fn extras_digit_shortcuts_match_label_numbers() {
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('2'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Choice);
     fx = Fixture::new();
     router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('4'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::SlotCountEdit);
     fx = Fixture::new();
     router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('6'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('5'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Language);
 }
 
 #[test]
-fn extras_digit_zero_opens_battery() {
+fn extras_digit_nine_opens_battery() {
     let mut fx = Fixture::new();
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('0'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('9'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Battery);
     let view = router.view(&fx.ctx());
@@ -1360,14 +1401,38 @@ fn extras_digit_zero_opens_battery() {
 }
 
 #[test]
-fn extras_fn_zero_opens_battery() {
+fn extras_fn_nine_opens_battery() {
     let mut fx = Fixture::new();
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::FnPress(0), &mut cx);
+        let _ = router.handle(InputEvent::FnPress(9), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Battery);
+}
+
+#[test]
+fn a_new_ap_password_needs_a_second_choice() {
+    let open = |fx: &mut Fixture| {
+        let mut router = Router::new(&LONGFRED, ScreenId::Extras);
+        let intents = handle(&mut router, fx, InputEvent::FnPress(0));
+        assert!(intents.is_empty(), "{intents:?}");
+        assert_eq!(router.screen_id(), ScreenId::Choice);
+        router
+    };
+    let mut fx = Fixture::new();
+    // The same key again, the preselected row and Back all keep the password.
+    let mut router = open(&mut fx);
+    assert!(handle(&mut router, &mut fx, InputEvent::FnPress(0)).is_empty());
+    for ev in [InputEvent::Ok, InputEvent::Back] {
+        let mut router = open(&mut fx);
+        assert!(handle(&mut router, &mut fx, ev).is_empty());
+        assert_eq!(router.screen_id(), ScreenId::Extras);
+    }
+    let mut router = open(&mut fx);
+    let intents = handle(&mut router, &mut fx, InputEvent::FnPress(2));
+    assert_eq!(intents.as_slice(), &[Intent::RegenerateApPsk]);
+    assert_eq!(router.screen_id(), ScreenId::Throttle);
 }
 
 #[test]
@@ -1399,7 +1464,7 @@ fn battery_left_returns_to_extras() {
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('0'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('9'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Battery);
     {
@@ -1413,23 +1478,16 @@ fn battery_left_returns_to_extras() {
 fn menu_pl_footer_keeps_extras_visible_on_64() {
     let mut fx = Fixture::new();
     fx.strings = strings(Language::Pl, HintSet::Joystick);
-    let mut router = Router::new(&LONGFRED, ScreenId::Menu);
+    let router = Router::new(&LONGFRED, ScreenId::Menu);
     let view = router.view(&fx.ctx());
-    assert_eq!(grid_line(&view, 5), "5:Zasilanie");
-    assert_eq!(grid_line(&view, 6), "Nav OK  Fn+cyfry  Wst");
-    assert!(grid_line(&view, 1).starts_with("1:"));
-    assert!(grid_line(&view, 4).starts_with("4:"));
-    for _ in 0..5 {
-        let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Nav(NavDir::Down), &mut cx);
-    }
-    let view = router.view(&fx.ctx());
-    assert_eq!(grid_line(&view, 1), "6:Dodatkowe");
+    assert_eq!(grid_line(&view, 3), "3:Mnoznik predkosci");
+    assert_eq!(grid_line(&view, 4), "4:Dodatkowe");
+    assert!(grid_line(&view, 5).is_empty());
     assert_eq!(grid_line(&view, 6), "Nav OK  Fn+cyfry  Wst");
 }
 
 #[test]
-fn menu_pl_footer_pages_on_32_and_digit_five_selects_power() {
+fn menu_pl_footer_pages_on_32_and_digits_reach_the_next_page() {
     let mut fx = Fixture::new();
     fx.env.geometry = LAYOUT_128X32;
     fx.strings = strings(Language::Pl, HintSet::Joystick);
@@ -1442,22 +1500,22 @@ fn menu_pl_footer_pages_on_32_and_digit_five_selects_power() {
     assert!(!grid_line(&view, 2).contains("Dodatkowe"));
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('5'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
     }
-    assert_eq!(router.screen_id(), ScreenId::Throttle);
+    assert_eq!(router.screen_id(), ScreenId::SpeedMultiplier);
     fx = Fixture::new();
     fx.env.geometry = LAYOUT_128X32;
     fx.strings = strings(Language::Pl, HintSet::Joystick);
     router = Router::new(&LONGFRED, ScreenId::Menu);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('6'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('4'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Extras);
 }
 
 #[test]
-fn extras_no_footer_three_rows_on_32_and_digit_zero_opens_language() {
+fn extras_no_footer_three_rows_on_32_and_digit_five_opens_language() {
     let mut fx = Fixture::new();
     fx.env.geometry = LAYOUT_128X32;
     let mut router = Router::new(&LONGFRED, ScreenId::Extras);
@@ -1468,7 +1526,7 @@ fn extras_no_footer_three_rows_on_32_and_digit_zero_opens_language() {
     assert!(grid_line(&view, 4).is_empty());
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('6'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('5'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::Language);
 }
@@ -1479,7 +1537,7 @@ fn server_menu_reconnect_without_saved_shows_overlay() {
     let mut router = Router::new(&LONGFRED, ScreenId::Menu);
     {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('2'), &mut cx);
     }
     assert_eq!(router.screen_id(), ScreenId::ServerMenu);
     let intents = {
@@ -1682,8 +1740,8 @@ fn switch_to_wifi_digit_one_emits_intent_and_shifts_shortcuts() {
     assert!(intents.contains(&Intent::SwitchToWifi));
     assert_eq!(router.screen_id(), ScreenId::Throttle);
 
-    // Shortcuts move down by one: '2' is now Function, '7' Extras.
-    for (digit, want) in [('2', ScreenId::FunctionList), ('7', ScreenId::Extras)] {
+    // Shortcuts move down by one: '2' is now the address, '5' Extras.
+    for (digit, want) in [('2', ScreenId::AddrEdit), ('5', ScreenId::Extras)] {
         let mut fx = Fixture::new();
         fx.link = loconet(false);
         let mut router = Router::new(&LONGFRED, ScreenId::Menu);
@@ -1702,7 +1760,7 @@ fn server_menu_is_refused_in_loconet_mode() {
     let mut router = Router::new(&LONGFRED, ScreenId::Menu);
     let view = {
         let mut cx = fx.ctx();
-        let _ = router.handle(InputEvent::Digit('3'), &mut cx);
+        let _ = router.handle(InputEvent::Digit('2'), &mut cx);
         router.view(&cx)
     };
     assert_eq!(router.screen_id(), ScreenId::Menu);
@@ -1783,7 +1841,21 @@ fn lever_centre_stops_the_loco() {
         let mut cx = fx.ctx();
         router.handle(InputEvent::DirectionNeutral, &mut cx)
     };
-    assert_eq!(intents.as_slice(), &[Intent::Action(Action::SpeedStop)]);
+    assert_eq!(intents.as_slice(), &[Intent::Action(Action::LeverCentre)]);
+}
+
+#[test]
+fn the_hud_shows_the_speed_that_waits_for_the_lever() {
+    let mut fx = Fixture::new();
+    with_loco(&mut fx);
+    let router = Router::new(&LONGFRED, ScreenId::Throttle);
+    for (held, shown) in [(Some(40), 40), (None, 0)] {
+        fx.held_speed = held;
+        let UiView::Throttle(t) = router.view(&fx.ctx()) else {
+            panic!("the drive screen");
+        };
+        assert_eq!((t.speed, t.held), (shown, held.is_some()));
+    }
 }
 
 #[test]
@@ -1793,12 +1865,12 @@ fn v1b_layout_128x64_with_joystick_profile_renders_menu() {
     fx.env.has_keypad = false;
     fx.link = loconet(false);
     let labels = menu_labels(&mut fx);
-    // Seven rows page on 128x64; the first page starts with the new row.
+    // All five rows fit on 128x64.
     assert!(
         labels.iter().any(|l| l.contains("Switch to WiFi")),
         "{labels:?}"
     );
-    assert!(labels.iter().any(|l| l.contains("Function")), "{labels:?}");
+    assert!(labels.iter().any(|l| l.contains("Extras")), "{labels:?}");
 }
 
 #[test]
@@ -1808,7 +1880,6 @@ fn joystick_push_confirms_rows_and_opens_the_menu_from_the_hud() {
     let mut router = Router::new(&LONGFRED, ScreenId::Throttle);
     let _ = handle(&mut router, &mut fx, InputEvent::Ok);
     assert_eq!(router.screen_id(), ScreenId::Menu);
-    let _ = handle(&mut router, &mut fx, InputEvent::Nav(NavDir::Down));
     let _ = handle(&mut router, &mut fx, InputEvent::Nav(NavDir::Down));
     let _ = handle(&mut router, &mut fx, InputEvent::Ok);
     assert_eq!(router.screen_id(), ScreenId::ServerMenu);
@@ -1868,7 +1939,6 @@ fn protocol_and_direct_fn_keys_pick_the_number_on_the_label() {
     for (k, action) in [
         (0, Action::Function(0)),
         (5, Action::NextThrottle),
-        (6, Action::SpeedMultiplier),
         (7, Action::DirectionReverse),
         (8, Action::EStop),
     ] {
@@ -1877,4 +1947,8 @@ fn protocol_and_direct_fn_keys_pick_the_number_on_the_label() {
         let intents = handle(&mut router, &mut fx, InputEvent::FnPress(k));
         assert_eq!(intents.as_slice(), &[Intent::Action(action)], "F{k}");
     }
+    let mut fx = Fixture::new();
+    let mut router = Router::new(&LONGFRED, ScreenId::DirectCommands);
+    let _ = handle(&mut router, &mut fx, InputEvent::FnPress(6));
+    assert_eq!(router.screen_id(), ScreenId::SpeedMultiplier);
 }

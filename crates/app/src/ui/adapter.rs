@@ -55,7 +55,6 @@ pub fn ui_env() -> UiEnv {
         app_name: i18n::APP_NAME,
         fw_version: i18n::FW_VERSION,
         fn_to_dcc: buttons::FN_TO_DCC,
-        hash_shows_functions: buttons::HASH_SHOWS_FUNCTIONS_INSTEAD_OF_KEY_DEFS,
         compiled_networks: network::NETWORKS,
         default_wit_ip: network::DEFAULT_WIT_IP,
         default_wit_port: network::DEFAULT_WIT_PORT,
@@ -70,7 +69,6 @@ pub fn ui_env() -> UiEnv {
 
 pub fn init_session() -> UiSession {
     let mut session = UiSession::new();
-    session.hash_functions = buttons::HASH_SHOWS_FUNCTIONS_INSTEAD_OF_KEY_DEFS;
     session.battery_mode = if power::USE_BATTERY_TEST {
         if power::USE_BATTERY_PERCENT_WITH_ICON {
             BatteryMode::IconPercent
@@ -271,10 +269,10 @@ pub fn screen_ctx<'a>(
             current: state.current,
             roster: state.roster.as_slice(),
             effective_loco_source: state.effective_loco_source,
-            track_power: state.track_power,
             persist: &state.persist,
             message: state.active_broadcast(),
-            speed_multiplier: state.speed_multiplier,
+            speed_multiplier: state.persist.speed_multiplier,
+            held_speed: state.held_speed(),
             max_throttles: state.max_throttles,
             dead_man_switch_on: state.dead_man_switch_on,
         },

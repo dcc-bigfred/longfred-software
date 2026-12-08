@@ -222,6 +222,16 @@ fn stroke_on() -> PrimitiveStyle<BinaryColor> {
         .build()
 }
 
+/// Two bars in place of the arrow: the loco stands, the speed waits.
+fn draw_pause(display: &mut Display, x: i32, y: i32) {
+    for dx in [0, 4] {
+        Rectangle::new(Point::new(x + dx, y), Size::new(2, 10))
+            .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+            .draw(display)
+            .ok();
+    }
+}
+
 fn draw_direction_arrow(display: &mut Display, forward: bool, x: i32, y: i32) {
     const W: i32 = 11;
     const H: i32 = 6;
@@ -387,7 +397,11 @@ fn draw_throttle_standard(
         .draw(display)
         .ok();
 
-    draw_direction_arrow(display, t.forward, 76, 4);
+    if t.held {
+        draw_pause(display, 79, 2);
+    } else {
+        draw_direction_arrow(display, t.forward, 76, 4);
+    }
     draw_conn_icon(display, t.conn, 94, 2);
 
     if let Some(pct) = t.battery {
@@ -438,7 +452,11 @@ fn draw_throttle_mini(
         .draw(display)
         .ok();
 
-    let dir = if t.forward { "F" } else { "R" };
+    let dir = match (t.held, t.forward) {
+        (true, _) => "||",
+        (false, true) => "F",
+        (false, false) => "R",
+    };
     Text::with_baseline(dir, Point::new(40, 2), text_style, Baseline::Top)
         .draw(display)
         .ok();

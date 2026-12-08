@@ -11,7 +11,7 @@ use crate::session::{ChoiceKind, NetField};
 use crate::view::UiView;
 use crate::widgets::PagedList;
 
-/// Generic numbered picker (dead-man, roster source, how to connect, IP mode).
+/// Generic numbered picker (dead-man, roster source, how to connect, IP mode, AP password).
 pub struct ChoiceScreen {
     list: PagedList,
 }
@@ -45,6 +45,10 @@ impl ChoiceScreen {
                 let _ = v.push(cx.s.msg_net_dhcp);
                 let _ = v.push(cx.s.msg_net_static);
             }
+            ChoiceKind::ApPassword => {
+                let _ = v.push(cx.s.choice_ap_password_keep);
+                let _ = v.push(cx.s.choice_ap_password_change);
+            }
         }
         v
     }
@@ -55,6 +59,7 @@ impl ChoiceScreen {
             ChoiceKind::RosterSource => cx.s.choice_roster,
             ChoiceKind::ServerConnect => cx.s.choice_connection,
             ChoiceKind::IpMode => cx.s.wifi_address,
+            ChoiceKind::ApPassword => cx.s.extras_ap_password,
         }
     }
 
@@ -66,7 +71,7 @@ impl ChoiceScreen {
                 RosterMode::Static => 1,
                 RosterMode::AddressOnly => 2,
             },
-            ChoiceKind::ServerConnect => 0,
+            ChoiceKind::ServerConnect | ChoiceKind::ApPassword => 0,
             ChoiceKind::IpMode => usize::from(cx.drive.persist.network.is_some_and(|n| !n.dhcp)),
         }
     }
@@ -99,6 +104,15 @@ impl ChoiceScreen {
                     cx.session.server_digits.clear();
                     cx.session.server_entry_from_list = false;
                     nav.go(ScreenId::ServerProto);
+                }
+            }
+            ChoiceKind::ApPassword => {
+                if idx == 1 {
+                    nav.emit(Intent::RegenerateApPsk);
+                    nav.overlay(cx.s.overlay_ap_password_new);
+                    nav.root(ScreenId::Throttle);
+                } else {
+                    nav.back();
                 }
             }
             ChoiceKind::IpMode => {

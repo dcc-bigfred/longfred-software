@@ -1,5 +1,6 @@
 //! NVS persistence record serialization (host-testable).
 
+use crate::action::SpeedMultiplier;
 use crate::caps::LocoSource;
 use crate::command::{LocoId, Protocol};
 
@@ -36,6 +37,7 @@ const TAG_AP_PSK: u8 = 12;
 const TAG_PMK_CACHE: u8 = 13;
 const TAG_DISPLAY: u8 = 14;
 const TAG_NET_CHANNELS: u8 = 15;
+const TAG_SPEED_MULTIPLIER: u8 = 16;
 
 /// Soft-AP WPA2 passphrase length (8 chars `[a-z0-9]`, generated on first boot).
 pub const AP_PSK_LEN: usize = 8;
@@ -373,6 +375,8 @@ pub struct PersistRecord {
     pub pmk_cache: Option<PmkCacheEntry>,
     /// Display options (v6).
     pub display: DisplaySettings,
+    /// Size of one encoder step.
+    pub speed_multiplier: SpeedMultiplier,
     /// Channels of the last joined network (v6 extension tag).
     pub net_channels: Option<NetChannels>,
 }
@@ -397,6 +401,7 @@ impl Default for PersistRecord {
             ap_psk: heapless::String::new(),
             pmk_cache: None,
             display: DisplaySettings::default(),
+            speed_multiplier: SpeedMultiplier::default(),
             net_channels: None,
         }
     }
@@ -560,6 +565,10 @@ impl PersistRecord {
             payload[..4].copy_from_slice(&n.key.to_le_bytes());
             payload[4..4 + n.channels.len()].copy_from_slice(&n.channels);
             off = write_ext(buf, off, TAG_NET_CHANNELS, &payload[..4 + n.channels.len()])?;
+        }
+        if self.speed_multiplier != SpeedMultiplier::default() {
+            let v = self.speed_multiplier.as_u8();
+            off = write_ext(buf, off, TAG_SPEED_MULTIPLIER, &[v])?;
         }
 
         let crc = crc32(&buf[0..off]);
@@ -791,6 +800,11 @@ impl PersistRecord {
                 {
                     let key = u32::from_le_bytes([k[0], k[1], k[2], k[3]]);
                     self.net_channels = Some(NetChannels { key, channels });
+                }
+            }
+            TAG_SPEED_MULTIPLIER => {
+                if let Some(m) = payload.first().and_then(|v| SpeedMultiplier::from_u8(*v)) {
+                    self.speed_multiplier = m;
                 }
             }
             _ => {}
@@ -1331,6 +1345,27 @@ mod tests {
         let n = rec.encode(&mut buf).unwrap();
         let decoded = PersistRecord::decode(&buf[..n]).unwrap();
         assert_eq!(decoded, rec);
+    }
+
+    #[test]
+    fn speed_multiplier_roundtrip_and_bad_value() {
+        for m in SpeedMultiplier::ALL {
+            let rec = PersistRecord {
+                speed_multiplier: m,
+                ..PersistRecord::default()
+            };
+            let mut buf = [0u8; 512];
+            let n = rec.encode(&mut buf).unwrap();
+            let back = PersistRecord::decode(&buf[..n]).unwrap();
+            assert_eq!(back.speed_multiplier, m);
+        }
+        let buf = encode_patched(
+            &PersistRecord::default(),
+            VERSION,
+            &[TAG_SPEED_MULTIPLIER, 1, 9],
+        );
+        let back = PersistRecord::decode(&buf).unwrap();
+        assert_eq!(back.speed_multiplier, SpeedMultiplier::X1);
     }
 
     #[test]

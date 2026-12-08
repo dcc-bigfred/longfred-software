@@ -2,7 +2,7 @@
 
 pub use longfred_proto::model::{
     MAX_LOCOS, MAX_SPEED, RosterEntry, SHORT_DCC_ADDRESS_LIMIT, ThrottleSlot, opposite,
-    throttle_char, throttle_index, track_power_on,
+    throttle_char, throttle_index,
 };
 
 /// UI state snapshot (Watch) — primitive fields / short strings only.

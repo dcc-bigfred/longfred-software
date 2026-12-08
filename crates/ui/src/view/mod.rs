@@ -270,19 +270,6 @@ pub fn fill_list_page(
     list: &crate::widgets::PagedList,
     height: u16,
 ) {
-    fill_list_page_invert(g, items, list, height, |local, _global| {
-        local == list.cursor
-    });
-}
-
-/// Like [`fill_list_page`], with a custom invert predicate `(local, global) -> bool`.
-pub fn fill_list_page_invert<F: Fn(usize, usize) -> bool>(
-    g: &mut GridView,
-    items: &[&str],
-    list: &crate::widgets::PagedList,
-    height: u16,
-    invert: F,
-) {
     g.foot_line = list.footer;
     let slots = list_slots_for(height, list.footer);
     let col = col_chars();
@@ -301,7 +288,7 @@ pub fn fill_list_page_invert<F: Fn(usize, usize) -> bool>(
         if slot_i + chunks.len() > slots.len() {
             break;
         }
-        let inv = invert(local, global);
+        let inv = local == list.cursor;
         for (ci, chunk) in chunks.iter().enumerate() {
             g.set(slots[slot_i], chunk.as_str(), ci == 0 && inv);
             slot_i += 1;
@@ -350,6 +337,8 @@ pub struct ThrottleView {
     pub list_index: Option<(u8, u8)>,
     /// Speed step `0..=126`.
     pub speed: u8,
+    /// Direction lever in the centre: the loco stands, `speed` waits.
+    pub held: bool,
     /// `true` = forward.
     pub forward: bool,
     /// Consist size (1 = single loco).
@@ -375,6 +364,7 @@ impl Default for ThrottleView {
         Self {
             list_index: None,
             speed: 0,
+            held: false,
             forward: true,
             consist_len: 0,
             conn: ConnState::Disconnected,

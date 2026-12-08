@@ -22,9 +22,7 @@
 use crate::adapter::WireBuf;
 use crate::command::{ClientCommand, LocoId};
 use crate::events::ServerEvent;
-use crate::model::{
-    Direction, LocoAddr, LongText, MAX_FUNCTIONS, MAX_THROTTLES, TrackPower, throttle_char,
-};
+use crate::model::{Direction, LocoAddr, LongText, MAX_FUNCTIONS, MAX_THROTTLES, throttle_char};
 
 use super::framer::{FrameEvent, LnFramer};
 use super::msg::{ImmPacket, LnBytes, LnMsg, opc};
@@ -143,7 +141,6 @@ pub struct LnAdapter {
     entries: heapless::Vec<Entry, MAX_THROTTLES>,
     tx: heapless::Vec<LnBytes, TX_QUEUE>,
     framer: LnFramer,
-    track_power: Option<bool>,
     last_imm: Option<PendingImm>,
     retry_imm: bool,
 }
@@ -158,7 +155,6 @@ impl LnAdapter {
             entries: heapless::Vec::new(),
             tx: heapless::Vec::new(),
             framer: LnFramer::new(),
-            track_power: None,
             last_imm: None,
             retry_imm: false,
         }
@@ -287,9 +283,6 @@ impl LnAdapter {
             ClientCommand::SetFunction {
                 throttle, func, on, ..
             } => self.set_function(*throttle, *func, *on, out),
-            ClientCommand::TrackPower(on) => {
-                put(out, if *on { &LnMsg::GpOn } else { &LnMsg::GpOff });
-            }
             ClientCommand::Steal { throttle, .. } => {
                 if let Some(e) = self.entry_mut(*throttle)
                     && let State::StealPending { slot } = e.state
@@ -325,8 +318,6 @@ impl LnAdapter {
     /// Handle one decoded message.
     pub fn on_message(&mut self, msg: &LnMsg, emit: &mut dyn FnMut(ServerEvent)) {
         match msg {
-            LnMsg::GpOn => self.set_track_power(true, emit),
-            LnMsg::GpOff => self.set_track_power(false, emit),
             LnMsg::Idle => {
                 let mut text = LongText::new();
                 let _ = text.push_str("E-STOP");
@@ -504,7 +495,6 @@ impl LnAdapter {
         if s.slot == 0 || s.slot >= 0x70 {
             return;
         }
-        self.set_track_power(s.track_power_on(), emit);
         for i in 0..self.entries.len() {
             let e = self.entries[i];
             let ours = s.addr == ln_addr(e.loco);
@@ -802,17 +792,6 @@ impl LnAdapter {
         e.attempts = 1;
         let addr = ln_addr(e.loco);
         self.queue(LnMsg::LocoAdr { addr });
-    }
-
-    fn set_track_power(&mut self, on: bool, emit: &mut dyn FnMut(ServerEvent)) {
-        if self.track_power != Some(on) {
-            self.track_power = Some(on);
-            emit(ServerEvent::TrackPower(if on {
-                TrackPower::On
-            } else {
-                TrackPower::Off
-            }));
-        }
     }
 
     fn queue(&mut self, msg: LnMsg) {

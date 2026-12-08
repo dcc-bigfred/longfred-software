@@ -48,7 +48,7 @@ impl DirectItem {
         match self {
             Self::Function => nav.emit(Intent::Action(Action::Function(0))),
             Self::NextThrottle => nav.emit(Intent::Action(Action::NextThrottle)),
-            Self::SpeedMult => nav.emit(Intent::Action(Action::SpeedMultiplier)),
+            Self::SpeedMult => nav.go(ScreenId::SpeedMultiplier),
             Self::Reverse => nav.emit(Intent::Action(Action::DirectionReverse)),
             Self::EStop => nav.emit(Intent::Action(Action::EStop)),
             Self::Back => nav.root(ScreenId::Throttle),

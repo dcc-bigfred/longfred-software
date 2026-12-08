@@ -8,7 +8,7 @@ use longfred_proto::events::ServerEvent;
 use longfred_proto::loconet::msg::{ImmPacket, LnMsg, opc};
 use longfred_proto::loconet::slot::{SlotData, SlotStatus, SpeedSteps};
 use longfred_proto::loconet::{LnAdapter, split_messages};
-use longfred_proto::model::{Direction, ShortText, TrackPower};
+use longfred_proto::model::{Direction, ShortText};
 
 const OUR_ID: u16 = 0x1234;
 
@@ -275,7 +275,6 @@ fn acquire_free_slot_claims_it_with_128_steps_and_our_id() {
         throttle: '0',
         speed: 0
     }));
-    assert!(ev.contains(&ServerEvent::TrackPower(TrackPower::On)));
 }
 
 #[test]
@@ -313,15 +312,13 @@ fn drive_speed_direction_and_functions() {
 }
 
 #[test]
-fn track_power_commands() {
+fn track_power_messages_are_ignored() {
     let mut r = Rig::new();
-    r.cmd(ClientCommand::TrackPower(false));
-    assert!(!r.cs.trk_on);
-    r.cmd(ClientCommand::TrackPower(true));
-    assert!(r.cs.trk_on);
     let mut ev = Vec::new();
-    r.ad.decode(&LnMsg::GpOff.encode(), &mut |e| ev.push(e));
-    assert_eq!(ev, vec![ServerEvent::TrackPower(TrackPower::Off)]);
+    for msg in [LnMsg::GpOff, LnMsg::GpOn] {
+        r.ad.decode(&msg.encode(), &mut |e| ev.push(e));
+    }
+    assert!(ev.is_empty(), "{ev:?}");
 }
 
 #[test]

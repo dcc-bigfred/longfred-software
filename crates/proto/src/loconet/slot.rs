@@ -136,12 +136,6 @@ impl SlotData {
             id: ((w[10] as u16) << 7) | w[9] as u16,
         }
     }
-
-    /// Track power bit (TRK D0: global power on).
-    #[must_use]
-    pub const fn track_power_on(&self) -> bool {
-        self.trk & 0x01 != 0
-    }
 }
 
 /// LocoNet speed value meaning emergency stop.

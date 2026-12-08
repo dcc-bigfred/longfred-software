@@ -65,7 +65,7 @@ Upload from the pairing page or `POST /api/v1/firmware`. After a successful writ
 
 ### STA / LAN path
 
-**Extras → Firmware update** (encoder; digits 0–9 stay on the other extras items). OK toggles HTTP on the layout IPv4, port 80. The device announces `_longfred-ota._tcp.local`. Open `http://<sta-ip>/` and upload `.app.bin`. **Back** (and sleep) turn HTTP and mDNS off. After STA OTA the device reboots onto layout Wi‑Fi (`programming_mode` stays false).
+**Extras → Firmware update**. OK toggles HTTP on the layout IPv4, port 80. The device announces `_longfred-ota._tcp.local`. Open `http://<sta-ip>/` and upload `.app.bin`. **Back** (and sleep) turn HTTP and mDNS off. After STA OTA the device reboots onto layout Wi‑Fi (`programming_mode` stays false).
 
 ## HTTP API
 
