@@ -456,7 +456,7 @@ fn spawn_station(
     spawn_or_reset!(spawner, longfred_app::net::session::task(stack), "session");
     spawn_or_reset!(
         spawner,
-        longfred_app::net::pairing_http::task(stack),
+        longfred_app::net::handset_http::task(stack),
         "pairing-http"
     );
     spawn_or_reset!(spawner, longfred_app::net::mdns::task(stack, ""), "mdns");
@@ -475,7 +475,7 @@ fn spawn_programming(
     u2: &'static Mutex<NoopRawMutex, Nor>,
 ) {
     longfred_app::ui::i18n::set_language(rec.language);
-    let ssid = provisioning::ap_ssid_from_id(rec.device.id);
+    let ssid = provisioning::ap_ssid_from_uuid(&rec.device.uuid);
     let psk = rec.ap_psk.clone();
     log::info!("boot: programming mode, Soft-AP {}", ssid.as_str());
     let (stack, runner) = embassy_net::new(

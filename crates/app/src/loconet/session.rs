@@ -113,7 +113,7 @@ pub async fn run(mut uart: impl LnUart) -> ! {
             if active {
                 info!("loconet: session up");
                 let adapter = adapter.get_or_insert_with(|| {
-                    let throttle_id = DEVICE.try_get().map_or(0, |d| d.id);
+                    let throttle_id = DEVICE.try_get().unwrap_or_default().uuid.loconet_id();
                     Adapter::LocoNet(LnAdapter::new(throttle_id))
                 });
                 adapter.on_connect(&mut out, &mut emit);

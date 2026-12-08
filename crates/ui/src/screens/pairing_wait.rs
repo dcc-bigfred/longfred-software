@@ -5,7 +5,7 @@ use crate::nav::{Nav, ScreenId};
 use crate::screen::Screen;
 use crate::view::UiView;
 
-/// Non-interactive wait while the adapter sends function digits.
+/// Wait for the server to check the entered code.
 pub struct PairingWaitScreen;
 
 impl Screen for PairingWaitScreen {

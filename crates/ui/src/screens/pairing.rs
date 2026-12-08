@@ -41,7 +41,7 @@ impl Screen for PairingScreen {
         let mut g = crate::view::GridView::new();
         g.set(0, cx.s.msg_pairing_code, false);
         g.set(2, self.kbd.preview().as_str(), false);
-        g.set(5, cx.s.hint_device_id_edit, false);
+        g.set(5, cx.s.hint_digit_edit, false);
         UiView::Grid(g)
     }
 

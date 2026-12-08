@@ -17,11 +17,10 @@ use longfred_ui::{AppEvent, Intent, UiSession};
 use crate::config::{self, power, sizes};
 use crate::domain::actions::Action;
 use crate::domain::boot::{self, Boot};
+use crate::domain::registration::{Next, Outcome, PairingCode, Proof, Saved};
 use crate::domain::state::{CMD_BUF, DomainState};
 use crate::input;
-use crate::net::pairing_http::{
-    HandsetHttpOp, PAIRING_HTTP_CTRL, PAIRING_HTTP_RESULT, PairingHttpRequest, PairingHttpResult,
-};
+use crate::net::handset_http::{PAIRING_CTRL, PAIRING_RESULT, PairingRequest, PairingResult};
 use crate::net::{
     self, CONN, ConnState, DEVICE, FOUND_SERVERS, MDNS_CTRL, NET_CONFIG_CTRL, NetStatus,
     PROTO_COMMANDS, PROTO_EVENTS, SERVER, STATE, ServerEndpoint, WIFI_CTRL, WIFI_HOSTNAME,
@@ -111,6 +110,11 @@ fn apply_persist(state: &mut DomainState, rec: PersistRecord) {
     let device = rec.device.clone();
     let hostname = rec.wifi_hostname.clone();
     let language = rec.language;
+    if rec.bigfred_login != state.persist.bigfred_login
+        || rec.bigfred_pin != state.persist.bigfred_pin
+    {
+        state.registration.start_over();
+    }
     state.load_persist(rec);
     crate::net::DEAD_MAN.sender().send(state.dead_man_switch_on);
     i18n::set_language(language);
@@ -198,10 +202,8 @@ fn interpret(
             }
         }
         Intent::Pair(code) => {
-            state.persist.bigfred_pairing_code = code.clone();
-            let _ = storage_tx.try_send(StorageCmd::SavePairingCode(code.clone()));
-            if out.push(ClientCommand::Pair { code }).is_err() {
-                warn!("domain: pairing command queue full");
+            if !state.registration.enter_code(code) {
+                state.show_message(adapter::strings_for(state).pair_connect_first);
             }
         }
         Intent::ReleaseAll => {
@@ -234,6 +236,7 @@ fn interpret(
                     port: s.port,
                     protocol: s.protocol,
                 };
+                state.registration.start_over();
                 persist_last_server(storage_tx, state, ep);
                 srv_tx.send(Some(ep));
             }
@@ -245,12 +248,14 @@ fn interpret(
                     port,
                     protocol: session.manual_protocol,
                 };
+                state.registration.start_over();
                 persist_last_server(storage_tx, state, ep);
                 srv_tx.send(Some(ep));
             }
         }
         Intent::ServerReconnect => {
             if let Some(saved) = state.persist.last_server {
+                state.registration.start_over();
                 srv_tx.send(Some(endpoint_from_saved(saved)));
             }
         }
@@ -271,15 +276,11 @@ fn interpret(
             NET_CONFIG_CTRL.signal(cfg);
             state.show_message(i18n::tr().saved_net);
         }
-        Intent::SaveDevice(device) => {
-            let _ = storage_tx.try_send(StorageCmd::SaveDevice(device.clone()));
-            DEVICE.sender().send(device.clone());
-            state.persist.device = device;
+        Intent::SaveDeviceName(name) => {
+            let _ = storage_tx.try_send(StorageCmd::SaveDeviceName(name.clone()));
+            state.persist.device.name = name;
+            DEVICE.sender().send(state.persist.device.clone());
             state.show_message(i18n::tr().saved_device);
-        }
-        Intent::RegenerateDeviceId => {
-            let _ = storage_tx.try_send(StorageCmd::RegenerateDeviceId);
-            state.show_message(i18n::tr().saved_new_id);
         }
         Intent::SetLanguage(lang) => {
             i18n::set_language(lang);
@@ -404,73 +405,108 @@ fn on_wifi_wizard(id: ScreenId) -> bool {
     )
 }
 
-fn has_pairing_creds(state: &DomainState) -> bool {
-    !state.persist.bigfred_login.is_empty() && !state.persist.bigfred_pin.is_empty()
+fn save_pairing_code(
+    state: &mut DomainState,
+    code: PairingCode,
+    storage_tx: &embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, StorageCmd, 4>,
+) {
+    if state.persist.bigfred_pairing_code == code {
+        return;
+    }
+    state.persist.bigfred_pairing_code = code.clone();
+    if storage_tx
+        .try_send(StorageCmd::SavePairingCode(code))
+        .is_err()
+    {
+        warn!("domain: storage queue full, pairing code not saved");
+    }
 }
 
-fn start_handset_http(state: &DomainState, op: HandsetHttpOp) -> bool {
-    let Some(endpoint) = SERVER.sender().try_get().flatten() else {
-        return false;
+/// Send a pairing request when one is due.
+fn poll_registration(ui: &mut adapter::UiWorld) -> Option<AppEvent> {
+    let now = Instant::now().as_millis();
+    let state = &mut ui.state;
+    let saved = Saved {
+        account: !state.persist.bigfred_login.is_empty() && !state.persist.bigfred_pin.is_empty(),
+        code: state.persist.bigfred_pairing_code.as_str(),
     };
-    if !endpoint.protocol.caps().supports_pairing() || !has_pairing_creds(state) {
-        return false;
+    let (proof, code) = match state.registration.poll(now, saved) {
+        Next::Nothing => return None,
+        Next::AskCode => return Some(AppEvent::PairingRequired),
+        Next::Send { proof, code } => (proof, code),
+    };
+    let (login, pin) = if proof == Proof::Account {
+        (
+            state.persist.bigfred_login.clone(),
+            state.persist.bigfred_pin.clone(),
+        )
+    } else {
+        Default::default()
+    };
+    let sent = SERVER.try_get().flatten().is_some_and(|endpoint| {
+        PAIRING_CTRL
+            .try_send(PairingRequest {
+                endpoint,
+                proof,
+                login,
+                pin,
+                code,
+                dhcp: state.persist.network.is_none_or(|n| n.dhcp),
+            })
+            .is_ok()
+    });
+    if !sent {
+        state.registration.lost(now);
+    } else if state.registration.is_visible() && proof != Proof::TypedCode {
+        state.show_message_for(
+            adapter::strings_for(state).msg_pairing,
+            longfred_ui::i18n::PAIRING_OVERLAY_TIMEOUT_MS,
+        );
     }
-    PAIRING_HTTP_CTRL
-        .try_send(PairingHttpRequest {
-            op,
-            endpoint,
-            login: state.persist.bigfred_login.clone(),
-            pin: state.persist.bigfred_pin.clone(),
-            device_id: state.persist.device.id_wire(),
-        })
-        .is_ok()
+    None
 }
 
-fn start_pairing_http(state: &DomainState) -> bool {
-    start_handset_http(state, HandsetHttpOp::Pair)
-}
-
-fn start_session_http(state: &DomainState) -> bool {
-    start_handset_http(state, HandsetHttpOp::Session)
-}
-
-fn show_pairing_overlay(ui: &mut adapter::UiWorld) {
-    ui.state.show_message_for(
-        adapter::strings_for(&ui.state).msg_pairing,
-        longfred_ui::i18n::PAIRING_OVERLAY_TIMEOUT_MS,
-    );
-}
-
-enum PairingStart {
-    Busy,
-    Overlay,
-    CodeDialog,
-}
-
-fn begin_pairing_flow(
-    state: &DomainState,
-    pairing_active: &mut bool,
-    pairing_http_tried: &mut bool,
-    pairing_user_initiated: &mut bool,
-    out: &mut heapless::Vec<ClientCommand, CMD_BUF>,
-) -> PairingStart {
-    if *pairing_active {
-        return PairingStart::Busy;
+/// Take the answer to a pairing request.
+fn on_pairing_result(
+    ui: &mut adapter::UiWorld,
+    result: PairingResult,
+    storage_tx: &embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, StorageCmd, 4>,
+) -> Option<AppEvent> {
+    let now = Instant::now().as_millis();
+    if SERVER.try_get().flatten() != Some(result.endpoint) {
+        ui.state.registration.lost(now);
+        return None;
     }
-    *pairing_user_initiated = false;
-    if !state.persist.bigfred_pairing_code.is_empty() {
-        *pairing_active = true;
-        let code = state.persist.bigfred_pairing_code.clone();
-        let _ = out.push(ClientCommand::Pair { code });
-        return PairingStart::Overlay;
+    let visible = ui.state.registration.is_visible();
+    let outcome = ui
+        .state
+        .registration
+        .answered(now, result.proof, &result.answer)?;
+    if matches!(outcome, Outcome::Ready | Outcome::AwaitStation) && result.proof != Proof::Account {
+        save_pairing_code(&mut ui.state, result.code, storage_tx);
     }
-    if !*pairing_http_tried && start_pairing_http(state) {
-        *pairing_active = true;
-        *pairing_http_tried = true;
-        return PairingStart::Overlay;
+    if outcome == Outcome::WrongCode && result.proof == Proof::SavedCode {
+        save_pairing_code(&mut ui.state, PairingCode::new(), storage_tx);
     }
-    *pairing_active = true;
-    PairingStart::CodeDialog
+    if outcome == Outcome::AwaitStation {
+        ui.state.forget_speeds();
+    } else if visible {
+        ui.router.dismiss_overlay();
+    }
+    let s = adapter::strings_for(&ui.state);
+    let message = match outcome {
+        Outcome::Ready | Outcome::AwaitStation => None,
+        Outcome::WrongAccount => Some(s.pair_wrong_account),
+        Outcome::AccountDisabled => Some(s.pair_account_disabled),
+        // A saved code just got old; the code screen follows when one is needed.
+        Outcome::WrongCode => visible.then_some(s.pair_wrong_code),
+        Outcome::ServerTooOld => Some(s.pair_update_server),
+        Outcome::NoAnswer => visible.then_some(s.pair_no_answer),
+    };
+    if let Some(message) = message {
+        ui.state.show_message(message);
+    }
+    (outcome == Outcome::Ready && on_pairing_screen(ui)).then_some(AppEvent::PairingSucceeded)
 }
 
 fn request_device_sleep(
@@ -567,6 +603,13 @@ fn replace_screen(
     if keep { follow } else { heapless::Vec::new() }
 }
 
+fn on_pairing_screen(ui: &adapter::UiWorld) -> bool {
+    matches!(
+        ui.router.screen_id(),
+        ScreenId::Pairing | ScreenId::PairingWait
+    )
+}
+
 /// Lever position as the direction of the current slot's locomotive.
 fn apply_lever_direction(
     state: &mut DomainState,
@@ -625,7 +668,6 @@ pub async fn task() {
     let srv_tx = SERVER.sender();
     let storage_tx = STORAGE_CTRL.sender();
     let ui_tx = UI_VIEW.sender();
-    let pairing_http_rx = PAIRING_HTTP_RESULT.receiver();
 
     let mut out: heapless::Vec<ClientCommand, CMD_BUF> = heapless::Vec::new();
     let mut last_cmd = Instant::from_ticks(0);
@@ -635,10 +677,6 @@ pub async fn task() {
     let mut display_blanked = false;
     let mut sleep_requested = false;
     let mut spdt_direction = Direction::Forward;
-    let mut pairing_active = false;
-    let mut pairing_http_tried = false;
-    let mut pairing_user_initiated = false;
-    let mut handset_session_paired = false;
     // First LocoNet connect after boot / handover acquires the current loco from
     // speed 0 (D5); later reconnects (cable re-plugged, D12) leave it to the adapter.
     let mut ln_started = false;
@@ -836,10 +874,6 @@ pub async fn task() {
                         let wifi_after_lang =
                             intents.iter().any(|i| matches!(i, Intent::SetLanguage(_)))
                                 && screen_after == ScreenId::Language;
-                        if intents.iter().any(|i| matches!(i, Intent::Pair(_))) {
-                            pairing_active = true;
-                            pairing_user_initiated = true;
-                        }
                         run_intents(
                             &mut ui,
                             intents,
@@ -877,84 +911,22 @@ pub async fn task() {
                 out.clear();
                 let app_event = match &sev {
                     longfred_proto::ServerEvent::Alert(text) if text.as_str() == "Not paired" => {
-                        handset_session_paired = false;
-                        match begin_pairing_flow(
-                            &ui.state,
-                            &mut pairing_active,
-                            &mut pairing_http_tried,
-                            &mut pairing_user_initiated,
-                            &mut out,
-                        ) {
-                            PairingStart::Busy => None,
-                            PairingStart::Overlay => {
-                                show_pairing_overlay(&mut ui);
-                                None
-                            }
-                            PairingStart::CodeDialog => Some(AppEvent::PairingRequired),
-                        }
-                    }
-                    longfred_proto::ServerEvent::PairingRequired
-                        if pairing_active || handset_session_paired =>
-                    {
+                        ui.state.registration.not_paired();
                         None
                     }
                     longfred_proto::ServerEvent::PairingRequired => {
-                        match begin_pairing_flow(
-                            &ui.state,
-                            &mut pairing_active,
-                            &mut pairing_http_tried,
-                            &mut pairing_user_initiated,
-                            &mut out,
-                        ) {
-                            PairingStart::Busy => None,
-                            PairingStart::Overlay => {
-                                show_pairing_overlay(&mut ui);
-                                None
-                            }
-                            PairingStart::CodeDialog => Some(AppEvent::PairingRequired),
-                        }
+                        ui.state.registration.unpaired_roster();
+                        None
                     }
                     longfred_proto::ServerEvent::PairingSucceeded(_) => {
-                        pairing_active = false;
-                        pairing_http_tried = false;
-                        handset_session_paired = true;
+                        ui.state.registration.confirmed();
+                        ui.state.forget_speeds();
                         ui.router.dismiss_overlay();
                         if ui.state.reacquire_session_locos(&mut out) {
                             apply_lever_direction(&mut ui.state, spdt_direction, &mut out);
                         }
                         restored_this_session = true;
-                        let app_event =
-                            pairing_user_initiated.then_some(AppEvent::PairingSucceeded);
-                        pairing_user_initiated = false;
-                        app_event
-                    }
-                    longfred_proto::ServerEvent::PairingFailed => {
-                        handset_session_paired = false;
-                        ui.state.persist.bigfred_pairing_code.clear();
-                        let _ = storage_tx
-                            .try_send(StorageCmd::SavePairingCode(heapless::String::new()));
-                        if has_pairing_creds(&ui.state) {
-                            if !pairing_http_tried && start_pairing_http(&ui.state) {
-                                pairing_active = true;
-                                pairing_http_tried = true;
-                                show_pairing_overlay(&mut ui);
-                                None
-                            } else {
-                                pairing_active = false;
-                                pairing_http_tried = false;
-                                pairing_user_initiated = false;
-                                None
-                            }
-                        } else {
-                            pairing_active = true;
-                            let app_event = if pairing_user_initiated {
-                                AppEvent::PairingFailed
-                            } else {
-                                AppEvent::PairingRequired
-                            };
-                            pairing_user_initiated = false;
-                            Some(app_event)
-                        }
+                        on_pairing_screen(&ui).then_some(AppEvent::PairingSucceeded)
                     }
                     longfred_proto::ServerEvent::StealNeeded { throttle, addr, .. }
                         if ui.state.steal_question_needed(*throttle, addr.as_str()) =>
@@ -1160,30 +1132,19 @@ pub async fn task() {
                                 persist_last_server(&storage_tx, &mut ui.state, ep);
                             }
                             ui.state.ensure_session(ep.protocol.caps());
-                        }
-                        let defer_reacquire =
-                            SERVER.sender().try_get().flatten().is_some_and(|ep| {
-                                ep.protocol.caps().supports_pairing()
-                                    && has_pairing_creds(&ui.state)
-                            });
-                        if defer_reacquire && start_session_http(&ui.state) {
-                            pairing_active = true;
-                        } else if !restored_this_session {
-                            out.clear();
-                            if ui.state.reacquire_session_locos(&mut out) {
-                                apply_lever_direction(&mut ui.state, spdt_direction, &mut out);
+                            if ep.protocol.caps().supports_pairing() {
+                                ui.state.registration.connected();
                             }
-                            restored_this_session = true;
+                        }
+                        if !restored_this_session {
+                            out.clear();
                         }
                     }
                 } else if w == ConnState::Disconnected
                     || (w == ConnState::Connecting && prev == ConnState::Connected)
                 {
                     ui.state.end_session();
-                    pairing_active = false;
-                    pairing_http_tried = false;
-                    pairing_user_initiated = false;
-                    handset_session_paired = false;
+                    ui.state.registration.disconnected();
                     restored_this_session = false;
                 }
             }
@@ -1229,75 +1190,40 @@ pub async fn task() {
             }
         }
 
-        if let Ok(result) = pairing_http_rx.try_receive() {
-            let endpoint = match &result {
-                PairingHttpResult::Code { endpoint, .. }
-                | PairingHttpResult::Session { endpoint, .. }
-                | PairingHttpResult::Failed { endpoint, .. } => *endpoint,
-            };
-            let still_current = CONN.sender().try_get() == Some(ConnState::Connected)
-                && SERVER.sender().try_get().flatten() == Some(endpoint);
-            if still_current {
-                let app_event = match result {
-                    PairingHttpResult::Code { code, .. } => {
-                        ui.state.persist.bigfred_pairing_code = code.clone();
-                        let _ = storage_tx.try_send(StorageCmd::SavePairingCode(code.clone()));
-                        let _ = out.push(ClientCommand::Pair { code });
-                        show_pairing_overlay(&mut ui);
-                        None
-                    }
-                    PairingHttpResult::Session { paired: true, .. } => {
-                        pairing_active = false;
-                        pairing_http_tried = false;
-                        handset_session_paired = true;
-                        ui.router.dismiss_overlay();
-                        if !restored_this_session {
-                            if ui.state.reacquire_session_locos(&mut out) {
-                                apply_lever_direction(&mut ui.state, spdt_direction, &mut out);
-                            }
-                            restored_this_session = true;
-                        }
-                        None
-                    }
-                    PairingHttpResult::Session { paired: false, .. } => {
-                        handset_session_paired = false;
-                        pairing_http_tried = false;
-                        if start_pairing_http(&ui.state) {
-                            pairing_active = true;
-                            pairing_http_tried = true;
-                            show_pairing_overlay(&mut ui);
-                        } else {
-                            pairing_active = false;
-                        }
-                        None
-                    }
-                    PairingHttpResult::Failed { error, .. } => {
-                        pairing_active = false;
-                        pairing_http_tried = false;
-                        if !error.is_empty() {
-                            ui.state.show_message(error.as_str());
-                        }
-                        if has_pairing_creds(&ui.state) {
-                            None
-                        } else {
-                            Some(AppEvent::PairingRequired)
-                        }
-                    }
-                };
-                if let Some(event) = app_event {
-                    let follow = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
-                        router.on_app_event(event, cx)
-                    });
-                    run_intents(
-                        &mut ui,
-                        follow,
-                        spdt_direction,
-                        &mut out,
-                        &wifi_tx,
-                        &srv_tx,
-                        &storage_tx,
-                    );
+        {
+            let mut event = PAIRING_RESULT
+                .try_receive()
+                .ok()
+                .and_then(|result| on_pairing_result(&mut ui, result, &storage_tx));
+            if event.is_none() {
+                event = poll_registration(&mut ui);
+            }
+            let busy = ui.state.registration.is_busy();
+            // The locomotives wait for the answer, so that a new handset does not
+            // start with refusals. After a failure they are acquired too: an earlier
+            // pairing may still hold.
+            if ui.conn == ConnState::Connected && !restored_this_session && !busy {
+                if ui.state.reacquire_session_locos(&mut out) {
+                    apply_lever_direction(&mut ui.state, spdt_direction, &mut out);
                 }
+                restored_this_session = true;
+            }
+            if event.is_none() && !busy && ui.router.screen_id() == ScreenId::PairingWait {
+                event = Some(AppEvent::PairingFailed);
+            }
+            if let Some(event) = event {
+                let follow = ui.with_ctx(Instant::now().as_millis(), |router, cx| {
+                    router.on_app_event(event, cx)
+                });
+                run_intents(
+                    &mut ui,
+                    follow,
+                    spdt_direction,
+                    &mut out,
+                    &wifi_tx,
+                    &srv_tx,
+                    &storage_tx,
+                );
             }
         }
 

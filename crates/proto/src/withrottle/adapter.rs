@@ -5,10 +5,11 @@ use crate::adapter::WireBuf;
 use crate::command::ClientCommand;
 use crate::events::ServerEvent;
 use crate::model::throttle_char_u8;
+use crate::persist::UUID_TEXT_LEN;
 
 pub struct WtAdapter {
     name: heapless::String<32>,
-    id: heapless::String<32>,
+    id: heapless::String<UUID_TEXT_LEN>,
     line: heapless::String<256>,
     pub heartbeat_period: u32,
     leading_crlf: bool,
@@ -114,7 +115,6 @@ impl WtAdapter {
                     &protocol::steal_loco(throttle_char_u8(*throttle), a.as_str()),
                 );
             }
-            ClientCommand::Pair { .. } => {}
         }
     }
 

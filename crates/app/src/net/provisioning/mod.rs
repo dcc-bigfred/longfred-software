@@ -14,7 +14,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer};
 use heapless::String;
 use log::{info, warn};
-use longfred_proto::persist::{AP_PSK_LEN, PersistRecord};
+use longfred_proto::persist::{AP_PSK_LEN, HandsetUuid, PersistRecord};
 use longfred_ui::qr::{QrView, wifi_join_payload};
 
 use crate::board;
@@ -45,12 +45,12 @@ pub fn static_ap_config() -> StaticConfigV4 {
     }
 }
 
-/// SSID `longfred_prog_XXXXXX` from the device id (v1b: the dongle, and so
-/// its MAC, may change; the id stays).
+/// SSID `longfred_prog_XXXXXX` from the start of the UUID (v1b: the dongle, and
+/// so its MAC, may change; the UUID stays).
 #[must_use]
-pub fn ap_ssid_from_id(id: u16) -> String<32> {
-    let b = id.to_be_bytes();
-    ap_ssid_from_mac(&[0, 0, 0, 0, b[0], b[1]])
+pub fn ap_ssid_from_uuid(uuid: &HandsetUuid) -> String<32> {
+    let b = uuid.as_bytes();
+    ap_ssid_from_mac(&[0, 0, 0, b[0], b[1], b[2]])
 }
 
 /// Build Soft-AP SSID `longfred_prog_XXXXXX` from the last 3 MAC octets (hex).

@@ -10,6 +10,7 @@ What changed for the person holding the handset, why, and where it is in the cod
 | 4 | [Shorter menus](#4-shorter-menus) | 2026-12-08 | on `main`, not tried on hardware |
 | 5 | [Speed steps list](#5-speed-steps-list) | 2026-12-08 | on `main`, not tried on hardware |
 | 6 | [Lever in the centre pauses the loco](#6-lever-in-the-centre-pauses-the-loco) | 2026-12-08 | on `main`, not tried on hardware |
+| 7 | [Many handsets on one BigFred account](#7-many-handsets-on-one-bigfred-account) | 2026-12-08 | on `feat/handset-uuid-report`, not tried on hardware |
 
 ## 1. Connect behind the splash
 
@@ -105,8 +106,40 @@ The way back from the server is fixed too. A late report of an older speed could
 
 Code: `held_speed`, `lever_centre` and `lever_direction` in `crates/app/src/domain/state.rs`.
 
+## 7. Many handsets on one BigFred account
+
+A second handset with the same login used to be refused and could not drive. Now every handset pairs on its own, and BigFred lists them all. This needs a BigFred with the handset API (`docs/handsets.md` in the `bigfred` repository).
+
+**Pairing**
+
+| Situation | What the operator sees |
+|---|---|
+| Login and PIN saved | Nothing to do. "Pairing..." shows for a moment the first time |
+| No login | The code screen opens. The code from the web UI is checked at once; before, the handset entered it digit by digit with function keys |
+| Server → Pair | The same code screen, also when a login is saved |
+| Unpaired in the web UI | The handset stays unpaired until the operator drives or reconnects; then it pairs again with the saved login, or asks for a code. The locos stay stopped until the speed is moved |
+
+**Messages** replace the raw error codes of the server:
+
+| EN | PL | DE |
+|---|---|---|
+| Wrong login or PIN | Zly login lub PIN | Login/PIN falsch |
+| Account disabled | Konto wylaczone | Konto gesperrt |
+| Wrong pairing code | Zly kod parowania | Code falsch |
+| Update BigFred | Zaktualizuj BigFred | BigFred updaten |
+| BigFred: no answer | BigFred milczy | Keine Antwort |
+| Connect to BigFred | Polacz z BigFred | Mit BigFred verbinden |
+
+A wrong login or PIN is said once. The handset tries again after the data changed, after a manual connect or after a restart.
+
+**Extras → Device**: the four-digit ID is replaced by a permanent UUID, of which the screen shows the first 8 digits. The ID editor and "New ID" are gone. Erasing the stored settings makes a new UUID; an update keeps it, with Wi-Fi and login.
+
+**In the background** the handset tells BigFred its battery, signal and network once a minute. Nothing shows on the screen, and it does not keep the handset awake.
+
+Code: `crates/app/src/domain/registration.rs`, `crates/app/src/net/handset_http.rs`, `crates/app/src/net/report.rs`.
+
 ## Verification
 
 - Unit tests for each rule above, and router tests for the menus, keys and drive screen.
-- Emulator tests against a WiThrottle server (`crates/firmware-linux/tests/withrottle.rs`): reconnect with the last loco, STOP on the splash, all 27 function keys, the lever sequence.
-- Still to do on a handset: start-up time, the Shift keys, the lever with a real loco.
+- Emulator tests against a WiThrottle server (`crates/firmware-linux/tests/withrottle.rs`): reconnect with the last loco, STOP on the splash, all 27 function keys, the lever sequence, pairing with a code and the first status report.
+- Still to do on a handset: start-up time, the Shift keys, the lever with a real loco, two handsets on one account.

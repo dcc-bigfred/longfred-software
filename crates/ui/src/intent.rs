@@ -2,7 +2,7 @@
 
 use longfred_proto::action::Action;
 use longfred_proto::command::LocoId;
-use longfred_proto::persist::{DeviceIdentity, Language, RosterMode, StaticIpConfig};
+use longfred_proto::persist::{Language, MAX_DEVICE_NAME_LEN, RosterMode, StaticIpConfig};
 
 use crate::nav::PageDir;
 
@@ -45,9 +45,7 @@ pub enum Intent {
     /// Persist client IPv4 configuration.
     SaveNetwork(StaticIpConfig),
     /// Persist device name / id.
-    SaveDevice(DeviceIdentity),
-    /// Assign a new random device id.
-    RegenerateDeviceId,
+    SaveDeviceName(heapless::String<MAX_DEVICE_NAME_LEN>),
     /// Persist UI language.
     SetLanguage(Language),
     /// Persist preferred locomotive source (`TAG_ROSTER`).
@@ -85,13 +83,11 @@ pub enum AppEvent {
     ServerConnected,
     /// STA join failed; show the retry screen.
     WifiFailed,
-    /// `BigFred` advertised its sentinel roster entry.
+    /// `BigFred` wants a pairing code.
     PairingRequired,
-    /// A stored code started pairing without opening the editor.
-    PairingStarted,
-    /// `BigFred` accepted the function-digit sequence.
+    /// The handset is paired with `BigFred`.
     PairingSucceeded,
-    /// Pairing timed out or the code was invalid.
+    /// The entered code did not pair the handset.
     PairingFailed,
     /// The station reports `loco` owned by another throttle and the protocol asks
     /// the operator first (`ProtocolCaps::steal_confirm`).

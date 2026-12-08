@@ -99,7 +99,7 @@ impl Screen for DeviceNameEditScreen {
         let _ = self.kbd.ok();
         cx.session.device.name.clear();
         let _ = cx.session.device.name.push_str(self.kbd.buffer.as_str());
-        nav.emit(Intent::SaveDevice(cx.session.device.clone()));
+        nav.emit(Intent::SaveDeviceName(cx.session.device.name.clone()));
         nav.replace(ScreenId::Device);
     }
 }

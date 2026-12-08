@@ -84,13 +84,14 @@ impl<F: NorFlash> Handler<'_, F> {
                     }
                 };
                 let (state, len, _) = self.blob.status();
+                let uuid = rec.device.uuid.to_text();
                 let info = Info {
                     protocol: webserial::PROTOCOL_VERSION,
                     variant: crate::board::platform::variant().id,
                     firmware: self.firmware,
                     image: self.image.name,
                     drivers: self.image.drivers,
-                    device_id: rec.device.id,
+                    uuid: uuid.as_str(),
                     blob: state.name(),
                     blob_len: len,
                     rotate_180: rec.display.rotate_180,

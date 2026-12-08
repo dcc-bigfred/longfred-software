@@ -68,20 +68,23 @@ The throttle fights to stay driving. Manual pairing is a last resort.
    reconnect the domain reacquires session locos
    (`RESTORE_ACQUIRED_LOCOS`) so speed/functions resume without a roster
    pick.
-2. **Re-pair automatically.** `HMNot paired` is a pairing signal, not an
-   error overlay. Drive on a non-sentinel DCC address while unpaired
-   starts the same flow. With login+PIN in NVS the handset auto-pairs
-   (HTTP + function digits) and shows overlay `Pairing...`. The pairing
-   code dialog opens only when those credentials are missing.
+2. **Pair automatically.** On every connection to BigFred the handset
+   registers with its saved login and PIN, or else with the saved pairing
+   code. `HMNot paired` is a pairing signal, not an error overlay: it starts
+   the same request. The code screen opens by itself only when neither is
+   saved. The rules are in `domain/registration.rs` (`Registration`,
+   I/O-free): one request at a time, pauses of 5 s to 60 s, and refused
+   credentials are not sent again. All handsets of a user share the server's
+   count of failed logins.
 3. **Long paired sessions.** BigFred keeps each handset session for
-   ~3 days of idle time (`RemoteStickySessionIdle`), refreshed on
-   activity (`TouchSeen`). On connect, firmware calls
-   `POST /api/v1/remotes/handset-session` so an unexpired session skips
-   pairing. `POST /api/v1/remotes/handset-pairing` runs only when the
-   session is gone.
-4. **Sticky credentials.** NVS login, PIN, and last pairing code survive
-   reconnect, `PairingFailed`, and HTTP errors. Firmware never clears
-   login/PIN except when the operator changes them in provisioning.
+   ~3 days of idle time, refreshed on activity. A user may have many
+   handsets at once; each is known by its UUID, made on the first start.
+   A handset that was unpaired in the web UI pairs again only when its
+   operator drives or reconnects. After a new pairing the locos start
+   from speed 0, as the server stopped them with the old session.
+4. **Sticky credentials.** Login and PIN survive every error; only the
+   operator changes them, in provisioning. A pairing code is saved once it
+   worked and dropped when the server refuses it.
 5. **Minimise drive interruptions.** Auto-pair uses an overlay on the
    current screen (not `PairingWait`). After pairing succeeds, the
    domain retries acquire of the locos already on the throttle.
@@ -147,12 +150,12 @@ flowchart TB
         Wifi["wifi STA"]
         Mdns["mDNS discovery"]
         Sess["session TCP/UDP"]
-        PairHttp["pairing HTTP"]
+        Handset["handset HTTP"]
         Prov["Soft-AP / STA HTTP"]
         Wifi --> STATE["STATE / CONN"]
         Mdns --> Found["FOUND_SERVERS"]
         Sess --> Ev["PROTO_EVENTS"]
-        PairHttp --> PairRes["PAIRING_HTTP_RESULT"]
+        Handset --> PairRes["PAIRING_RESULT"]
     end
     subgraph Out["presenters"]
         Oled["OLED display"]
@@ -173,7 +176,7 @@ flowchart TB
 
 Boot in `crates/firmware-esp32c6/src/bin/main.rs` initializes HAL, optionally
 enters Soft-AP programming mode, then spawns wifi, mDNS, session,
-pairing HTTP, ping, storage, power, input, domain, and display tasks.
+handset HTTP, ping, storage, power, input, domain, and display tasks.
 
 Start-up in the domain task is `domain/boot.rs` (`Boot`, I/O-free like
 `LinkFsm`): the saved Wi-Fi network is joined behind the splash, and the saved
@@ -250,9 +253,9 @@ order of `firmware-esp32c6/src/bin/main.rs` and chooses the board at run time
 
 | Crate | Role | I/O? |
 |---|---|---|
-| **longfred-proto** | `ClientCommand` / `ServerEvent`, `Protocol` + `ProtocolSpec`, adapters, catalogues, persist codec, mDNS PTR helpers, Soft-AP JSON DTOs, pairing HTTP DTOs, LocoNet codec/adapter, USB Web Serial frames (`webserial`). `#![no_std]`, host-testable. | none |
+| **longfred-proto** | `ClientCommand` / `ServerEvent`, `Protocol` + `ProtocolSpec`, adapters, catalogues, persist codec, mDNS PTR helpers, Soft-AP JSON DTOs, BigFred handset API DTOs, LocoNet codec/adapter, USB Web Serial frames (`webserial`). `#![no_std]`, host-testable. | none |
 | **longfred-ui** | Screens, router, `Intent` / `AppEvent`, i18n, nav profiles, OLED `UiView`. `#![no_std]`, `#![forbid(unsafe_code)]`. | none |
-| **longfred-app** | Shared firmware logic: domain loop, TCP/UDP session, mDNS, pairing HTTP, Wi-Fi state machine (`WifiControl`), storage task (`PersistBackend`), battery/sleep state, SGM41511 charger contract, LocoNet session, UI adapter, OLED renderer + SSD13xx driver over `PanelBus`, USB configuration link (`usbcfg`: settings, Wi-Fi blob store), driving lock-out after disturbances, `board::platform` registry, `system::reset`. `#![no_std]`, no HAL. | sockets (embassy-net) |
+| **longfred-app** | Shared firmware logic: domain loop, TCP/UDP session, mDNS, handset HTTP (pairing, status reports), Wi-Fi state machine (`WifiControl`), storage task (`PersistBackend`), battery/sleep state, SGM41511 charger contract, LocoNet session, UI adapter, OLED renderer + SSD13xx driver over `PanelBus`, USB configuration link (`usbcfg`: settings, Wi-Fi blob store), driving lock-out after disturbances, `board::platform` registry, `system::reset`. `#![no_std]`, no HAL. | sockets (embassy-net) |
 | **longfred-firmware-esp32c6** | ESP32-C6 boards: HAL init, esp-radio Wi-Fi (`EspWifi`), NVS backend, ADC, deep sleep, GPIO/I²C drivers, Soft-AP provisioning and OTA, variants. | I2C, GPIO, flash, ADC, radio |
 | **longfred-firmware-linux** | The emulator `longfred-emu`: the same `longfred-app` on modelled chips instead of a HAL. Fake I²C (TCA9555 ×2, SSD1306, SGM41511) and pins that the real drivers talk to; a fake Wi-Fi (one network); a network through `passt` with an mDNS relay; programming mode's settings page on a loopback port; an SDL2 window with the handset and a script mode with PNG output. No chip-specific code of the ESP or LPC55 images runs in it. | window, files, `passt`, host sockets |
 | **longfred-aic8800** | AIC8800 USB dongle host protocol: VID/PID allow-list, command frames, bulk-IN split, `TASK_DBG` boot messages (findings: `docs/plans/v1b/aic8800.md`). `#![no_std]`, host-testable. | none |
@@ -284,8 +287,8 @@ Static embassy primitives in firmware. Depths are compile-time constants.
 | `WIFI_CTRL` | Channel | domain → wifi | scan / connect / disable / enable (LocoNet parks the radio) |
 | `WIFI_SCAN` | Signal | wifi → UI | `Vec<SsidInfo>` |
 | `WIFI_HOSTNAME` | Watch | boot → wifi | hostname |
-| `PAIRING_HTTP_CTRL` | Channel | domain → pairing HTTP | request |
-| `PAIRING_HTTP_RESULT` | Channel | pairing HTTP → domain | result |
+| `PAIRING_CTRL` | Channel | domain → handset HTTP | `PairingRequest` |
+| `PAIRING_RESULT` | Channel | handset HTTP → domain | `PairingResult` |
 | `STORAGE_CTRL` | Channel | domain → storage | `StorageCmd` (settings, last loco `SaveLocos`) |
 | `STORAGE_ACK` | Signal | storage → domain | persist ok |
 | `PERSIST_LOADED` | Watch | storage → domain | `PersistRecord` |
@@ -351,11 +354,22 @@ only the NVS/wire identity (`as_u8` / `from_u8`). Accessors
 | mDNS | `_withrottle._tcp` | `_z21._udp` | same as WiThrottle |
 | probe | none | none | `GET /api/v1/version` expects `"product":"bigfred"` |
 
-`BigFredAdapter` owns a `WtAdapter` and a pairing FSM (sentinel loco +
-momentary function digits). Drive traffic is WiThrottle; pairing is
-extra. Firmware handset HTTP (`POST /api/v1/remotes/handset-session`
-and `POST /api/v1/remotes/handset-pairing`) runs in its own task so
-the session loop stays live.
+`BigFredAdapter` wraps a `WtAdapter` and recognises the "Pair with BigFred"
+roster and the `Paired as …` message. Drive traffic is WiThrottle; pairing
+goes over HTTP, port 8080, in a task of its own (`net/handset_http.rs`) so the
+session loop stays live:
+
+| `/handsets-api/v1/remotes/…` | When | Sends |
+|---|---|---|
+| `register` | connected or not paired, login and PIN saved | UUID, port, login, PIN |
+| `pair-with-code` | the same without an account, or a code was typed | UUID, port, code |
+| `report` | right after either, then every `HANDSET_REPORT_PERIOD_S` (60 s, `config/network.rs`) | battery, charger, Wi-Fi link, IP settings, roaming; never a password |
+
+Reports use the token from the registration. They run in the same task, hence
+one socket; a pairing request interrupts a report. They stop when the server
+refuses one, when the connection ends and on LocoNet. BigFred without this API
+is too old: the handset says "Update BigFred". The API is documented in the
+`bigfred` repository, `docs/handsets.md`.
 
 **Locomotive catalogues.** `LocoSource` is `ServerRoster`,
 `StaticRoster`, or `AddressOnly`. `RosterMode` (`Auto` / `Static` /
@@ -380,7 +394,7 @@ One flash sector, codec in `crates/proto/src/persist.rs`.
 
 - `MAGIC = 0x4C46_5031` (`LFP1`), `VERSION = 5`.
 - Tagged fields: credentials, static roster, network (DHCP/static IP),
-  device name/id, hostname, language, programming-mode flag, BigFred
+  device name, UUID (tag 17), hostname, language, programming-mode flag, BigFred
   login/PIN/pairing code, roster mode, last server.
 - Older versions decode; missing tags get defaults (pairing code empty,
   `RosterMode::Auto`).
@@ -469,7 +483,7 @@ the boards.
 
 ## 12. Limitations / future
 
-- Firmware pairing HTTP is a dedicated embassy-net task; the stack
+- Handset HTTP is a dedicated embassy-net task; the stack
   socket budget (`NET_SOCKETS`) must cover session + HTTP + Soft-AP/OTA
   together.
 - BigFred is tagged from mDNS TXT (`layoutId` + `commandStationId`); an

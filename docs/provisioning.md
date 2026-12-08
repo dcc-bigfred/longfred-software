@@ -77,11 +77,11 @@ On STA this page is served only while Firmware update HTTP is enabled. `PUT` set
 
 ### `GET /api/v1/settings`
 
-Returns device info (including `device.variant` and `firmware.version`), Wi‑Fi SSIDs plus the last-used `wifi.password`, BigFred login and PIN (`bigfred.pin`, `pin_set` remains for compatibility), roster, roster mode, `display_rotate_180` (panel mounted upside down).
+Returns device info (including `device.uuid`, `device.variant` and `firmware.version`), Wi‑Fi SSIDs plus the last-used `wifi.password`, BigFred login and PIN (`bigfred.pin`, `pin_set` remains for compatibility), roster, roster mode, `display_rotate_180` (panel mounted upside down).
 
 ### `PUT /api/v1/settings`
 
-Soft-AP only. Partial JSON body:
+Soft-AP only. `device.uuid` cannot be changed. Partial JSON body:
 
 ```json
 {

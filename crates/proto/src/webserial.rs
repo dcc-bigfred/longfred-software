@@ -189,7 +189,7 @@ pub struct Info<'a> {
     pub image: &'a str,
     /// Wi-Fi drivers in the image, comma-separated.
     pub drivers: &'a str,
-    pub device_id: u16,
+    pub uuid: &'a str,
     /// `"empty"`, `"receiving"` or `"valid"`.
     pub blob: &'a str,
     pub blob_len: u32,

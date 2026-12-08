@@ -299,7 +299,7 @@ impl LnAdapter {
                     );
                 }
             }
-            ClientCommand::SetDeadManSwitch(_) | ClientCommand::Pair { .. } => {}
+            ClientCommand::SetDeadManSwitch(_) => {}
         }
     }
 

@@ -241,6 +241,7 @@ mod sme_wifi {
         PERSIST_LOADED, STORAGE_CTRL, StorageCmd, save_net_channels, stored_net_channels,
     };
     use longfred_app::ui::DISPLAY_ON;
+    use longfred_proto::network::{RoamState, RoamStatus};
     use longfred_proto::persist::{NetChannels, PmkCacheEntry, net_channels_key, pmk_cache_key};
 
     use super::Trng;
@@ -1006,8 +1007,14 @@ mod sme_wifi {
             self.assoc.as_ref().map(|a| WifiLink {
                 ssid: a.bss.ssid.clone(),
                 rssi: a.link.rssi,
+                rssi_live: true,
                 bssid: a.bss.bssid,
                 channel: a.bss.channel,
+                roaming: RoamStatus {
+                    r: RoamState::offered(a.rsn.as_ref().and_then(Rsn::ft_mdid).is_some()),
+                    k: RoamState::offered(a.bss.rm_neighbor),
+                    v: RoamState::offered(a.bss.bss_transition),
+                },
             })
         }
     }
@@ -1142,6 +1149,7 @@ mod aic {
     use longfred_app::storage::{
         PERSIST_LOADED, STORAGE_CTRL, StorageCmd, save_net_channels, stored_net_channels,
     };
+    use longfred_proto::network::RoamStatus;
     use longfred_proto::persist::{NetChannels, PmkCacheEntry, net_channels_key, pmk_cache_key};
 
     use super::super::aic_dongle::SHARED;
@@ -1287,8 +1295,10 @@ mod aic {
             self.station.link().map(|b| WifiLink {
                 ssid: b.ssid.clone(),
                 rssi: b.rssi,
+                rssi_live: false,
                 bssid: b.bssid,
                 channel: b.channel(),
+                roaming: RoamStatus::UNSUPPORTED,
             })
         }
     }
