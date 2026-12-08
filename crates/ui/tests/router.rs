@@ -5,6 +5,7 @@
 
 use longfred_proto::action::Action;
 use longfred_proto::command::Protocol;
+use longfred_proto::input_map::FN_LOGICAL_KEYS;
 use longfred_proto::model::{RosterEntry, ThrottleSlot, TrackPower};
 use longfred_proto::network::{ConnState, NetStatus, PingStatus, WitServer};
 use longfred_proto::persist::{Language, PersistRecord, StaticIpConfig};
@@ -52,7 +53,7 @@ impl Fixture {
                 hint_set: HintSet::Joystick,
                 app_name: "LongFred",
                 fw_version: "0.1.0",
-                fn_to_dcc: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                fn_to_dcc: std::array::from_fn(|k| u8::try_from(k).expect("fits in u8")),
                 hash_shows_functions: false,
                 compiled_networks: &[],
                 default_wit_ip: [192, 168, 4, 1],
@@ -1825,6 +1826,23 @@ fn ok_on_server_confirm_connects() {
         assert!(intents.contains(&Intent::ServerSelect(0)), "{intents:?}");
         assert_eq!(router.screen_id(), ScreenId::Throttle);
     }
+}
+
+#[test]
+fn every_logical_fn_key_toggles_its_function_on_the_drive_screen() {
+    let mut fx = Fixture::new();
+    with_loco(&mut fx);
+    let mut router = Router::new(&LONGFRED, ScreenId::Throttle);
+    for k in 0..FN_LOGICAL_KEYS {
+        let k = u8::try_from(k).expect("fits in u8");
+        let intents = handle(&mut router, &mut fx, InputEvent::FnPress(k));
+        assert_eq!(intents.as_slice(), &[Intent::Function(k)], "F key {k}");
+        let intents = handle(&mut router, &mut fx, InputEvent::FnRelease(k));
+        assert!(intents.is_empty(), "release of {k}: {intents:?}");
+    }
+    let past = u8::try_from(FN_LOGICAL_KEYS).expect("fits in u8");
+    let intents = handle(&mut router, &mut fx, InputEvent::FnPress(past));
+    assert!(intents.is_empty(), "{intents:?}");
 }
 
 #[test]

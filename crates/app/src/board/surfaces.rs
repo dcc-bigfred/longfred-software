@@ -5,6 +5,7 @@
 pub mod markwtech;
 
 use embassy_time::Instant;
+use longfred_proto::input_map::FN_KEYS;
 use longfred_proto::model::Direction;
 
 use crate::board::ControlSurface;
@@ -136,6 +137,9 @@ pub struct LongFredSurface {
     shift2: bool,
     stop: bool,
     chord: ChordDetector,
+    /// Logical number each held F key was pressed with (the release reports
+    /// the same, whatever the shifts do meanwhile).
+    fn_down: [Option<u8>; FN_KEYS as usize],
 }
 
 impl LongFredSurface {
@@ -148,14 +152,24 @@ impl LongFredSurface {
             shift2: false,
             stop: false,
             chord: ChordDetector::new(),
+            fn_down: [None; FN_KEYS as usize],
         }
     }
 
-    fn emit_fn(&self, key: u8, pressed: bool, out: &mut dyn FnMut(InputEvent)) {
-        let mapped = map_fn(key, self.shift1, self.shift2);
+    /// F key `key` (`0..FN_KEYS`): the press takes the shift layer of that
+    /// moment; the release repeats its number (none if the press was not seen).
+    /// A key still held after an I²C outage is reported again: not a new press.
+    fn emit_fn(&mut self, key: u8, pressed: bool, out: &mut dyn FnMut(InputEvent)) {
+        let Some(down) = self.fn_down.get_mut(usize::from(key)) else {
+            return;
+        };
         if pressed {
-            out(InputEvent::FnPress(mapped));
-        } else {
+            if down.is_none() {
+                let mapped = map_fn(key, self.shift1, self.shift2);
+                *down = Some(mapped);
+                out(InputEvent::FnPress(mapped));
+            }
+        } else if let Some(mapped) = down.take() {
             out(InputEvent::FnRelease(mapped));
         }
     }
@@ -343,6 +357,196 @@ mod tests {
             }
         }
         assert_eq!(events, [InputEvent::Ok, InputEvent::Menu]);
+    }
+
+    static TEST_BOARD: VariantDescriptor = VariantDescriptor {
+        id: "test",
+        name: "test",
+        mcu: "test",
+        display: None,
+        has_expanders: true,
+        has_encoder: true,
+        has_keypad: false,
+        has_pot: false,
+        auto_pair_when_unconfigured: false,
+        encoder_detent_steps: crate::input::quadrature::DETENT_STEPS,
+    };
+
+    const FN_BUTTONS: [ButtonId; 9] = [
+        ButtonId::F0,
+        ButtonId::F1,
+        ButtonId::F2,
+        ButtonId::F3,
+        ButtonId::F4,
+        ButtonId::F5,
+        ButtonId::F6,
+        ButtonId::F7,
+        ButtonId::F8,
+    ];
+
+    /// Feed raw button edges as `(button, pressed)`; the resulting events.
+    fn raw(surface: &mut LongFredSurface, edges: &[(ButtonId, bool)]) -> std::vec::Vec<InputEvent> {
+        let mut events = std::vec::Vec::new();
+        for &(id, pressed) in edges {
+            surface.on_raw(
+                RawEvent::Button(id, pressed),
+                Instant::from_millis(0),
+                &mut |ev| events.push(ev),
+            );
+        }
+        events
+    }
+
+    /// The table of the shift-functions plan: DCC function per key and layer.
+    const FN_TABLE: [[u8; 3]; 9] = [
+        [0, 9, 18],
+        [1, 10, 19],
+        [2, 11, 20],
+        [3, 12, 21],
+        [4, 13, 22],
+        [5, 14, 23],
+        [6, 15, 24],
+        [7, 16, 25],
+        [8, 17, 26],
+    ];
+
+    #[test]
+    fn every_key_and_layer_gives_its_function() {
+        for (key, id) in FN_BUTTONS.into_iter().enumerate() {
+            let layers: [&[ButtonId]; 3] = [&[], &[ButtonId::Shift1], &[ButtonId::Shift2]];
+            for (layer, shifts) in layers.into_iter().enumerate() {
+                let n = FN_TABLE[key][layer];
+                let mut surface = LongFredSurface::new(&TEST_BOARD);
+                let mut edges: std::vec::Vec<_> = shifts.iter().map(|&s| (s, true)).collect();
+                edges.extend([(id, true), (id, false)]);
+                edges.extend(shifts.iter().map(|&s| (s, false)));
+                let events = raw(&mut surface, &edges);
+                let fn_events: std::vec::Vec<_> = events
+                    .into_iter()
+                    .filter(|e| matches!(e, InputEvent::FnPress(_) | InputEvent::FnRelease(_)))
+                    .collect();
+                assert_eq!(
+                    fn_events,
+                    [InputEvent::FnPress(n), InputEvent::FnRelease(n)],
+                    "F{key} layer {layer}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shift2_wins_when_both_shifts_are_down() {
+        let mut surface = LongFredSurface::new(&TEST_BOARD);
+        let events = raw(
+            &mut surface,
+            &[
+                (ButtonId::Shift1, true),
+                (ButtonId::Shift2, true),
+                (ButtonId::F3, true),
+                (ButtonId::F3, false),
+            ],
+        );
+        assert_eq!(
+            events,
+            [
+                InputEvent::CaseToggle,
+                InputEvent::FnPress(21),
+                InputEvent::FnRelease(21)
+            ]
+        );
+    }
+
+    /// Shift let go before the key: the release still carries the number of
+    /// the press, in each layer.
+    #[test]
+    fn release_repeats_the_press_when_the_shift_goes_first() {
+        for (shift, n) in [(ButtonId::Shift1, 11), (ButtonId::Shift2, 20)] {
+            let mut surface = LongFredSurface::new(&TEST_BOARD);
+            let events = raw(
+                &mut surface,
+                &[
+                    (shift, true),
+                    (ButtonId::F2, true),
+                    (shift, false),
+                    (ButtonId::F2, false),
+                ],
+            );
+            let fns: std::vec::Vec<_> = events
+                .into_iter()
+                .filter(|e| !matches!(e, InputEvent::CaseToggle))
+                .collect();
+            assert_eq!(fns, [InputEvent::FnPress(n), InputEvent::FnRelease(n)]);
+        }
+    }
+
+    /// A shift pressed while the key is held changes nothing for that key.
+    #[test]
+    fn shift_pressed_while_the_key_is_held_changes_nothing() {
+        for shift in [ButtonId::Shift1, ButtonId::Shift2] {
+            let mut surface = LongFredSurface::new(&TEST_BOARD);
+            let events = raw(
+                &mut surface,
+                &[
+                    (ButtonId::F2, true),
+                    (shift, true),
+                    (ButtonId::F2, false),
+                    (shift, false),
+                ],
+            );
+            let fns: std::vec::Vec<_> = events
+                .into_iter()
+                .filter(|e| !matches!(e, InputEvent::CaseToggle))
+                .collect();
+            assert_eq!(fns, [InputEvent::FnPress(2), InputEvent::FnRelease(2)]);
+            // The next press takes the layer of its own moment.
+            let events = raw(
+                &mut surface,
+                &[
+                    (shift, true),
+                    (ButtonId::F2, true),
+                    (ButtonId::F2, false),
+                    (shift, false),
+                ],
+            );
+            let fns: std::vec::Vec<_> = events
+                .into_iter()
+                .filter(|e| !matches!(e, InputEvent::CaseToggle))
+                .collect();
+            let n = if shift == ButtonId::Shift1 { 11 } else { 20 };
+            assert_eq!(fns, [InputEvent::FnPress(n), InputEvent::FnRelease(n)]);
+        }
+    }
+
+    /// What the expander driver reports when the shift is let go during an
+    /// I²C outage and the key is still held.
+    #[test]
+    fn a_held_key_reported_again_does_not_press_twice() {
+        let mut surface = LongFredSurface::new(&TEST_BOARD);
+        let events = raw(
+            &mut surface,
+            &[
+                (ButtonId::Shift2, true),
+                (ButtonId::F0, true),
+                (ButtonId::Shift2, false),
+                (ButtonId::F0, true),
+                (ButtonId::F0, false),
+                (ButtonId::F0, true),
+            ],
+        );
+        assert_eq!(
+            events,
+            [
+                InputEvent::FnPress(18),
+                InputEvent::FnRelease(18),
+                InputEvent::FnPress(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn release_without_a_press_is_ignored() {
+        let mut surface = LongFredSurface::new(&TEST_BOARD);
+        assert!(raw(&mut surface, &[(ButtonId::F4, false)]).is_empty());
     }
 
     fn joystick(map: &[PinMap]) -> std::vec::Vec<(u8, PinFn)> {

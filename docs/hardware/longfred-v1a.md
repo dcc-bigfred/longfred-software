@@ -41,6 +41,28 @@ TCA9555 map (`longfred_app::board::surfaces::LONGFRED_TCA9555`, same as v1b):
 | U5 `0x20` | P00 F7, P01 F8, P02 Shift1, P03 Shift2, P04 EStop, P05 Menu, P06 Back | P10–P16 F0–F6 |
 | U6 `0x21` | — | P10 up, P11 down, P12 left, P13 right, P14 OK, P15 reverse, P16 forward |
 
+## Function keys
+
+F0–F8 switch DCC functions F0–F26 through the two Shift keys (each press
+toggles the function; a release does nothing):
+
+| Key | alone | + Shift1 | + Shift2 |
+|---|---|---|---|
+| F0 | F0 | F9 | F18 |
+| F1 | F1 | F10 | F19 |
+| F2 | F2 | F11 | F20 |
+| F3 | F3 | F12 | F21 |
+| F4 | F4 | F13 | F22 |
+| F5 | F5 | F14 | F23 |
+| F6 | F6 | F15 | F24 |
+| F7 | F7 | F16 | F25 |
+| F8 | F8 | F17 | F26 |
+
+The Shift counts at the moment the key goes down; with both Shifts down,
+Shift2 wins. Letting a Shift go or pressing one while a key is held changes
+nothing. On lists and text fields the keys keep their own meaning (the row
+with that number, a digit); Shift1 there switches the letter case.
+
 ## Display detection
 
 At start CS, D/C and SCK are held low, RST is pulsed and `0x3C` is probed on

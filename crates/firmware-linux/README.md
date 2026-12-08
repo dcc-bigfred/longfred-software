@@ -54,7 +54,7 @@ button, and `#` or Menu to accept.
 | Key | LongFred v1a | MarkWTech |
 |---|---|---|
 | arrows, Enter | joystick, push | Left / Right = Menu left / Menu right |
-| `0`-`8` | F0-F8 | keypad digits (`0`-`9`) |
+| `0`-`8` | F0-F8; with Shift1 F9-F17, with Shift2 F18-F26 | keypad digits (`0`-`9`) |
 | `-`, `=` | | `*`, `#` |
 | Esc | Back | Back |
 | Space | EStop | Stop |
