@@ -1,14 +1,5 @@
 //! Function-key mapping and chord hold detection (host-testable).
 
-/// Physical function keys (F0..=F8).
-pub const FN_KEYS: u8 = 9;
-
-/// Function layers: plain, Shift1, Shift2.
-pub const FN_LAYERS: u8 = 3;
-
-/// Logical function keys that [`map_fn_key`] can return (`0..FN_LOGICAL_KEYS`).
-pub const FN_LOGICAL_KEYS: usize = FN_KEYS as usize * FN_LAYERS as usize;
-
 /// Map a physical function key (0..=8) through optional shift layers.
 ///
 /// - neither shift → `key`
@@ -24,9 +15,15 @@ pub const FN_LOGICAL_KEYS: usize = FN_KEYS as usize * FN_LAYERS as usize;
 /// Panics in debug builds if `key > 8`. In release builds the result
 /// saturates at `u8::MAX` to avoid silent overflow.
 pub fn map_fn_key(key: u8, shift1: bool, shift2: bool) -> u8 {
-    debug_assert!(key < FN_KEYS, "function key index out of range");
-    let layer = if shift2 { 2 } else { u8::from(shift1) };
-    key.saturating_add(layer * FN_KEYS)
+    debug_assert!(key <= 8, "function key index out of range 0..=8");
+    let offset = if shift2 {
+        18
+    } else if shift1 {
+        9
+    } else {
+        0
+    };
+    key.saturating_add(offset)
 }
 
 /// Two-button chord hold detector.
@@ -103,19 +100,6 @@ mod tests {
             // shift2 wins when both are pressed
             assert_eq!(map_fn_key(k, true, true), k + 18);
         }
-    }
-
-    #[test]
-    fn map_fn_key_covers_the_logical_keys_once() {
-        let mut seen = [false; FN_LOGICAL_KEYS];
-        for (shift1, shift2) in [(false, false), (true, false), (false, true)] {
-            for k in 0..FN_KEYS {
-                let n = usize::from(map_fn_key(k, shift1, shift2));
-                assert!(!seen[n], "{n} twice");
-                seen[n] = true;
-            }
-        }
-        assert!(seen.iter().all(|&s| s));
     }
 
     #[test]
