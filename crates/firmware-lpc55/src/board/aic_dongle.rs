@@ -13,6 +13,7 @@ use embassy_futures::select::{Either, select, select4};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
+use longfred_80211::stages::Stages;
 use longfred_aic8800::dw::{self, Variant};
 use longfred_aic8800::link::{IndicationSink, MsgLink, MsgPipes};
 use longfred_aic8800::reorder::{self, Timer as ReorderTimer};
@@ -130,10 +131,14 @@ pub async fn bring_up<F: NorFlash>(
         Mode::Station => sta::MM_STA,
         Mode::AccessPoint => sta::MM_AP,
     };
+    // Stage times of the bring-up (review S5); `dw::bring_up` logs its own
+    // steps.
+    let mut st = Stages::new();
     let mut files = LfabFiles::open(&mut *flash, longfred_app::usbcfg::blob::BLOB_BASE).await;
     if !files.present() {
         return Err(BringUp::NoFirmware);
     }
+    let open_ms = st.lap();
     let Some(mut p) = open_wlan_pipes(host, f) else {
         return Err(BringUp::Failed);
     };
@@ -154,6 +159,17 @@ pub async fn bring_up<F: NorFlash>(
     .await
     {
         Ok(Ok(info)) => {
+            let dw_ms = st.lap();
+            let (u2_bytes, u2_ms) = files.io();
+            log::info!(
+                "aic: bring-up {} ms (container {} ms, patch+calibration {} ms; \
+                 U2 {} B in {} ms)",
+                st.total(),
+                open_ms,
+                dw_ms,
+                u2_bytes,
+                u2_ms
+            );
             log::info!(
                 "aic: chip {:#x}/{} fw {} mac {:02x?}",
                 info.chip_id,

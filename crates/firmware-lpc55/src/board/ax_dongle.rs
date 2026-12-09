@@ -13,6 +13,7 @@
 
 use embassy_time::{Duration, Timer, with_timeout};
 use longfred_80211::outline::outlined;
+use longfred_80211::stages::Stages;
 use longfred_80211::usb_enum::Function;
 use longfred_app::brief::Brief;
 use longfred_app::storage::ab::NorFlash;
@@ -229,7 +230,11 @@ pub async fn bring_up<F: NorFlash>(
     // The probe and the start run from RAM (D36, D37): their phase of the
     // overlay first. No driver code of a previous session runs or is
     // suspended here.
+    // Stage times of the bring-up (review S5): this image reads the most
+    // from U2 (tables and firmware), over a bit-banged SPI.
+    let mut st = Stages::new();
     overlay_phase(&mut *flash, Phase::Start).await?;
+    let overlay_ms = st.lap();
     let ep0 = host
         .pipe(ADDRESS, 0, EpType::Control, 64, 64)
         .ok_or(BringUp::Failed)?;
@@ -270,7 +275,20 @@ pub async fn bring_up<F: NorFlash>(
         }
     };
     log_chip(&info);
+    let probe_ms = st.lap();
     let radio = start(&mut io, &mut out, &mut files, info).await?;
+    let start_ms = st.lap();
+    let (u2_bytes, u2_ms) = files.io();
+    log::info!(
+        "ax: bring-up {} ms (overlay {} ms, probe {} ms, start {} ms; \
+         U2 container {} B in {} ms)",
+        st.total(),
+        overlay_ms,
+        probe_ms,
+        start_ms,
+        u2_bytes,
+        u2_ms
+    );
     // Pipes of the runtime: IN (aggregated), OUT for management (B0MG),
     // firmware commands, BE data (ACH0) and EAPOL (VO, ACH3).
     let mut outs: [Option<Pipe>; BULK_OUTS] = Default::default();
@@ -319,18 +337,29 @@ async fn start<F: NorFlash>(
     files: &mut LfabFiles<F>,
     info: ChipInfo,
 ) -> Result<chip::Radio, BringUp> {
+    let mut st = Stages::new();
     let mut radio = chip::start(io, out, files, info, RX_AGG_4K)
         .await
         .map_err(|e| fail("start", &Brief(&e)))?;
+    let chip_ms = st.lap();
     // The probe and `chip::start` have returned (their futures are gone): the
     // rest of the driver replaces the start phase. `radio` is plain data.
     overlay_phase(files.flash_mut(), Phase::Run).await?;
+    let overlay_ms = st.lap();
     chip::set_channel::<_, H2cPipe, _>(io, files, &mut radio, Chan::ht20(1))
         .await
         .map_err(|e| fail("channel 1", &Brief(&e)))?;
     chip::add_station::<_, _, LfabFiles<F>>(io, out, &mut radio)
         .await
         .map_err(|e| fail("station role", &Brief(&e)))?;
+    let station_ms = st.lap();
+    log::info!(
+        "ax: start {} ms (firmware+tables {} ms, overlay {} ms, channel+station {} ms)",
+        st.total(),
+        chip_ms,
+        overlay_ms,
+        station_ms
+    );
     log::info!(
         "ax: MAC / BB / RF up on channel 1, station role in the firmware (DACK {}, TSSI {:?})",
         if radio.rfk.dack.done {

@@ -35,6 +35,7 @@ pub mod roam;
 pub mod rxq;
 pub mod sme;
 pub mod softap;
+pub mod stages;
 pub mod usb_enum;
 
 /// Insertion sort, descending by `key` (stable). For the short lists here

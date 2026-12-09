@@ -10,6 +10,7 @@
 //! [DO WERYFIKACJI na płytce z Archer T2U Nano: całość.]
 
 use embassy_time::{Duration, Timer, with_timeout};
+use longfred_80211::stages::Stages;
 use longfred_80211::usb_enum::Function;
 use longfred_app::brief::Brief;
 use longfred_app::storage::ab::NorFlash;
@@ -131,6 +132,10 @@ pub async fn run_session(host: &Usb1Host, s: RtlUp, wanted: &mut impl FnMut() ->
 ///
 /// # Errors
 /// The [`BringUp`] outcome for the port policy.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one power-on sequence of the chip, stage by stage as rtw88 does it"
+)]
 pub async fn bring_up<F: NorFlash>(
     host: &mut Usb1Host,
     f: &Function,
@@ -146,10 +151,15 @@ pub async fn bring_up<F: NorFlash>(
         .pipe(ADDRESS, 0, EpType::Control, 64, hci::MAX_BLOCK)
         .ok_or(BringUp::Failed)?;
     let mut io = UsbRegs { ep0 };
+    // Stage times of the bring-up (review S5): nothing here was measured on
+    // hardware, and the suspects are the eFuse (512 bytes, one control
+    // transfer each) and the firmware read from U2 over the bit-banged SPI.
+    let mut st = Stages::new();
     let mut files = LfabFiles::open(&mut *flash, longfred_app::usbcfg::blob::BLOB_BASE).await;
     if !files.present() {
         return Err(BringUp::NoFirmware);
     }
+    let open_ms = st.lap();
     let v = chip::read_version(&mut io)
         .await
         .map_err(|e| fail("version", &Brief(&e)))?;
@@ -157,6 +167,7 @@ pub async fn bring_up<F: NorFlash>(
     power::init_power_on(&mut io, v.cut)
         .await
         .map_err(|e| fail("power on", &Brief(&e)))?;
+    let power_ms = st.lap();
     let mut phy = [0u8; efuse::PHYS_SIZE];
     efuse::read_physical(&mut io, &mut phy)
         .await
@@ -165,6 +176,7 @@ pub async fn bring_up<F: NorFlash>(
     efuse::logical_map::<UsbError>(&phy, &mut log_map)
         .map_err(|e| fail("efuse map", &Brief(&e)))?;
     let mac = efuse::mac(&log_map).ok_or_else(|| fail_on("efuse", "no MAC"))?;
+    let efuse_ms = st.lap();
     let bulkout = f.bulk_out_count();
     let up = match mac_init::power_on(&mut io, &mut files, bulkout).await {
         Ok(up) => {
@@ -184,6 +196,7 @@ pub async fn bring_up<F: NorFlash>(
         }
         Err(e) => return Err(fail("MAC power-on", &Brief(&e))),
     };
+    let firmware_ms = st.lap();
     // BB/RF from the tables, 2.4 GHz, rest of the power-on, channel 1.
     // The 8821A on RTL8811AU: RFE 0, no external PA/LNA (rtw88).
     let pe = PhyEfuse::from_map(&log_map);
@@ -201,6 +214,7 @@ pub async fn bring_up<F: NorFlash>(
     phy::set_channel(&mut io, 1, Bw::B20, phy::sc::DONT_CARE, btcoex, &pe)
         .await
         .map_err(|e| fail("channel", &Brief(&e)))?;
+    let tables_ms = st.lap();
     // Regulatory domain ETSI until a country setting exists (O10).
     let pwr = TxPower::new(&log_map, Regd::Etsi);
     let tbl = pwr
@@ -213,6 +227,21 @@ pub async fn bring_up<F: NorFlash>(
         tbl[usize::from(rate::R11M)],
         tbl[usize::from(rate::R54M)],
         tbl[usize::from(rate::MCS7)]
+    );
+    let txpower_ms = st.lap();
+    let (u2_bytes, u2_ms) = files.io();
+    log::info!(
+        "rtl: bring-up {} ms (container {} ms, version+power {} ms, efuse {} ms, \
+         firmware {} ms, BB/RF+channel {} ms, TX power {} ms; U2 {} B in {} ms)",
+        st.total(),
+        open_ms,
+        power_ms,
+        efuse_ms,
+        firmware_ms,
+        tables_ms,
+        txpower_ms,
+        u2_bytes,
+        u2_ms
     );
     // Bulk pipes: IN (one MPDU per transfer), OUT per endpoint.
     let open = |host: &mut Usb1Host, ep: longfred_80211::usb_enum::BulkEp, len: usize| {

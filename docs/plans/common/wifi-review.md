@@ -2,7 +2,7 @@
 
 Date: 2026-12-08. Repository `longfred-software`: crates `longfred-wpa`, `longfred-80211`, `longfred-aic8800`, `longfred-rtl8821a`, `longfred-rtl8852b`, `longfred-app` (`net/wifi.rs`, `net/roam.rs`), `firmware-lpc55` (`board/wifi.rs`, `board/dongle.rs`, `board/trng.rs`), `firmware-esp32c6` (`net/wifi.rs`).
 
-**State:** a review from reading the code; the fixes are in and described below (commit `597e75b` on `main`). Three findings were reproduced by a test before the fix (W2, W3, and the empty GTK of W6). The tree passes `make test` (1065 tests), `make lint`, the three v1b images, `clippy-v1b`, `size-v1b`, `build-all` and `size`. **Nothing was tried on hardware:** the times are arithmetic from the constants or estimates, and the roaming thresholds wait to be tuned on site (§10, §12).
+**State:** a review from reading the code; the fixes are in and described below (commit `597e75b` on `main`). Three findings were reproduced by a test before the fix (W2, W3, and the empty GTK of W6). The tree passes `make test` (1102 tests), `make lint`, the three v1b images, `clippy-v1b`, `size-v1b`, `build-all` and `size`. **Nothing was tried on hardware:** the times are arithmetic from the constants or estimates, and the roaming thresholds wait to be tuned on site (§10, §12).
 
 Legend: `[x]` done, `[~]` partly (see "Left"), `[ ]` to do.
 
@@ -130,9 +130,22 @@ The PMKID of SAE was thrown away (`sme.rs`, `connect_auth`: `let (pmk, _) = ...`
 
 **Left:** the AIC8800 keeps only PT and the password element, no PMKSA — whether its firmware accepts `SM_CONNECT_REQ` with `AUTH_OPEN`, the SAE AKM and a PMKID is unknown. None of this ran on hardware.
 
-### S5. RTL8811AU bring-up on every start — `[ ]` (needs a measurement)
+### S5. Dongle bring-up on every start — `[~]` (instrumented, not measured)
 
-The eFuse is 512 bytes read one at a time, at least 3 control transfers per byte (`crates/rtl8821a/src/efuse.rs`, `read_physical`), then the firmware and the BB/RF tables. First add per-stage timestamps in `rtl_dongle::bring_up`. The eFuse map could be cached in NVS (verified against a prefix of the physical bytes), but only after the measurement.
+The eFuse is 512 bytes read one at a time, at least 3 control transfers per byte (`crates/rtl8821a/src/efuse.rs`, `read_physical`), then the firmware and the BB/RF tables. The container (patch, firmware, tables) comes from U2 over a bit-banged SPI, which `crates/firmware-lpc55/src/board/flash.rs` puts at the order of 0.5 Mbit/s — about 60 KB/s, so the arithmetic alone spans seconds and differs per chip: roughly 2–4 s for the AIC8800 (~70 KB read), 1.5–3 s for the RTL8811AU (about 3000 control transfers), and 10–15 s for the RTL8852BU (240 KB of tables plus the firmware). All of that is arithmetic, never a measurement.
+
+**Change (timestamps only, no behaviour):** `longfred_80211::stages::Stages` is a stopwatch, and `LfabFiles::io` counts the bytes read from U2 and the time spent on them. Each bring-up logs one summary line:
+
+| Line | Where | What it breaks down |
+|---|---|---|
+| `dongle: <chip> up N ms after power-on` | `board/dongle.rs`, `run` | enumeration and bring-up together — the headline number |
+| `rtl: bring-up N ms (...)` | `board/rtl_dongle.rs` | container, version and power-on, eFuse, firmware, BB/RF and channel, TX power, and the U2 bytes with their time |
+| `ax: bring-up N ms (...)` and `ax: start N ms (...)` | `board/ax_dongle.rs` | overlay phase, probe, start; then firmware and tables, overlay, channel and station role |
+| `aic: bring-up N ms (...)` and `aic: dw steps N ms (...)` | `board/aic_dongle.rs`, `aic8800/src/dw.rs` | container and the DW steps; then USB config, system config, patch, tables, calibration, user config, start, init |
+
+The release images keep only `warn` and `error`, so a development image is needed to see them: `make flash-v1b V1B_LOG=dev` (add `V1B_IMAGE=rtl` or `V1B_IMAGE=ax`). The hot paths do not log per operation, so the dev image's timing is representative.
+
+**Left:** the measurement itself. Only then is it worth deciding between caching the eFuse map in NVS (verified against a prefix of the physical bytes) and the bigger win, hardware `HS_SPI` with DMA instead of the bit-banged bus (`flash.rs` TODO B4), which would cut the U2 part 20–50×. A measurement that comes out the way the arithmetic suggests also makes `DONGLE_WAIT` (4 s, S2) too short for the RTL8852BU, which would then join only on the second or third attempt.
 
 ### S6. Timeouts — `[x]`
 
@@ -331,7 +344,8 @@ Order of work: security and stability (W1, W2, F1, R1, W3, W4), mesh (S1, F2, F3
 | W9 | `[~]` | to be tried on hardware |
 | F4 | `[~]` | a RIC is rejected, compatibility with a real AP unverified |
 | F6 | `[~]` | thresholds and the interrupted scan unverified |
-| S5, S8 | `[ ]` | only after a measurement on hardware |
+| S5 | `[~]` | the timestamps are in, the measurement is not |
+| S8 | `[ ]` | only after a measurement on hardware |
 | F5 | — | an AIC8800 firmware limitation |
 
 ## 9. New modules and shared rules
@@ -340,6 +354,7 @@ Order of work: security and stability (W1, W2, F1, R1, W3, W4), mesh (S1, F2, F3
 |---|---|
 | `crates/ieee80211/src/policy.rs` (new) | `KnownChannels` (S1), `known_channels_enough` (S1), `roam_channels` (F3), `Blocklist` (R4), `ranked` (R2) and their constants — rules shared by both stations, no I/O |
 | `crates/app/src/net/roam.rs` (new) | `RoamConfig`, `SME_ROAM`, `ESP_ROAM`, `Roaming` (average, hysteresis, interval), `Seen` — the roaming decision for v1b and the ESP (F2, F6) |
+| `crates/ieee80211/src/stages.rs` (new) | `Stages`, the stopwatch of a bring-up; with `LfabFiles::io` in `board/dongle.rs` it gives the stage times and the U2 traffic of each dongle (S5) |
 | `crates/ieee80211/src/sme.rs` | `Candidates` (W1), `supervise_until` (F1), `roam_scan` (F3), `SaeCache` (S4), `sae_random` (W8), SA Query (R3), `LinkLoss::SaQueryTimeout`, `ConnectError::Kicked` (S6) |
 | `crates/ieee80211/src/keys.rs`, `rxq.rs` | `RxPn`, `StaKeys::accept`, `open`, `sta_rx_key`, `data_tid`, `rxq::Released` (W4), the RSC in `Key::Group` (W6) |
 | `crates/wpa/` | the TPTK in `fourway.rs` (W2), 8 selectors in `rsn.rs` (W3), the RSC and the GTK length (W6), `crypto::psk_from_hex` (S7), `crypto::ct_eq`, `eapol::set_rsc`, the FT checks in `ft.rs` (F4) |
@@ -367,10 +382,10 @@ Order of work: security and stability (W1, W2, F1, R1, W3, W4), mesh (S1, F2, F3
 
 ## 11. Tests
 
-- New and changed host tests: `wpa`, `ieee80211` (`tests/sme.rs`, `tests/roam.rs`, `policy`), `aic8800` (`tests/station.rs`), `rtl8821a` and `rtl8852b` (`tests/runtime*.rs`), `proto` (`persist`), `app` (`net/wifi.rs`, `net/roam.rs`). 1065 tests in `make test` altogether.
+- New and changed host tests: `wpa`, `ieee80211` (`tests/sme.rs`, `tests/roam.rs`, `policy`), `aic8800` (`tests/station.rs`), `rtl8821a` and `rtl8852b` (`tests/runtime*.rs`), `proto` (`persist`), `app` (`net/wifi.rs`, `net/roam.rs`). 1102 tests in `make test` altogether.
 - Old tests changed on purpose: `fourway::tampered_message_3_and_replays_are_rejected` (a repeated message 1 is now answered instead of returning `Replay`), `sme::pmf_rejects_forged_deauth_and_answers_sa_query` (our own SA Query is added), `aic8800::refused_association` and `failed_attempt_and_lost_link_scan_again` (the new `StationError::Rejected`), and the `Gtk` / `Key::Group` literals after `rsc` was added.
 - Commands: `make test`, `make lint`, `make build-all`, `make build-v1b` (three images), `make clippy-v1b`, `make size`, `make size-v1b` — all pass.
-- v1b sizes on `main` with these changes: AIC 428.2 KiB flash / 192.1 KiB RAM / stack 29.2 of 63.5 KiB; RTL 481.5 / 192.0 / 38.9 of 63.5; AX 501.9 / 202.0 / 38.9 of 53.5 KiB (overlay 87.9 of 124 KiB).
+- v1b sizes on `main` with these changes (2026-12-09, S5 timestamps included): AIC 429.5 KiB flash / 176.4 KiB RAM / stack 28.0 of 79.2 KiB; RTL 482.9 / 176.4 / 38.9 of 79.3; AX 503.6 / 186.4 / 38.9 of 69.3 KiB (overlay 87.9 of 124 KiB).
 
 ## 12. What to check on hardware
 
@@ -378,4 +393,4 @@ Two OpenWrt APs, four configurations (802.11r on/off × 802.11k/v on/off) plus a
 
 - **v1b:** time from power-on to a connection, before and after; whether FT works (the log says `FT roam ... in N ms` or `FT roam failed`); behaviour after a deauthentication (an immediate retry, another AP chosen); the roam scan in portions (whether the link and the server session survive); PMKSA on WPA3 (a reconnect without SAE); AIC8800 — whether `SM_CONNECT_REQ` accepts a PMKID (S4).
 - **v1a:** joining an open network (W9); the strongest AP chosen; roaming (DHCP and the session go down — whether the thresholds are too eager); opening the network list during a roam scan (F6).
-- **Measurements for S5 and S8:** per-stage timestamps in `rtl_dongle::bring_up`, and the DHCP time.
+- **Measurements for S5 and S8:** the bring-up lines of S5 from a development image (one power-on per dongle is enough), and the DHCP time.

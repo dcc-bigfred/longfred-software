@@ -23,6 +23,7 @@
 //! this port stops with [`BootError`] (the next step would fail anyway).
 
 use heapless::String;
+use longfred_80211::stages::Stages;
 
 use crate::dbg::{BOOT_DUMMY, BOOT_FNCALL};
 use crate::dongle::{BootError, BootResult, Dbg, Dongle, FirmwareFiles};
@@ -142,17 +143,27 @@ pub async fn bring_up<D: Dongle, F: FirmwareFiles>(
     let mut dbg = Dbg {
         dongle: &mut *dongle,
     };
+    // Step times (review S5: the bring-up has never been measured; the
+    // patch, the patch table and the calibration firmware come from the
+    // host's flash, which may be slower than the USB writes).
+    let mut st = Stages::new();
     usb_config(&mut dbg).await?;
+    let usb_ms = st.lap();
     let chip = system_config(&mut dbg).await?;
+    let system_ms = st.lap();
     let rev = match chip.sub_id {
         1 => &U02,
         2 => &H_U02,
         other => return Err(BootError::UnsupportedRevision(other)),
     };
     dbg.upload(files, rev.patch, ROM_FMAC_PATCH_ADDR).await?;
+    let patch_ms = st.lap();
     patch_config(&mut dbg, files, &chip, rev).await?;
+    let tables_ms = st.lap();
     let dpd = dpd_calib(&mut dbg, files, rev.calib).await?;
+    let dpd_ms = st.lap();
     let cfg = load_userconfig::<D, F>(files, variant).await?;
+    let userconfig_ms = st.lap();
     // wdt_config + start_from_bootrom
     if chip.sub_id < 2 {
         let [a, mask, v] = t::WDT_TBL_MASKED[0];
@@ -160,7 +171,23 @@ pub async fn bring_up<D: Dongle, F: FirmwareFiles>(
     }
     let _ = dbg.mem_read(RAM_LMAC_FW_ADDR).await?;
     dbg.start_app(RAM_LMAC_FW_ADDR, BOOT_DUMMY).await?;
-    fullmac_init(dongle, &cfg, chip, dpd).await
+    let start_ms = st.lap();
+    let r = fullmac_init(dongle, &cfg, chip, dpd).await;
+    let init_ms = st.lap();
+    log::info!(
+        "aic: dw steps {} ms (usb {} ms, system {} ms, patch {} ms, tables {} ms, \
+         calibration {} ms, userconfig {} ms, start {} ms, init {} ms)",
+        st.total(),
+        usb_ms,
+        system_ms,
+        patch_ms,
+        tables_ms,
+        dpd_ms,
+        userconfig_ms,
+        start_ms,
+        init_ms
+    );
+    r
 }
 
 /// `aicwf_usb_config`.

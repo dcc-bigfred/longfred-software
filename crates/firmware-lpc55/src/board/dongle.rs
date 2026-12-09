@@ -106,6 +106,11 @@ pub struct LfabFiles<F> {
     flash: F,
     header: Option<Header>,
     len: u32,
+    /// Bytes read from U2 (the container header counted as its own
+    /// length) and the ticks spent reading them, for the bring-up timing
+    /// of each dongle ([`LfabFiles::io`]).
+    io_bytes: u32,
+    io_ticks: u64,
 }
 
 #[derive(Debug)]
@@ -117,6 +122,7 @@ pub enum FilesError<E> {
 impl<F: NorFlash> LfabFiles<F> {
     /// Open the stored container (`None` inside when nothing was uploaded).
     pub async fn open(mut flash: F, base: u32) -> Self {
+        let t0 = Instant::now();
         let len = stored_len(&mut flash, base, BLOB_SIZE).await.unwrap_or(0);
         let mut head = [0u8; HEADER_LEN];
         let header = if len as usize >= HEADER_LEN && flash.read(BLOB_DATA, &mut head).await.is_ok()
@@ -125,7 +131,35 @@ impl<F: NorFlash> LfabFiles<F> {
         } else {
             None
         };
-        Self { flash, header, len }
+        Self {
+            flash,
+            header,
+            len,
+            io_bytes: u32::try_from(HEADER_LEN).unwrap_or(0),
+            io_ticks: t0.elapsed().as_ticks(),
+        }
+    }
+
+    /// Bytes read from U2 and the milliseconds spent reading them (review
+    /// S5: the bus is bit-banged, `board/flash.rs` puts it at the order of
+    /// 0.5 Mbit/s, so it is the first suspect of a slow bring-up).
+    #[must_use]
+    pub fn io(&self) -> (u32, u64) {
+        (
+            self.io_bytes,
+            Duration::from_ticks(self.io_ticks).as_millis(),
+        )
+    }
+
+    /// A read from U2, counted into [`LfabFiles::io`].
+    async fn timed_read(&mut self, at: u32, buf: &mut [u8]) -> Result<(), F::Error> {
+        let t0 = Instant::now();
+        let r = self.flash.read(at, buf).await;
+        self.io_ticks = self.io_ticks.saturating_add(t0.elapsed().as_ticks());
+        self.io_bytes = self
+            .io_bytes
+            .saturating_add(u32::try_from(buf.len()).unwrap_or(0));
+        r
     }
 
     /// `true` when a container is stored.
@@ -147,8 +181,7 @@ impl<F: NorFlash> LfabFiles<F> {
         for i in 0..h.count {
             let mut raw = [0u8; ENTRY_LEN];
             let at = BLOB_DATA + u32::try_from(HEADER_LEN + i * ENTRY_LEN).unwrap_or(u32::MAX);
-            self.flash
-                .read(at, &mut raw)
+            self.timed_read(at, &mut raw)
                 .await
                 .map_err(FilesError::Flash)?;
             if let Ok(e) = Entry::parse(&raw, h.table_end(), self.len as usize)
@@ -170,8 +203,7 @@ impl<F: NorFlash> FirmwareFiles for LfabFiles<F> {
 
     async fn read(&mut self, name: &str, offset: u32, buf: &mut [u8]) -> Result<(), Self::Error> {
         let e = self.find(name).await?.ok_or(FilesError::Missing)?;
-        self.flash
-            .read(BLOB_DATA + e.offset + offset, buf)
+        self.timed_read(BLOB_DATA + e.offset + offset, buf)
             .await
             .map_err(FilesError::Flash)
     }
@@ -447,6 +479,15 @@ pub async fn run<F: NorFlash>(
         }
         tx.send(fsm.view(now_ms()));
         if fsm.power() {
+            // How long the dongle takes from power to ready (review S5:
+            // the review could only estimate it from the code).
+            let up_at = Instant::now();
+            let ready = |chip: &str| {
+                log::info!(
+                    "dongle: {chip} up {} ms after power-on (enumeration and bring-up)",
+                    up_at.elapsed().as_millis()
+                );
+            };
             // Bring-up and the session of each chip through `outlined`: in
             // one `poll` their temporaries added up (23–29 KiB of stack,
             // mem-optimizations.md S3).
@@ -462,6 +503,7 @@ pub async fn run<F: NorFlash>(
                 }
                 #[cfg(feature = "wifi-aic8800")]
                 Ok(Session::Aic(up)) => {
+                    ready("AIC8800");
                     fsm.on_bring_up(BringUp::Ready, now_ms());
                     tx.send(fsm.view(now_ms()));
                     set_active(Some(Chip::Aic8800));
@@ -471,6 +513,7 @@ pub async fn run<F: NorFlash>(
                 }
                 #[cfg(feature = "wifi-rtl8821a")]
                 Ok(Session::Rtl(up)) => {
+                    ready("RTL8811AU");
                     fsm.on_bring_up(BringUp::Ready, now_ms());
                     tx.send(fsm.view(now_ms()));
                     set_active(Some(Chip::Rtl8821a));
@@ -480,6 +523,7 @@ pub async fn run<F: NorFlash>(
                 }
                 #[cfg(feature = "wifi-rtl8852b")]
                 Ok(Session::Ax(up)) => {
+                    ready("RTL8852BU");
                     fsm.on_bring_up(BringUp::Ready, now_ms());
                     tx.send(fsm.view(now_ms()));
                     set_active(Some(Chip::Rtl8852b));
