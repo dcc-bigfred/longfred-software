@@ -35,6 +35,7 @@ async fn handle(req: Request<'_>, json: &mut [u8; MAX_BODY]) -> (Status, usize) 
     match req {
         Request::Hello => {
             let rec = PERSIST_LOADED.try_get().unwrap_or_default();
+            let uuid = rec.device.uuid.to_text();
             let info = Info {
                 protocol: webserial::PROTOCOL_VERSION,
                 variant: crate::board::active_variant().id,
@@ -43,7 +44,7 @@ async fn handle(req: Request<'_>, json: &mut [u8; MAX_BODY]) -> (Status, usize) 
                 // nothing comparable to v1b's dongle firmware blob or driver overlay.
                 image: "",
                 drivers: "",
-                device_id: rec.device.id,
+                uuid: uuid.as_str(),
                 blob: "empty",
                 blob_len: 0,
                 rotate_180: rec.display.rotate_180,

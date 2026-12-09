@@ -136,7 +136,7 @@ async fn main(spawner: Spawner) -> ! {
         longfred_firmware_esp32c6::spawn_or_reset!(spawner, net::session::task(stack), "session");
         longfred_firmware_esp32c6::spawn_or_reset!(
             spawner,
-            net::pairing_http::task(stack),
+            net::handset_http::task(stack),
             "pairing-http"
         );
         longfred_firmware_esp32c6::spawn_or_warn!(spawner, net::ping::task(stack), "ping");

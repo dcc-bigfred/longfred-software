@@ -103,6 +103,7 @@ impl Air {
         f.extend(rsne());
         f.extend(ft::mde(MDID, 1));
         f.extend([70, 5, 0x02, 0, 0, 0, 0]);
+        f.extend([127, 3, 0, 0, 0x08]);
         mgmt(&f)
     }
 
@@ -300,6 +301,7 @@ fn ft_initial_association_then_transition() {
     let (ap1, ap2) = scan(&mut air);
     assert_eq!(ap1.ft_mdid(), Some(MDID));
     assert!(ap1.rm_neighbor);
+    assert!(ap1.bss_transition);
     let pmk = pmk_from_passphrase(PASS, SSID);
     let mut rsn = block_on(sme::connect(&mut air, &ap1, Some(pmk), [0x11; 32]))
         .unwrap()

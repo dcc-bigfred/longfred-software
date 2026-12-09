@@ -16,8 +16,6 @@ pub const MAX_BIGFRED_PAIRING_CODE_LEN: usize = 6;
 pub const MAX_STATIC_ROSTER_NAME_LEN: usize = 32;
 pub const WIFI_HOSTNAME_PREFIX: &str = "longred_";
 pub const WIFI_HOSTNAME_SUFFIX_LEN: usize = 6;
-pub const DEVICE_ID_MIN: u16 = 1000;
-pub const DEVICE_ID_MAX: u16 = 9999;
 
 const TAG_CRED: u8 = 1;
 const TAG_LOCO: u8 = 2;
@@ -38,6 +36,7 @@ const TAG_PMK_CACHE: u8 = 13;
 const TAG_DISPLAY: u8 = 14;
 const TAG_NET_CHANNELS: u8 = 15;
 const TAG_SPEED_MULTIPLIER: u8 = 16;
+const TAG_UUID: u8 = 17;
 
 /// Soft-AP WPA2 passphrase length (8 chars `[a-z0-9]`, generated on first boot).
 pub const AP_PSK_LEN: usize = 8;
@@ -246,19 +245,75 @@ pub struct DisplaySettings {
     pub rotate_180: bool,
 }
 
-/// WiThrottle client identity (`N{name}` / `HU{id}`).
+/// Length of a UUID in its canonical text form.
+pub const UUID_TEXT_LEN: usize = 36;
+
+/// Identity of this handset (random UUID, version 4). Made on the first boot and
+/// kept for good: command stations know the handset by it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HandsetUuid([u8; 16]);
+
+impl HandsetUuid {
+    /// Not assigned yet.
+    pub const NIL: Self = Self([0; 16]);
+
+    /// Sets the version and variant bits on 16 random bytes.
+    #[must_use]
+    pub const fn from_random(mut bytes: [u8; 16]) -> Self {
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub fn is_nil(&self) -> bool {
+        *self == Self::NIL
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    /// Throttle ID for `LocoNet` slots, 1000..=9999: never 0 (slot without a
+    /// throttle) and below the values reserved for computers.
+    #[must_use]
+    pub fn loconet_id(&self) -> u16 {
+        let [a, b, c, d, ..] = self.0;
+        1000 + (u32::from_be_bytes([a, b, c, d]) % 9000) as u16
+    }
+
+    /// Canonical text form, lower case.
+    #[must_use]
+    pub fn to_text(&self) -> heapless::String<UUID_TEXT_LEN> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = heapless::String::new();
+        for (i, b) in self.0.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                let _ = s.push('-');
+            }
+            let _ = s.push(HEX[usize::from(b >> 4)] as char);
+            let _ = s.push(HEX[usize::from(b & 0x0f)] as char);
+        }
+        s
+    }
+}
+
+/// WiThrottle client identity (`N{name}` / `HU{uuid}`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DeviceIdentity {
     pub name: heapless::String<MAX_DEVICE_NAME_LEN>,
-    /// `0` = not yet assigned (generate on first boot).
-    pub id: u16,
+    pub uuid: HandsetUuid,
 }
 
 impl Default for DeviceIdentity {
     fn default() -> Self {
         let mut name = heapless::String::new();
         let _ = name.push_str("LongFred");
-        Self { name, id: 0 }
+        Self {
+            name,
+            uuid: HandsetUuid::NIL,
+        }
     }
 }
 
@@ -266,21 +321,9 @@ impl DeviceIdentity {
     pub const fn empty() -> Self {
         Self {
             name: heapless::String::new(),
-            id: 0,
+            uuid: HandsetUuid::NIL,
         }
     }
-
-    pub fn id_wire(&self) -> heapless::String<8> {
-        let mut s = heapless::String::new();
-        let _ = push_u16(&mut s, self.id);
-        s
-    }
-}
-
-/// Map hardware RNG output to WiThrottle client id range (1000..=9999).
-pub fn id_from_entropy(entropy: u32) -> u16 {
-    let span = (DEVICE_ID_MAX - DEVICE_ID_MIN + 1) as u32;
-    DEVICE_ID_MIN + (entropy % span) as u16
 }
 
 const WIFI_HOSTNAME_ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -328,26 +371,6 @@ pub fn is_valid_ap_psk(psk: &str) -> bool {
         && psk
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-}
-
-fn push_u16(out: &mut heapless::String<8>, n: u16) {
-    let mut buf = [0u8; 5];
-    let mut len = 0usize;
-    let mut v = n;
-    if v == 0 {
-        buf[0] = b'0';
-        len = 1;
-    } else {
-        while v > 0 && len < buf.len() {
-            buf[len] = (v % 10) as u8 + b'0';
-            len += 1;
-            v /= 10;
-        }
-    }
-    while len > 0 {
-        len -= 1;
-        let _ = out.push(buf[len] as char);
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -494,7 +517,8 @@ impl PersistRecord {
         let name_len = self.device.name.len() as u8;
         off = write_u8(buf, off, name_len)?;
         off = write_bytes(buf, off, self.device.name.as_bytes())?;
-        off = write_u16(buf, off, self.device.id)?;
+        // Former four-digit id. The tag keeps its layout; the UUID has its own.
+        off = write_u16(buf, off, 0)?;
 
         if !self.wifi_hostname.is_empty() {
             off = write_u8(buf, off, TAG_HOST)?;
@@ -547,6 +571,9 @@ impl PersistRecord {
             off = write_bytes(buf, off, e.name.as_bytes())?;
         }
 
+        if !self.device.uuid.is_nil() {
+            off = write_ext(buf, off, TAG_UUID, self.device.uuid.as_bytes())?;
+        }
         if !self.ap_psk.is_empty() {
             off = write_ext(buf, off, TAG_AP_PSK, self.ap_psk.as_bytes())?;
         }
@@ -685,7 +712,7 @@ impl PersistRecord {
                         .device
                         .name
                         .push_str(core::str::from_utf8(name_bytes).ok()?);
-                    rec.device.id = read_u16(buf, &mut off)?;
+                    let _former_id = read_u16(buf, &mut off)?;
                 }
                 TAG_HOST => {
                     let host_len = read_u8(buf, &mut off)? as usize;
@@ -771,6 +798,11 @@ impl PersistRecord {
     /// so a damaged optional setting never discards the whole record.
     fn apply_ext_tag(&mut self, tag: u8, payload: &[u8]) {
         match tag {
+            TAG_UUID => {
+                if let Ok(bytes) = <[u8; 16]>::try_from(payload) {
+                    self.device.uuid = HandsetUuid(bytes);
+                }
+            }
             TAG_AP_PSK => {
                 if let Ok(psk) = core::str::from_utf8(payload)
                     && is_valid_ap_psk(psk)
@@ -995,7 +1027,7 @@ mod tests {
         assert_eq!(decoded.credentials, rec.credentials);
         assert_eq!(decoded.locos, rec.locos);
         assert!(decoded.network.is_none());
-        assert_eq!(decoded.device.id, 0);
+        assert!(decoded.device.uuid.is_nil());
     }
 
     #[test]
@@ -1003,7 +1035,7 @@ mod tests {
         let mut rec = PersistRecord::default();
         rec.device.name.clear();
         let _ = rec.device.name.push_str("MyPilot");
-        rec.device.id = 4321;
+        rec.device.uuid = HandsetUuid::from_random([7; 16]);
         let mut buf = [0u8; 512];
         let n = rec.encode(&mut buf).unwrap();
         let decoded = PersistRecord::decode(&buf[..n]).unwrap();
@@ -1032,7 +1064,7 @@ mod tests {
         off = write_u32(&mut buf, off, crc).unwrap();
         let decoded = PersistRecord::decode(&buf[..off]).unwrap();
         assert!(decoded.network.is_some());
-        assert_eq!(decoded.device.id, 0);
+        assert!(decoded.device.uuid.is_nil());
     }
 
     #[test]
@@ -1070,8 +1102,6 @@ mod tests {
 
     #[test]
     fn decode_without_lang_defaults_en() {
-        let mut rec = PersistRecord::default();
-        rec.device.id = 1234;
         let mut buf = [0u8; 512];
         let mut off = 0;
         off = write_u32(&mut buf, off, MAGIC).unwrap();
@@ -1087,7 +1117,10 @@ mod tests {
         assert_eq!(decoded.language, Language::En);
         assert!(!decoded.language_chosen);
         assert!(decoded.last_server.is_none());
-        assert_eq!(decoded.device.id, 1234);
+        assert!(
+            decoded.device.uuid.is_nil(),
+            "the former id is not an identity"
+        );
         assert!(!decoded.programming_mode);
         assert!(decoded.bigfred_login.is_empty());
         assert!(decoded.bigfred_pin.is_empty());
@@ -1110,14 +1143,14 @@ mod tests {
         let mut rec = PersistRecord::default();
         rec.programming_mode = true;
         let _ = rec.wifi_hostname.push_str("longred_abcdef");
-        rec.device.id = 4242;
+        rec.device.uuid = HandsetUuid::from_random([9; 16]);
         let mut buf = [0xFFu8; 4096];
         let n = rec.encode(&mut buf).unwrap();
         assert!(n % 4 != 0 || n < 4096);
         let decoded = PersistRecord::decode(&buf).expect("padded sector");
         assert!(decoded.programming_mode);
         assert_eq!(decoded.wifi_hostname.as_str(), "longred_abcdef");
-        assert_eq!(decoded.device.id, 4242);
+        assert_eq!(decoded.device, rec.device);
     }
 
     #[test]
@@ -1219,11 +1252,37 @@ mod tests {
     }
 
     #[test]
-    fn id_from_entropy_range() {
-        for e in [0, 1, 42, 0xFFFF_FFFF] {
-            let id = id_from_entropy(e);
-            assert!(id >= DEVICE_ID_MIN && id <= DEVICE_ID_MAX);
+    fn uuid_is_a_canonical_random_one() {
+        let uuid = HandsetUuid::from_random([0xff; 16]);
+        assert_eq!(
+            uuid.to_text().as_str(),
+            "ffffffff-ffff-4fff-bfff-ffffffffffff"
+        );
+        assert!(!uuid.is_nil());
+        // All-zero random bytes still make a valid UUID, not the nil one.
+        let zero = HandsetUuid::from_random([0; 16]);
+        assert_eq!(
+            zero.to_text().as_str(),
+            "00000000-0000-4000-8000-000000000000"
+        );
+        assert!(!zero.is_nil());
+    }
+
+    #[test]
+    fn loconet_id_stays_in_the_throttle_range() {
+        for b in [0, 0x55, 0xff] {
+            let id = HandsetUuid::from_random([b; 16]).loconet_id();
+            assert!((1000..=9999).contains(&id), "{id}");
         }
+    }
+
+    #[test]
+    fn a_damaged_uuid_tag_keeps_the_record() {
+        let mut rec = PersistRecord::default();
+        rec.set_password("Home", "secret");
+        rec.apply_ext_tag(TAG_UUID, &[1, 2, 3]);
+        assert!(rec.device.uuid.is_nil());
+        assert_eq!(rec.find_password("Home"), Some("secret"));
     }
 
     #[test]

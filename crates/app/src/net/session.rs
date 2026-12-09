@@ -161,7 +161,7 @@ fn make_adapter(ep: ServerEndpoint) -> Adapter {
         .sender()
         .try_get()
         .unwrap_or_else(DeviceIdentity::empty);
-    let id = dev.id_wire();
+    let id = dev.uuid.to_text();
     let dead_man = DEAD_MAN.sender().try_get().unwrap_or(true);
     match ep.protocol {
         Protocol::WiThrottle => Adapter::Wt(WtAdapter::new(
@@ -181,7 +181,7 @@ fn make_adapter(ep: ServerEndpoint) -> Adapter {
         Protocol::Z21 => Adapter::Z21(Z21Adapter::new()),
         // The IP session never selects LocoNet (wired bus, own session; plan §3.3).
         // Throttle id = persisted device id, so a restarted handset owns its slots.
-        Protocol::LocoNet => Adapter::LocoNet(LnAdapter::new(dev.id)),
+        Protocol::LocoNet => Adapter::LocoNet(LnAdapter::new(dev.uuid.loconet_id())),
     }
 }
 

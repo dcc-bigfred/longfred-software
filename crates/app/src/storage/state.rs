@@ -14,9 +14,9 @@ use heapless::String;
 use log::{info, warn};
 use longfred_proto::action::SpeedMultiplier;
 use longfred_proto::persist::{
-    AP_PSK_LEN, DeviceIdentity, Language, MAX_SAVED_LOCOS, MAX_WIFI_HOSTNAME_LEN, NetChannels,
-    PersistRecord, PmkCacheEntry, RosterMode, SavedLoco, SavedServer, StaticIpConfig,
-    ap_psk_from_entropy, id_from_entropy, is_valid_ap_psk, wifi_hostname_from_entropy,
+    AP_PSK_LEN, HandsetUuid, Language, MAX_DEVICE_NAME_LEN, MAX_SAVED_LOCOS, MAX_WIFI_HOSTNAME_LEN,
+    NetChannels, PersistRecord, PmkCacheEntry, RosterMode, SavedLoco, SavedServer, StaticIpConfig,
+    ap_psk_from_entropy, is_valid_ap_psk, wifi_hostname_from_entropy,
 };
 
 /// Latest NVS snapshot. `Watch` (not `Signal`) so domain **and** HTTP provisioning
@@ -41,8 +41,7 @@ pub enum StorageCmd {
     },
     SaveLocos(heapless::Vec<SavedLoco, MAX_SAVED_LOCOS>),
     SaveNetwork(StaticIpConfig),
-    SaveDevice(DeviceIdentity),
-    RegenerateDeviceId,
+    SaveDeviceName(String<MAX_DEVICE_NAME_LEN>),
     /// New Soft-AP WPA2 passphrase (Extras → New AP password).
     RegenerateApPsk,
     SaveLanguage(Language),
@@ -155,12 +154,12 @@ impl<F: FnMut() -> u32> Entropy for F {
     }
 }
 
-/// Fill in device id, DHCP hostname and Soft-AP password if missing.
+/// Fill in UUID, DHCP hostname and Soft-AP password if missing.
 /// Returns `true` when `rec` changed and must be stored.
 pub fn ensure_identity(rec: &mut PersistRecord, rng: &mut impl Entropy) -> bool {
     let mut dirty = false;
-    if rec.device.id == 0 {
-        rec.device.id = id_from_entropy(rng.next_u32());
+    if rec.device.uuid.is_nil() {
+        rec.device.uuid = HandsetUuid::from_random(random_bytes(rng));
         if rec.device.name.is_empty() {
             rec.device.name.clear();
             let _ = rec.device.name.push_str(crate::config::DEFAULT_DEVICE_NAME);
@@ -178,13 +177,19 @@ pub fn ensure_identity(rec: &mut PersistRecord, rng: &mut impl Entropy) -> bool 
     dirty
 }
 
+fn random_bytes<const N: usize>(rng: &mut impl Entropy) -> [u8; N] {
+    let mut bytes = [0u8; N];
+    for chunk in bytes.chunks_mut(4) {
+        let word = rng.next_u32().to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
+    bytes
+}
+
 /// Fresh Soft-AP passphrase (8 chars `[a-z0-9]`, D23).
 pub fn new_ap_psk(rng: &mut impl Entropy) -> heapless::String<AP_PSK_LEN> {
     loop {
-        let mut bytes = [0u8; 32];
-        for chunk in bytes.chunks_mut(4) {
-            chunk.copy_from_slice(&rng.next_u32().to_le_bytes());
-        }
+        let bytes: [u8; 32] = random_bytes(rng);
         // 32 bytes almost never run out (each byte is rejected with p = 4/256).
         if let Some(psk) = ap_psk_from_entropy(&bytes) {
             return psk;
@@ -201,8 +206,7 @@ pub fn apply_cmd(rec: &mut PersistRecord, cmd: StorageCmd, rng: &mut impl Entrop
         }
         StorageCmd::SaveLocos(locos) => rec.locos = locos,
         StorageCmd::SaveNetwork(cfg) => rec.network = Some(cfg),
-        StorageCmd::SaveDevice(device) => rec.device = device,
-        StorageCmd::RegenerateDeviceId => rec.device.id = id_from_entropy(rng.next_u32()),
+        StorageCmd::SaveDeviceName(name) => rec.device.name = name,
         StorageCmd::RegenerateApPsk => {
             rec.ap_psk = new_ap_psk(rng);
             info!("storage: new Soft-AP password");
@@ -281,5 +285,30 @@ mod tests {
         let _ = STORAGE_CTRL.try_receive();
         assert!(apply_cmd(&mut rec, StorageCmd::ReplaceRecord, &mut rng));
         assert!(!rec.programming_mode);
+    }
+
+    #[test]
+    fn a_record_from_before_the_uuid_gets_one_and_keeps_its_settings() {
+        let mut rec = PersistRecord::default();
+        rec.set_password("Home", "secret");
+        let mut seed = 1u32;
+        let mut rng = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        assert!(ensure_identity(&mut rec, &mut rng));
+        let uuid = rec.device.uuid;
+        assert!(!uuid.is_nil());
+        assert_eq!(rec.find_password("Home"), Some("secret"));
+        // For good: not on the next boot, and not when the name changes.
+        assert!(!ensure_identity(&mut rec, &mut rng));
+        let mut name = String::new();
+        let _ = name.push_str("Yard");
+        apply_cmd(&mut rec, StorageCmd::SaveDeviceName(name), &mut rng);
+        assert_eq!(rec.device.uuid, uuid);
+        assert_eq!(rec.device.name.as_str(), "Yard");
+        // A factory reset makes another handset of it.
+        apply_cmd(&mut rec, StorageCmd::Clear, &mut rng);
+        assert_ne!(rec.device.uuid, uuid);
     }
 }

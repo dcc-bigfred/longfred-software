@@ -4,7 +4,6 @@ mod addr_edit;
 mod battery;
 mod choice;
 mod device;
-mod device_id;
 mod device_name;
 mod diagnostics;
 mod direct;
@@ -45,7 +44,6 @@ pub use addr_edit::AddrEditScreen;
 pub use battery::BatteryScreen;
 pub use choice::ChoiceScreen;
 pub use device::DeviceScreen;
-pub use device_id::DeviceIdEditScreen;
 pub use device_name::DeviceNameEditScreen;
 pub use diagnostics::DiagnosticsScreen;
 pub use direct::DirectCommandsScreen;
@@ -103,7 +101,6 @@ pub enum ScreenState {
     IpEdit(IpEditScreen),
     Device(DeviceScreen),
     DeviceNameEdit(DeviceNameEditScreen),
-    DeviceIdEdit(DeviceIdEditScreen),
     SlotCountEdit(SlotCountEditScreen),
     Language(LanguageScreen),
     FirmwareUpdate(FirmwareUpdateScreen),
@@ -142,7 +139,6 @@ pub fn new_screen(id: ScreenId) -> ScreenState {
         ScreenId::IpEdit => ScreenState::IpEdit(IpEditScreen::new()),
         ScreenId::Device => ScreenState::Device(DeviceScreen::new()),
         ScreenId::DeviceNameEdit => ScreenState::DeviceNameEdit(DeviceNameEditScreen::new()),
-        ScreenId::DeviceIdEdit => ScreenState::DeviceIdEdit(DeviceIdEditScreen::new()),
         ScreenId::SlotCountEdit => ScreenState::SlotCountEdit(SlotCountEditScreen::new()),
         ScreenId::Language => ScreenState::Language(LanguageScreen::new()),
         ScreenId::FirmwareUpdate => ScreenState::FirmwareUpdate(FirmwareUpdateScreen),
@@ -182,7 +178,6 @@ macro_rules! dispatch_screen {
             ScreenState::IpEdit(s) => s.$method($($arg),*),
             ScreenState::Device(s) => s.$method($($arg),*),
             ScreenState::DeviceNameEdit(s) => s.$method($($arg),*),
-            ScreenState::DeviceIdEdit(s) => s.$method($($arg),*),
             ScreenState::SlotCountEdit(s) => s.$method($($arg),*),
             ScreenState::Language(s) => s.$method($($arg),*),
             ScreenState::FirmwareUpdate(s) => s.$method($($arg),*),

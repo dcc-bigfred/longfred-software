@@ -277,9 +277,7 @@ impl Z21Adapter {
                     }
                 }
             }
-            ClientCommand::SetDeadManSwitch(_)
-            | ClientCommand::Steal { .. }
-            | ClientCommand::Pair { .. } => {}
+            ClientCommand::SetDeadManSwitch(_) | ClientCommand::Steal { .. } => {}
         }
     }
 

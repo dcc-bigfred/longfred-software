@@ -4,9 +4,9 @@ use crate::caps::{Probe, ProtocolCaps, ProtocolInfo, ProtocolSpec};
 use crate::withrottle::WiThrottle;
 
 pub mod adapter;
-pub mod pairing_http;
+pub mod handset_api;
 
-pub use adapter::{BigFredAdapter, PAIRING_CODE_LEN, PAIRING_SENTINEL_ADDR, PAIRING_SENTINEL_NAME};
+pub use adapter::{BigFredAdapter, PAIRING_SENTINEL_NAME};
 
 /// Marker type that carries BigFred's [`ProtocolSpec`].
 pub struct BigFred;

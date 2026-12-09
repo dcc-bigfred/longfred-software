@@ -72,9 +72,8 @@ impl Adapter {
     /// Advance protocol state that needs the firmware's fixed session cadence.
     pub fn poll(&mut self, out: &mut WireBuf, emit: &mut dyn FnMut(ServerEvent)) -> bool {
         match self {
-            Adapter::BigFred(a) => a.poll(out, emit),
             Adapter::LocoNet(a) => a.poll(out, emit),
-            Adapter::Wt(_) | Adapter::Z21(_) => false,
+            Adapter::Wt(_) | Adapter::Z21(_) | Adapter::BigFred(_) => false,
         }
     }
 

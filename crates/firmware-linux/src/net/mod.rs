@@ -274,7 +274,7 @@ pub fn spawn_station(
     spawn_or_reset!(spawner, longfred_app::net::session::task(stack), "session");
     spawn_or_reset!(
         spawner,
-        longfred_app::net::pairing_http::task(stack),
+        longfred_app::net::handset_http::task(stack),
         "pairing-http"
     );
     spawn_or_reset!(spawner, longfred_app::net::mdns::task(stack, ""), "mdns");
@@ -409,7 +409,7 @@ pub fn spawn_programming(spawner: Spawner, seed: u64, record: PersistRecord, upl
     static RECORD: StaticCell<Mutex<CriticalSectionRawMutex, PersistRecord>> = StaticCell::new();
 
     longfred_app::ui::i18n::set_language(record.language);
-    let ssid = prov::ap_ssid_from_id(record.device.id);
+    let ssid = prov::ap_ssid_from_uuid(&record.device.uuid);
     let psk = record.ap_psk.clone();
     BRIDGE.set_mac(MAC);
     let config = embassy_net::Config::ipv4_static(StaticConfigV4 {

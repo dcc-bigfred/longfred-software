@@ -57,6 +57,8 @@ pub struct DomainState {
     pub disturbance: super::disturbance::Gate,
     /// Last selected locomotive: what to store, what to restore.
     last: LastLoco,
+    /// Pairing with `BigFred`.
+    pub registration: super::registration::Registration,
 }
 
 impl DomainState {
@@ -84,6 +86,7 @@ impl DomainState {
             lever_present: false,
             disturbance: super::disturbance::Gate::default(),
             last: LastLoco::default(),
+            registration: super::registration::Registration::new(),
         }
     }
 
@@ -712,6 +715,16 @@ impl DomainState {
         );
     }
 
+    /// The session on the server is a new one: the old one was ended there and its
+    /// locos stopped. They stay so until the operator moves the speed.
+    pub fn forget_speeds(&mut self) {
+        for slot in &mut self.throttles {
+            slot.speed = 0;
+        }
+        self.held_speed = None;
+        self.pending_speed = None;
+    }
+
     /// Acquire the locomotives again after a (re)connect. With no
     /// locomotive on any slot it restores the saved one instead (first
     /// connection only); `true` then, so the caller sets the direction.
@@ -859,7 +872,6 @@ impl DomainState {
             | ServerEvent::WebPort(_)
             | ServerEvent::PairingRequired
             | ServerEvent::PairingSucceeded(_)
-            | ServerEvent::PairingFailed
             | ServerEvent::Unknown(_) => false,
         }
     }
@@ -1817,6 +1829,18 @@ mod tests {
             addr: a,
             entry: LongText::new(),
         }
+    }
+
+    #[test]
+    fn a_new_pairing_does_not_start_the_locos() {
+        let mut state = with_lever(40);
+        state.forget_speeds();
+        let mut out = heapless::Vec::new();
+        assert!(!state.reacquire_session_locos(&mut out));
+        assert_eq!(speeds(&out).as_slice(), [0]);
+        out.clear();
+        state.flush_pending_speed(&mut out);
+        assert!(!has_speed(&out));
     }
 
     #[test]

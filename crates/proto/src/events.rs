@@ -59,8 +59,6 @@ pub enum ServerEvent {
     PairingRequired,
     /// BigFred accepted the pairing sequence.
     PairingSucceeded(ShortText),
-    /// Pairing timed out; UI should ask for a fresh code.
-    PairingFailed,
 
     Unknown(LongText),
 }

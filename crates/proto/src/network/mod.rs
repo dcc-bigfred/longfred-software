@@ -9,5 +9,6 @@ pub use mdns::{
     build_ptr_query, collect_ota_hosts, collect_servers, sort_bigfred_first,
 };
 pub use net_status::{
-    ConnState, NetStatus, PingStatus, ServerEndpoint, SsidInfo, StaNet, WifiLink,
+    ConnState, NetStatus, PingStatus, RoamState, RoamStatus, ServerEndpoint, SsidInfo, StaNet,
+    WifiLink,
 };

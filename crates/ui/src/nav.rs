@@ -57,8 +57,6 @@ pub enum ScreenId {
     Device,
     /// Device name editor.
     DeviceNameEdit,
-    /// Device numeric-id editor.
-    DeviceIdEdit,
     /// Number of active throttle slots (`1..=9`).
     SlotCountEdit,
     /// Language picker.

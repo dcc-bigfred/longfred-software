@@ -851,3 +851,211 @@ fn stop_on_the_splash_while_connecting_enters_programming_mode() {
     drop(emulator);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What the handset API of a `BigFred` on this computer receives.
+struct ApiCall {
+    path: String,
+    bearer: Option<String>,
+    body: String,
+}
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+/// A `BigFred` that does not know the handset until it sends a pairing code.
+/// The command station refuses with its "Pair with `BigFred`" roster and
+/// confirms the pairing on the open connection.
+struct PairingServer {
+    port: u16,
+    calls: Receiver<ApiCall>,
+    lines: Receiver<String>,
+}
+
+impl PairingServer {
+    fn start() -> Self {
+        let paired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let station = std::sync::Arc::new(std::sync::Mutex::new(None::<TcpStream>));
+        let order = std::sync::atomic::Ordering::SeqCst;
+
+        let drive = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback listener");
+        let port = drive.local_addr().expect("an address").port();
+        let (line_tx, lines) = channel();
+        let (paired_drive, station_drive) = (paired.clone(), station.clone());
+        std::thread::spawn(move || {
+            for mut stream in drive.incoming().map_while(Result::ok) {
+                let roster = if paired_drive.load(order) {
+                    "RL1]\\[EU07}|{3}|{S\r\n"
+                } else {
+                    "RL1]\\[Pair with BigFred}|{3}|{S\r\n"
+                };
+                let _ = stream.write_all(format!("VN2.0\r\n{roster}*10\r\n").as_bytes());
+                *station_drive.lock().expect("not poisoned") = stream.try_clone().ok();
+                let tx = line_tx.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 8080)).expect("8080 in the namespace");
+        let (call_tx, calls) = channel();
+        std::thread::spawn(move || {
+            for stream in api.incoming().map_while(Result::ok) {
+                let Some((mut stream, call)) = read_call(stream) else {
+                    continue;
+                };
+                let answer = if call.path.ends_with("/pair-with-code") {
+                    let status = if paired.swap(true, order) {
+                        "200 OK"
+                    } else {
+                        "201 Created"
+                    };
+                    let body = format!("{{\"token\":\"{TOKEN}\"}}\n");
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if call.path.ends_with("/report") {
+                    "HTTP/1.1 204 No Content\r\n\r\n".into()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
+                };
+                let created = answer.starts_with("HTTP/1.1 201");
+                let _ = stream.write_all(answer.as_bytes());
+                if created && let Some(s) = station.lock().expect("not poisoned").as_mut() {
+                    let _ = s.write_all(b"HmPaired as 7\r\nRL1]\\[EU07}|{3}|{S\r\n");
+                }
+                if call_tx.send(call).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { port, calls, lines }
+    }
+
+    /// The first call to an endpoint of the handset API.
+    fn call(&self, endpoint: &str, within: Duration) -> Option<ApiCall> {
+        let end = Instant::now() + within;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            let call = self.calls.recv_timeout(left).ok()?;
+            if call.path == format!("/handsets-api/v1/remotes/{endpoint}") {
+                return Some(call);
+            }
+        }
+        None
+    }
+}
+
+fn read_call(stream: TcpStream) -> Option<(TcpStream, ApiCall)> {
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let path = line.split(' ').nth(1)?.to_owned();
+    let (mut bearer, mut length) = (None, 0);
+    loop {
+        line.clear();
+        reader.read_line(&mut line).ok()?;
+        let Some((name, value)) = line.trim_end().split_once(": ") else {
+            break;
+        };
+        match name {
+            "Authorization" => bearer = value.strip_prefix("Bearer ").map(str::to_owned),
+            "Content-Length" => length = value.parse().ok()?,
+            _ => {}
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).ok()?;
+    let body = String::from_utf8(body).ok()?;
+    Some((reader.into_inner(), ApiCall { path, bearer, body }))
+}
+
+#[test]
+fn the_handset_pairs_with_a_code_and_reports_its_status() {
+    let test = "the_handset_pairs_with_a_code_and_reports_its_status";
+    if !namespaced(test) {
+        return;
+    }
+    let passt = passt().expect("passt, checked outside");
+    let passt = passt.to_str().expect("utf-8 path");
+    let dir = scratch("pairing");
+    let state = dir.join("state.bin");
+    let server = PairingServer::start();
+
+    // The code screen opens by itself; the code is entered with the F keys.
+    write(
+        &dir.join("pair.script"),
+        &join_then(
+            "wait 12000\ntap f1\nwait 200\ntap f2\nwait 200\ntap f0\nwait 200\ntap f8\nwait 200\n\
+             tap f4\nwait 200\ntap f5\nwait 200\ntap push\nwait 6000\nquit\n",
+        ),
+    );
+    let mut emulator = Emulator::start(&[
+        "--script",
+        dir.join("pair.script").to_str().expect("utf-8 path"),
+        "--state",
+        state.to_str().expect("utf-8 path"),
+        "--passt",
+        passt,
+        "--server",
+        &format!("127.0.0.1:{}/bigfred", server.port),
+    ]);
+    let pairing = server
+        .call("pair-with-code", Duration::from_mins(1))
+        .expect("the handset sends the code");
+    let report = server
+        .call("report", Duration::from_secs(10))
+        .expect("the first report follows the pairing");
+    assert!(emulator.finished(Duration::from_secs(30)));
+    drop(emulator);
+
+    let hello = server
+        .lines
+        .try_iter()
+        .find_map(|l| l.strip_prefix("HU").map(str::to_owned))
+        .expect("the handset introduces itself");
+    assert_eq!(hello.len(), 36, "{hello}");
+    let who = format!("\"uuid\":\"{hello}\",\"port\":{}", server.port);
+    assert!(pairing.body.contains(&who), "{}", pairing.body);
+    assert!(
+        pairing.body.contains("\"pairingCode\":\"120845\""),
+        "{}",
+        pairing.body
+    );
+    assert_eq!(pairing.bearer, None);
+    assert_eq!(report.bearer.as_deref(), Some(TOKEN));
+    for part in [
+        who.as_str(),
+        "\"hostname\":\"longred_",
+        "\"ssid\":\"test\"",
+        "\"percent\":",
+    ] {
+        assert!(report.body.contains(part), "no {part} in {}", report.body);
+    }
+    // The passphrase of the network.
+    assert!(!report.body.contains("12345678"), "{}", report.body);
+
+    // The next start pairs with the saved code and keeps the UUID.
+    write(&dir.join("idle.script"), "wait 12000\nquit\n");
+    let _again = Emulator::start(&[
+        "--script",
+        dir.join("idle.script").to_str().expect("utf-8 path"),
+        "--state",
+        state.to_str().expect("utf-8 path"),
+        "--passt",
+        passt,
+    ]);
+    let pairing = server
+        .call("pair-with-code", Duration::from_secs(30))
+        .expect("the saved code is sent");
+    assert!(pairing.body.contains(&who), "{}", pairing.body);
+    assert!(
+        server.call("report", Duration::from_secs(10)).is_some(),
+        "reports go on after a restart"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

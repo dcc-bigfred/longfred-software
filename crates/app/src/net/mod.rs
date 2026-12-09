@@ -1,10 +1,12 @@
 //! Network layer: WiFi STA + embassy-net stack, mDNS, protocol session.
 
+pub mod handset_http;
+mod http;
 pub mod mdns;
-pub mod pairing_http;
 pub mod ping;
 pub mod probe;
 pub mod provisioning;
+pub mod report;
 pub mod roam;
 pub mod session;
 pub mod wifi;

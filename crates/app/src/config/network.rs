@@ -35,6 +35,10 @@ pub const TCP_NODELAY: bool = true;
 pub const TCP_KEEPALIVE_S: u64 = 5;
 pub const TCP_TIMEOUT_S: u64 = 15;
 
+// --- BigFred handset API ---
+/// Time between two status reports (battery, network) to `BigFred`.
+pub const HANDSET_REPORT_PERIOD_S: u64 = 60;
+
 // --- WiThrottle reconnect backoff ---
 pub const RECONNECT_MIN_MS: u64 = 500;
 pub const RECONNECT_MAX_MS: u64 = 5_000;

@@ -184,7 +184,7 @@ const bytes = (s) => new TextEncoder().encode(s);
 async function hello() {
   const info = JSON.parse(text(await request(K.HELLO)));
   const image = info.image ? ` (${info.image}, Wi-Fi: ${info.drivers || "none"})` : "";
-  $("info").textContent = `${info.variant}, firmware ${info.firmware}${image}, device #${info.device_id}, protocol ${info.protocol}`;
+  $("info").textContent = `${info.variant}, firmware ${info.firmware}${image}, device ${info.uuid}, protocol ${info.protocol}`;
   $("rotate").checked = info.rotate_180;
   $("blobstate").textContent = `${info.blob}${info.blob_len ? " (" + info.blob_len + " B)" : ""}`;
   const OVL = { none: "not used by this firmware", missing: "missing — upload the .ovl of this build", valid: "stored" };

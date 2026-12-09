@@ -142,14 +142,6 @@ pub fn write_ip_compact(line: &mut Line, ip: [u8; 4]) {
     }
 }
 
-/// Append a 4-digit decimal (leading zeros).
-pub fn write_u16_padded(line: &mut Line, n: u16) {
-    let _ = line.push(dec_digit(n / 1000));
-    let _ = line.push(dec_digit(n / 100));
-    let _ = line.push(dec_digit(n / 10));
-    let _ = line.push(dec_digit(n));
-}
-
 /// Protocol mark after `{layoutName}/BigFred`.
 #[must_use]
 pub fn layout_protocol_mark(protocol: Protocol) -> &'static str {

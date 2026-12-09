@@ -5,5 +5,6 @@ pub mod boot;
 pub mod disturbance;
 pub mod last_loco;
 pub mod model;
+pub mod registration;
 pub mod state;
 pub mod task;

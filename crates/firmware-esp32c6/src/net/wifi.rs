@@ -38,6 +38,7 @@ pub use longfred_app::net::wifi::{
 
 use crate::config;
 use crate::net::{SsidInfo, WifiLink};
+use longfred_proto::network::RoamStatus;
 
 /// embassy-net driver type provided by esp-radio (STA).
 pub type NetDriver = Interface;
@@ -303,8 +304,10 @@ impl WifiControl for EspWifi {
         let mut link = WifiLink {
             ssid: heapless::String::new(),
             rssi: 0,
+            rssi_live: true,
             bssid: [0; 6],
             channel: 0,
+            roaming: RoamStatus::UNSUPPORTED,
         };
         if let Ok(ap) = self.controller.ap_info() {
             let _ = link.ssid.push_str(ap.ssid.as_str());

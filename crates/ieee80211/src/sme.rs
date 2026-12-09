@@ -70,6 +70,10 @@ pub const fn is_dfs(ch: u8) -> bool {
 
 /// A BSS seen in a beacon or probe response.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent capabilities of the AP"
+)]
 pub struct Bss {
     pub ssid: String<32>,
     pub bssid: [u8; 6],
@@ -88,6 +92,8 @@ pub struct Bss {
     pub mde: Option<[u8; 5]>,
     /// The AP answers neighbor report requests (RM capabilities).
     pub rm_neighbor: bool,
+    /// The AP suggests better APs (BSS transition management, 802.11v).
+    pub bss_transition: bool,
     /// HT / VHT / WMM of the AP.
     pub phy: PhyInfo,
     /// SAE hash-to-element supported (RSNXE) / required (BSS membership
@@ -266,6 +272,10 @@ pub fn parse_bss(f: &[u8], ch: u8, rssi: i8) -> Option<Bss> {
     let rm_neighbor = find_ie(ies, 70)
         .and_then(|r| r.first())
         .is_some_and(|b| b & 0x02 != 0);
+    // Extended capabilities, bit 19.
+    let bss_transition = find_ie(ies, 127)
+        .and_then(|c| c.get(2))
+        .is_some_and(|b| b & 0x08 != 0);
     let ext_caps = find_ie(ies, sae::EID_RSNX);
     let (h2e_a, only_a) = sae::ap_h2e(ext_caps, find_ie(ies, 1).unwrap_or(&[]));
     let (h2e_b, only_b) = sae::ap_h2e(None, find_ie(ies, 50).unwrap_or(&[]));
@@ -281,6 +291,7 @@ pub fn parse_bss(f: &[u8], ch: u8, rssi: i8) -> Option<Bss> {
         rsne,
         mde,
         rm_neighbor,
+        bss_transition,
         phy: phy::parse(ies),
         h2e: h2e_a || h2e_b,
         h2e_only: only_a || only_b,

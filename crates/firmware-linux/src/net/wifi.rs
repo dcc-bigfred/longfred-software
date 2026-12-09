@@ -6,7 +6,7 @@
 
 use embassy_time::{Duration, Timer};
 use longfred_app::net::wifi::{ScanList, WifiControl};
-use longfred_proto::network::{SsidInfo, WifiLink};
+use longfred_proto::network::{RoamStatus, SsidInfo, WifiLink};
 
 use super::BRIDGE;
 
@@ -105,8 +105,10 @@ impl WifiControl for FakeWifi {
         Some(WifiLink {
             ssid,
             rssi: RSSI,
+            rssi_live: true,
             bssid: BSSID,
             channel: CHANNEL,
+            roaming: RoamStatus::UNSUPPORTED,
         })
     }
 }

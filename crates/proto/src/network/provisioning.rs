@@ -1,7 +1,7 @@
 //! HTTP provisioning settings DTOs (serde-json-core, no heapless feature).
 
 #[cfg(test)]
-use crate::persist::{MAX_BIGFRED_LOGIN_LEN, MAX_WIFI_HOSTNAME_LEN};
+use crate::persist::{HandsetUuid, MAX_BIGFRED_LOGIN_LEN, MAX_WIFI_HOSTNAME_LEN};
 use crate::persist::{
     MAX_CREDENTIALS, MAX_SAVED_LOCOS, PersistRecord, RosterMode, StaticRosterEntry,
 };
@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct DeviceView<'a> {
     pub name: &'a str,
-    pub id: u16,
+    /// Read-only: there is no way to change it through the settings.
+    pub uuid: &'a str,
 }
 
 /// Wi-Fi related fields in a GET settings response.
@@ -150,10 +151,11 @@ pub fn serialize_settings(
     network_ssids: &[&str],
     firmware_version: &str,
 ) -> Result<usize, serde_json_core::ser::Error> {
+    let uuid = rec.device.uuid.to_text();
     let view = SettingsGet {
         device: DeviceView {
             name: rec.device.name.as_str(),
-            id: rec.device.id,
+            uuid: uuid.as_str(),
         },
         wifi: WifiView {
             hostname: rec.wifi_hostname.as_str(),
@@ -442,7 +444,7 @@ mod tests {
         let mut rec = PersistRecord::default();
         rec.device.name.clear();
         let _ = rec.device.name.push_str("Pilot");
-        rec.device.id = 4242;
+        rec.device.uuid = HandsetUuid::from_random([0xab; 16]);
         let _ = rec.wifi_hostname.push_str("longred_abc123");
         rec.set_password("Home", "secret");
         let _ = rec.bigfred_login.push_str("bob");
@@ -459,7 +461,7 @@ mod tests {
         let n = serialize_settings_from_record(&mut buf, &rec, "0.1.0").unwrap();
         let s = core::str::from_utf8(&buf[..n]).unwrap();
         assert!(s.contains("\"name\":\"Pilot\""));
-        assert!(s.contains("\"id\":4242"));
+        assert!(s.contains("\"uuid\":\"abababab-abab-4bab-abab-abababababab\""));
         assert!(s.contains("\"hostname\":\"longred_abc123\""));
         assert!(s.contains("\"networks\":[\"Home\"]"));
         assert!(s.contains("\"login\":\"bob\""));
