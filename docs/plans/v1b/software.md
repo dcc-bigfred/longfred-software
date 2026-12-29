@@ -203,19 +203,22 @@ Na podstawie 002 §3.5, 006 §3.3 i schematu z 2026-11-25, **ze zmianą D19** (E
 
 **PINT (8 kanałów):** EStop, ENC_SW, ENC_A, ENC_B, CHG_INT, MCP_INTA — razem 6. Dwa wolne. Detekcja kabla LocoNet nie potrzebuje PINT, bo idzie odczytem poziomu (§6.11). `USB_A_OC` ma wejście sprzętowe. Pin 7 (PIO0_1) zwalnia się po zmianie D19.
 
-**Ekspandery TCA9555** (b2-tca9555.md, schemat):
+**Ekspandery TCA9555** (netlista schematu v1b z 2026-12-29; inna niż w v1a). W kodzie: `app::board::surfaces::LONGFRED_V1B_TCA9555`.
 
-| U5 (0x20) | Funkcja | U6 (0x21) | Funkcja |
-|---|---|---|---|
-| P00 / P01 | F7 / F8 | P10 | Joy Up |
-| P02 / P03 | Shift1 / Shift2 | P11 | Joy Down |
-| P04 | EStop (gałąź redundantna) | P12 | Joy Left |
-| P05 / P06 | Menu / Back | P13 | Joy Right |
-| P07, P17 | NC | P14 | Joy OK |
-| P10…P16 | F0…F6 | P15 / P16 | DIR_REV / DIR_FWD |
-| | | P00–P07, P17 | NC |
+| U5 (0x20) | Funkcja | U5 (0x20) | Funkcja | U6 (0x21) | Funkcja |
+|---|---|---|---|---|---|
+| P00 | EStop (gałąź redundantna) | P10 | F8 | P10 | Joy Up (J6 pad 5) |
+| P01 | F1 | P11 | F5 | P11 | Joy Left (pad 1) |
+| P02 | F4 | P12 | F2 | P12 | Joy Down (pad 2) |
+| P03 | F7 | P13 | Menu | P13 | Joy Right (pad 3) |
+| P04 | F6 | P14 | Shift2 | P14 | Joy OK (pad 6) |
+| P05 | F3 | P15 | Shift1 | P15 / P16 | DIR_FWD / DIR_REV |
+| P06 | F0 | P16 | Back | P00–P07, P17 | NC |
+| P07 | F9 | P17 | NC | | |
 
-DIR: tylko P16 niski → przód; tylko P15 niski → tył; oba wysokie → **środek (STOP, D25)**; oba niskie → traktujemy jak środek.
+Klawisz F9 nie należy do warstw Shift (te mają 9 klawiszy: F0–F8, F9–F17, F18–F26). Sam i z dowolnym Shiftem daje zawsze F9.
+
+DIR: tylko P15 niski → przód; tylko P16 niski → tył; oba wysokie → **środek (STOP, D25)**; oba niskie → traktujemy jak środek.
 
 ---
 
@@ -306,8 +309,8 @@ Stan 2026-11-30 (AIC8800 z W4–W7, bez RTL): 518,8 KB flash, 202,3 KB RAM. 2026
 - Stałe pull-upy 100 k (brak GPPU). INT zmienia się przy dowolnej zmianie wejścia i kasuje odczytem. Pinu RESET nie ma.
 - Odczyt po **PINT na `/MCP_INTA`** (zbocze opadające), plus odczyt zapasowy co 50 ms, gdyby INT zgubił zbocze. Debounce 2 odczyty (jak dzisiejszy `expander.rs`).
 - **Ponowny zapis config i polarity co 1 s** oraz po każdym błędzie I²C (002 §5.6). Po zaniku zasilania ekspander wraca do stanu domyślnego, który jest bezpieczny (same wejścia).
-- Mapa przycisków z §4 jako `BUTTON_MAP_V1B` w `firmware-lpc55/src/board/variants/longfred_v1b.rs`. Format wpisów jak w `config/board.rs` (dziś mapa MCP23017 v1 leży poza `variants/` — przy refaktorze przenieść ją do wariantu v1).
-- EStop z ekspandera (U5.P04) i z pinu MCU działają jako OR. Pierwsze źródło wyzwala `InputEvent::EStop`.
+- Mapa przycisków z §4 jako `LONGFRED_V1B_TCA9555` w `app::board::surfaces` (test `v1b_map_matches_the_netlist`). Format wpisów jak w `config/board.rs` (dziś mapa MCP23017 v1 leży poza `variants/` — przy refaktorze przenieść ją do wariantu v1).
+- EStop z ekspandera (U5.P00) i z pinu MCU działają jako OR. Pierwsze źródło wyzwala `InputEvent::EStop`.
 - **Dźwignia 3-pozycyjna:** `RawEvent::Switch(SwitchId::Direction, v)` z `v ∈ {0 = tył, 1 = przód, 2 = środek}`. `LongFredSurface` mapuje 2 na nowe `InputEvent::DirectionNeutral` (§8.4). Warianty z dźwignią 2-pozycyjną nigdy nie wysyłają 2.
 - Akord programowania jak w v1. Sprawdzić zgodność `LongFredSurface` (Shift1 + Stop) z `docs/provisioning.md` (Shift1 + Back, 8 s) i ujednolicić — v1b nie ma przycisku Stop.
 
@@ -349,7 +352,7 @@ Dalsze wymagania:
   2. nakładka „Bateria za słaba na Wi-Fi”;
   3. `DISTURBANCE`.
 
-  Ponowne włączenie dopiero przy ≥ 3500 mV albo przy podłączonym ładowaniu. Tryb LocoNet działa dalej.
+  Każde włączenie portu (pierwsze po starcie, po przeciążeniu, po restarcie dongla) dopiero przy ≥ 3500 mV albo przy podłączonym ładowaniu: rozruch przetwornicy obciąża ogniwo bardziej niż praca (`context/plans/v1b/010` §6.4). Tryb LocoNet działa dalej.
 - **Niska bateria:** ≤ 5 % bez ładowania → dzisiejsza ścieżka `request_device_sleep`, czyli EStop wszystkich i uśpienie, tu w DPD (§6.10).
 - **Ładowanie:** dziś `charging = VBUS pin`. Na v1b źródłem jest `CHARGER` (REG08 VBUS_STAT/CHRG_STAT), a zapasowo `USB0_VBUS`.
 

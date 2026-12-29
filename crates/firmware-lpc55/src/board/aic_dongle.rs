@@ -22,7 +22,7 @@ use longfred_aic8800::rx_path::{RxPath, Timers};
 use longfred_aic8800::sta;
 use longfred_aic8800::usb_enum::{self, Function};
 use longfred_app::storage::ab::NorFlash;
-use longfred_app::usb_port::BringUp;
+use longfred_app::usb_port::{BringUp, PortDemand};
 
 use super::dongle::{ADDRESS, LfabFiles, Mode, NET};
 use super::usb1_host::{EpType, Pipe, Usb1Host, UsbError};
@@ -217,7 +217,7 @@ impl AicRuntime {
         &mut self,
         host: &Usb1Host,
         up: Up,
-        wanted: &mut impl FnMut() -> (bool, bool),
+        wanted: &mut impl FnMut() -> PortDemand,
     ) {
         NET.set_mac(up.mac);
         SHARED.set_ready(Some((up.vif, up.mac))).await;
@@ -245,7 +245,7 @@ async fn serve(
     host: &Usb1Host,
     pipes: WlanPipes,
     rx: &mut RxPath<REORDER_POOL>,
-    wanted: &mut impl FnMut() -> (bool, bool),
+    wanted: &mut impl FnMut() -> PortDemand,
 ) {
     let WlanPipes {
         mut data_in,
@@ -259,10 +259,10 @@ async fn serve(
     let rearm: Signal<NoopRawMutex, ()> = Signal::new();
 
     let watch = async {
-        while host.connected() && wanted().0 {
+        while host.connected() && wanted().keep() {
             Timer::after(Duration::from_millis(200)).await;
         }
-        log::info!("dongle: runtime stops (detached or not wanted)");
+        log::info!("dongle: runtime stops (detached, not wanted or battery low)");
     };
     let messages = async {
         let Some(inp) = msg_in.as_mut() else {

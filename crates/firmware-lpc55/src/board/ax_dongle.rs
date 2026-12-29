@@ -17,7 +17,7 @@ use longfred_80211::stages::Stages;
 use longfred_80211::usb_enum::Function;
 use longfred_app::brief::Brief;
 use longfred_app::storage::ab::NorFlash;
-use longfred_app::usb_port::BringUp;
+use longfred_app::usb_port::{BringUp, PortDemand};
 use longfred_rtl8852b::channel::Chan;
 use longfred_rtl8852b::chip;
 use longfred_rtl8852b::efuse::PHY_SIZE;
@@ -147,13 +147,14 @@ pub struct AxUp {
     radio: chip::Radio,
 }
 
-/// Runtime until the dongle goes away or Wi-Fi is no longer wanted; the
+/// Runtime until the dongle goes away or Wi-Fi is no longer wanted
+/// (or the battery is too low); the
 /// firmware files (calibration tables of a join) from the `LFAB` container.
 pub async fn run_session<F: NorFlash>(
     host: &Usb1Host,
     s: AxUp,
     flash: &mut F,
-    wanted: &mut impl FnMut() -> (bool, bool),
+    wanted: &mut impl FnMut() -> PortDemand,
 ) {
     let AxUp {
         mut io,
@@ -164,10 +165,10 @@ pub async fn run_session<F: NorFlash>(
     let mut files = LfabFiles::open(&mut *flash, longfred_app::usbcfg::blob::BLOB_BASE).await;
     let mut rx_buf = RX_BUF.lock().await;
     let watch = async {
-        while host.connected() && wanted().0 {
+        while host.connected() && wanted().keep() {
             Timer::after(Duration::from_millis(200)).await;
         }
-        log::info!("ax: runtime stops (detached or not wanted)");
+        log::info!("ax: runtime stops (detached, not wanted or battery low)");
     };
     if let embassy_futures::select::Either::Second(e) = embassy_futures::select::select(
         watch,

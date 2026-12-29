@@ -1,6 +1,6 @@
 //! Control surface shared by the LongFred boards (v1a, v1b): joystick +
 //! function keys with two shift layers + encoder + direction lever, and the
-//! TCA9555 pin map of both (same schematic sheets, plan v1a D40).
+//! TCA9555 pin maps (v1a and v1b are wired differently).
 
 pub mod markwtech;
 
@@ -27,9 +27,10 @@ const fn button(chip: u8, bit: u8, id: ButtonId) -> PinMap {
     }
 }
 
-/// TCA9555 pin map of LongFred v1a / v1b (`b2-tca9555.md`); bit = `P0x` → x,
-/// `P1x` → 8 + x. Back maps to [`ButtonId::Stop`] (screens treat it as Cancel /
-/// Back).
+/// TCA9555 pin map of LongFred v1a (`b2-tca9555.md`), the base of
+/// [`LONGFRED_V1A_REV1_TCA9555`] and [`LONGFRED_V1A_REV2_TCA9555`]; bit =
+/// `P0x` → x, `P1x` → 8 + x. Back maps to [`ButtonId::Stop`] (screens treat it
+/// as Cancel / Back).
 pub static LONGFRED_TCA9555: [PinMap; 21] = [
     // U5 port 0
     button(0, 0, ButtonId::F7),
@@ -62,6 +63,50 @@ pub static LONGFRED_TCA9555: [PinMap; 21] = [
         chip: 1,
         bit: 14,
         function: PinFn::DirForward,
+    },
+];
+
+/// Number of the F9 key of LongFred v1b. It is no part of the shift layers
+/// ([`FN_KEYS`]): alone or with a Shift it is always F9.
+const KEY_F9: ButtonId = ButtonId::Extra(9);
+
+/// TCA9555 pin map of LongFred v1b, from the netlist of 2026-12-29 (plan v1b
+/// 010 §6.6). The keys sit on other bits than on v1a, there is an F9 key, and
+/// the two lever contacts are exchanged. J6 has the corrected footprint, so
+/// its common is on GND and each contact on its own bit.
+pub static LONGFRED_V1B_TCA9555: [PinMap; 22] = [
+    // U5 port 0
+    button(0, 0, ButtonId::EStop),
+    button(0, 1, ButtonId::F1),
+    button(0, 2, ButtonId::F4),
+    button(0, 3, ButtonId::F7),
+    button(0, 4, ButtonId::F6),
+    button(0, 5, ButtonId::F3),
+    button(0, 6, ButtonId::F0),
+    button(0, 7, KEY_F9),
+    // U5 port 1
+    button(0, 8, ButtonId::F8),
+    button(0, 9, ButtonId::F5),
+    button(0, 10, ButtonId::F2),
+    button(0, 11, ButtonId::Menu),
+    button(0, 12, ButtonId::Shift2),
+    button(0, 13, ButtonId::Shift1),
+    button(0, 14, ButtonId::Stop),
+    // U6 port 1: joystick (J6 pads 5, 1, 2, 3, 6) and lever
+    button(1, 8, ButtonId::JoyUp),
+    button(1, 9, ButtonId::JoyLeft),
+    button(1, 10, ButtonId::JoyDown),
+    button(1, 11, ButtonId::JoyRight),
+    button(1, 12, ButtonId::JoyMenu),
+    PinMap {
+        chip: 1,
+        bit: 13,
+        function: PinFn::DirForward,
+    },
+    PinMap {
+        chip: 1,
+        bit: 14,
+        function: PinFn::DirReverse,
     },
 ];
 
@@ -140,6 +185,8 @@ pub struct LongFredSurface {
     /// Logical number each held F key was pressed with (the release reports
     /// the same, whatever the shifts do meanwhile).
     fn_down: [Option<u8>; FN_KEYS as usize],
+    /// Extra keys held, bit = number (below 32).
+    extra_down: u32,
 }
 
 impl LongFredSurface {
@@ -153,6 +200,7 @@ impl LongFredSurface {
             stop: false,
             chord: ChordDetector::new(),
             fn_down: [None; FN_KEYS as usize],
+            extra_down: 0,
         }
     }
 
@@ -171,6 +219,22 @@ impl LongFredSurface {
             }
         } else if let Some(mapped) = down.take() {
             out(InputEvent::FnRelease(mapped));
+        }
+    }
+
+    /// Key outside of the shift layers: function `n`. As in [`Self::emit_fn`],
+    /// a key reported again while held is not a new press.
+    fn emit_extra(&mut self, n: u8, pressed: bool, out: &mut dyn FnMut(InputEvent)) {
+        let bit = 1u32.checked_shl(u32::from(n)).unwrap_or(0);
+        if bit != 0 && (self.extra_down & bit != 0) == pressed {
+            return;
+        }
+        if pressed {
+            self.extra_down |= bit;
+            out(InputEvent::FnPress(n));
+        } else {
+            self.extra_down &= !bit;
+            out(InputEvent::FnRelease(n));
         }
     }
 
@@ -212,14 +276,8 @@ impl LongFredSurface {
             ButtonId::F6 => self.emit_fn(6, pressed, out),
             ButtonId::F7 => self.emit_fn(7, pressed, out),
             ButtonId::F8 => self.emit_fn(8, pressed, out),
-            ButtonId::Extra(n) => {
-                // Transitional F9/F10 (and other extras) bypass shift layers.
-                if pressed {
-                    out(InputEvent::FnPress(n));
-                } else {
-                    out(InputEvent::FnRelease(n));
-                }
-            }
+            // F9 of v1b and other extras bypass the shift layers.
+            ButtonId::Extra(n) => self.emit_extra(n, pressed, out),
             ButtonId::EncoderButton if pressed => out(InputEvent::EncoderButton),
             ButtonId::KeypadDigit(d) if pressed && d <= 9 => {
                 out(InputEvent::Digit((b'0' + d) as char));
@@ -332,6 +390,75 @@ mod tests {
         assert!(
             map.iter().all(|m| m.chip == 0 || m.bit >= 8),
             "U6 port 0 unused"
+        );
+    }
+
+    /// Every bit against the netlist of the v1b schematic (2026-12-29).
+    #[test]
+    fn v1b_map_matches_the_netlist() {
+        use ButtonId as B;
+        let map = &LONGFRED_V1B_TCA9555;
+        assert_unique(map);
+        let at = |chip, bit| {
+            map.iter()
+                .find(|m| (m.chip, m.bit) == (chip, bit))
+                .map(|m| m.function)
+        };
+        // Net of each U5 pin P00..P17 (`/mcp-buttons/SW_…_IO`).
+        let u5 = [
+            Some(B::EStop),
+            Some(B::F1),
+            Some(B::F4),
+            Some(B::F7),
+            Some(B::F6),
+            Some(B::F3),
+            Some(B::F0),
+            Some(B::Extra(9)),
+            Some(B::F8),
+            Some(B::F5),
+            Some(B::F2),
+            Some(B::Menu),
+            Some(B::Shift2),
+            Some(B::Shift1),
+            Some(B::Stop),
+            None,
+        ];
+        for (bit, id) in (0u8..).zip(u5) {
+            assert_eq!(at(0, bit), id.map(PinFn::Button), "U5 bit {bit}");
+        }
+        // Joystick: U6 bit behind each J6 pad, contacts as the handset is held.
+        for (pad, bit) in [(5, 8), (1, 9), (2, 10), (3, 11), (6, 12)] {
+            let contact = J6_CONTACTS.iter().find(|c| c.0 == pad).map(|c| c.1);
+            assert_eq!(at(1, bit), contact.map(PinFn::Button), "J6 pad {pad}");
+        }
+        assert_eq!(at(1, 13), Some(PinFn::DirForward));
+        assert_eq!(at(1, 14), Some(PinFn::DirReverse));
+        assert!((0..8).all(|bit| at(1, bit).is_none()), "U6 port 0 unused");
+        assert_eq!(crate::input::tca9555::common_pin(map, 1), None);
+    }
+
+    #[test]
+    fn f9_ignores_the_shifts_and_repeats() {
+        let mut surface = LongFredSurface::new(&TEST_BOARD);
+        let mut events = std::vec::Vec::new();
+        for (id, pressed) in [
+            (ButtonId::Extra(9), true),
+            // Reported again after an I²C outage.
+            (ButtonId::Extra(9), true),
+            (ButtonId::Extra(9), false),
+            (ButtonId::Extra(9), false),
+            (ButtonId::Shift2, true),
+            (ButtonId::Extra(9), true),
+        ] {
+            surface.on_button(id, pressed, &mut |ev| events.push(ev));
+        }
+        assert_eq!(
+            events,
+            [
+                InputEvent::FnPress(9),
+                InputEvent::FnRelease(9),
+                InputEvent::FnPress(9),
+            ]
         );
     }
 

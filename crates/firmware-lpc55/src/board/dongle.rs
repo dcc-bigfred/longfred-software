@@ -21,7 +21,7 @@ use longfred_80211::outline::outlined;
 use longfred_80211::usb_enum::{self, Function};
 use longfred_aic8800::ids::{self, Family};
 use longfred_app::storage::ab::NorFlash;
-use longfred_app::usb_port::{BringUp, PortFsm, USB_PORT, V1bImage};
+use longfred_app::usb_port::{BringUp, PortDemand, PortFsm, USB_PORT, V1bImage};
 use longfred_app::usbcfg::blob::{BLOB_DATA, BLOB_SIZE, stored_len};
 use longfred_proto::aic_blob::{ENTRY_LEN, Entry, HEADER_LEN, Header};
 
@@ -447,24 +447,24 @@ async fn session<F: NorFlash>(
     }
 }
 
-/// Port policy + dongle task body. `wanted()` = Wi-Fi link active and the
-/// battery gate open; `mode` = station or Soft-AP (programming mode).
+/// Port policy + dongle task body. `wanted()` = Wi-Fi link active and what
+/// the battery allows; `mode` = station or Soft-AP (programming mode).
 pub async fn run<F: NorFlash>(
     mut host: Usb1Host,
     mut en: Output<'static>,
     mut flash: F,
     mode: Mode,
-    mut wanted: impl FnMut() -> (bool, bool),
+    mut wanted: impl FnMut() -> PortDemand,
 ) -> ! {
     let mut fsm = PortFsm::new();
     let tx = USB_PORT.sender();
     #[cfg(feature = "wifi-aic8800")]
     let mut aic = super::aic_dongle::AicRuntime::init();
     loop {
-        let (want, battery_ok) = wanted();
+        let demand = wanted();
         let t = now_ms();
-        fsm.set_wanted(want, t);
-        fsm.set_battery_ok(battery_ok, t);
+        fsm.set_wanted(demand.wifi, t);
+        fsm.set_battery(demand.battery, t);
         if host.over_current() {
             fsm.on_over_current(t);
         }

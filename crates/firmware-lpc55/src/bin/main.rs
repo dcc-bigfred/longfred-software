@@ -22,7 +22,7 @@ use embassy_nxp::{Async, bind_interrupts, peripherals};
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
 use embassy_sync::mutex::Mutex;
 use longfred_app::board::platform::{self, Platform};
-use longfred_app::board::surfaces::{LONGFRED_EXPANDERS, LONGFRED_TCA9555, LongFredSurface};
+use longfred_app::board::surfaces::{LONGFRED_EXPANDERS, LONGFRED_V1B_TCA9555, LongFredSurface};
 use longfred_app::net::provisioning;
 use longfred_app::storage::ab::{AbStore, SharedNor};
 use longfred_app::storage::spi_nor::{GD25Q64_ID, SpiNor};
@@ -79,7 +79,7 @@ async fn expander_task(i2c: SharedI2c, mut int: Input<'static>) {
     longfred_app::input::tca9555::run(
         i2c,
         LONGFRED_EXPANDERS,
-        &LONGFRED_TCA9555,
+        &LONGFRED_V1B_TCA9555,
         // `None` = no free PINT channel: falls back to 10 ms polling.
         async || {
             let _ = int.wait_for_low().await;
@@ -188,10 +188,10 @@ async fn dongle_task(
     };
     board::dongle::run(host, en, u2, mode, || {
         let wifi = programming || !longfred_app::link::current().is_loconet();
-        let battery = longfred_app::power::wifi_gate::WIFI_POWER_OK
+        let battery = longfred_app::power::wifi_gate::PORT_BATTERY
             .try_get()
-            .unwrap_or(true);
-        (wifi, battery)
+            .unwrap_or_default();
+        longfred_app::usb_port::PortDemand { wifi, battery }
     })
     .await;
 }
@@ -351,7 +351,7 @@ async fn main(spawner: Spawner) {
         dongle_task(host, usb_a_en, SharedNor::new(u2), programming),
         "dongle"
     );
-    // `/MCP_INTA` (PIO1_28): open-drain INT of both TCA9555, 100 k pull-up on board.
+    // `/MCP_INTA` (PIO1_28): open-drain INT of both TCA9555, R22 10 k pull-up on board.
     let mcp_int = Input::new(p.PIO1_28, Pull::Up);
     spawn_or_reset!(
         spawner,

@@ -146,7 +146,7 @@ Legenda: `[x]` zrobione, `[~]` w toku, `[ ]` do zrobienia. Odwołania `§n` i `D
   - [x] v1b: ADC0 16 bit z uśrednianiem ×16 — VBAT (`PIO0_31`) co 10 s, CC1/CC2 (`PIO0_15`/`PIO1_8`) co 1 s → `cc_advert` → `iindpm_for` → limit wejścia ładowarki; współczynnik baterii platformy = 3300/65535 × 3,7625.
   - [ ] **Bity rejestrów SGM41511 [DO WERYFIKACJI]** z pełną kartą (mapa jak BQ25601).
   - [ ] Przerwanie `/CHG_INT` (PIO0_24) — dziś wystarcza odpytywanie statusu co 1 s.
-  - [x] Próg Wi-Fi (`app::power::wifi_gate`): mediana 3 próbek < 3350 mV → `WIFI_POWER_OK = false`, z powrotem od 3500 mV albo przy ładowaniu; v1b mierzy VBAT co 1 s w trybie Wi-Fi, a przy niskiej próbce dobiera 2 próbki co 300 ms. 4 testy.
+  - [x] Próg Wi-Fi (`app::power::wifi_gate`, od 2026-12-29 trzy stany w `PORT_BATTERY`): port włącza się tylko od 3500 mV (mediana 3 próbek) albo przy ładowaniu, także po restarcie i po przeciążeniu; działający port wyłącza się poniżej 3350 mV, również w trakcie sesji dongla; przed pierwszym pomiarem zostaje wyłączony. v1b mierzy VBAT co 1 s w trybie Wi-Fi, a przy niskiej próbce dobiera 2 próbki co 300 ms. 4 testy.
   - [ ] Nakładka NTC i komunikat „Bateria za słaba na Wi-Fi” w UI.
   - [ ] Kalibracja ADC (embassy-nxp jej nie robi) i pomiar współczynnika na płytce.
 - [~] B4 (kod gotowy, bez sprzętu):

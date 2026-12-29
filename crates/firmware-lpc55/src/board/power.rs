@@ -12,7 +12,7 @@ use embassy_time::{Duration, Timer};
 use longfred_app::power::charger::on_cc_sample;
 use longfred_app::power::source::{ChargerLipo, PowerSource};
 use longfred_app::power::state::report_sample;
-use longfred_app::power::wifi_gate::{WIFI_POWER_OK, WifiBatteryGate};
+use longfred_app::power::wifi_gate::{PORT_BATTERY, WifiBatteryGate};
 
 /// ADC full scale in mV (VREFP).
 const VREF_MV: f32 = 3300.0;
@@ -81,7 +81,7 @@ pub async fn run(
 ) -> ! {
     let factor = battery_factor(divider);
     let mut gate = WifiBatteryGate::new();
-    let gate_tx = WIFI_POWER_OK.sender();
+    let gate_tx = PORT_BATTERY.sender();
     let mut tick: u32 = 0;
     loop {
         let cc1 = to_mv(adc.read(&mut pins.cc1).await);
@@ -100,20 +100,17 @@ pub async fn run(
             let mv = cell_mv(raw, factor);
             if on_wifi {
                 let confirm = gate.wants_confirmation(mv);
-                let mut ok = gate.on_sample(mv, charging);
+                let mut state = gate.on_sample(mv, charging);
                 if confirm {
                     for _ in 0..2 {
                         Timer::after(CONFIRM_GAP).await;
                         let mv = cell_mv(adc.read(&mut pins.vbat).await, factor);
-                        ok = gate.on_sample(mv, charging);
+                        state = gate.on_sample(mv, charging);
                     }
                 }
-                if gate_tx.try_get() != Some(ok) {
-                    log::warn!(
-                        "power: Wi-Fi battery gate {} ({mv} mV)",
-                        if ok { "open" } else { "closed" }
-                    );
-                    gate_tx.send(ok);
+                if gate_tx.try_get() != Some(state) {
+                    log::warn!("power: Wi-Fi battery gate {state:?} ({mv} mV)");
+                    gate_tx.send(state);
                 }
             }
         }

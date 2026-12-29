@@ -10,6 +10,8 @@
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::watch::Watch;
 
+use crate::power::wifi_gate::PortBattery;
+
 /// `VBUS_valid` must follow `USB_A_EN` within this time (boost start-up).
 pub const VBUS_TIMEOUT_MS: u64 = 100;
 /// No device after this long → "insert the Wi-Fi module" (port stays on).
@@ -119,12 +121,29 @@ enum State {
     Disabled,
 }
 
+/// What the port policy is fed with on every pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortDemand {
+    /// Wi-Fi link active and not going to sleep.
+    pub wifi: bool,
+    /// What the cell allows.
+    pub battery: PortBattery,
+}
+
+impl PortDemand {
+    /// A running dongle session may go on.
+    #[must_use]
+    pub const fn keep(self) -> bool {
+        self.wifi && self.battery.may_run()
+    }
+}
+
 /// Port policy state machine.
 #[derive(Clone, Debug)]
 pub struct PortFsm {
     state: State,
     wanted: bool,
-    battery_ok: bool,
+    battery: PortBattery,
     attempts: u8,
     boost_failed: bool,
 }
@@ -141,7 +160,7 @@ impl PortFsm {
         Self {
             state: State::Off,
             wanted: false,
-            battery_ok: true,
+            battery: PortBattery::Unknown,
             attempts: 0,
             boost_failed: false,
         }
@@ -159,7 +178,10 @@ impl PortFsm {
     #[must_use]
     pub fn view(&self, now_ms: u64) -> UsbPortState {
         match self.state {
-            State::Off if self.wanted && !self.battery_ok => UsbPortState::LowBattery,
+            State::Off if self.wanted => match self.battery {
+                PortBattery::Low | PortBattery::Hold => UsbPortState::LowBattery,
+                PortBattery::Unknown | PortBattery::Good => UsbPortState::Starting,
+            },
             State::Off => UsbPortState::Off,
             State::PowerOn { .. } => UsbPortState::Starting,
             State::WaitAttach { since } if now_ms.saturating_sub(since) >= ATTACH_HINT_MS => {
@@ -178,23 +200,33 @@ impl PortFsm {
         }
     }
 
-    fn target(&self) -> bool {
-        self.wanted && self.battery_ok
+    /// The port may be switched on.
+    fn start(&self) -> bool {
+        self.wanted && self.battery.may_start()
+    }
+
+    /// The port may stay on.
+    fn keep(&self) -> bool {
+        PortDemand {
+            wifi: self.wanted,
+            battery: self.battery,
+        }
+        .keep()
     }
 
     fn reevaluate(&mut self, now_ms: u64) {
-        let target = self.target();
+        let keep = self.keep();
         match self.state {
-            State::Off if target => self.state = State::PowerOn { since: now_ms },
+            State::Off if self.start() => self.state = State::PowerOn { since: now_ms },
             State::Disabled => {}
             State::Off => {}
             // Rejected / NoFirmware wait for the demand to drop (user swaps
             // the dongle, uploads the blob, switches link) before retrying.
-            State::Rejected | State::OtherImage(_) | State::NoFirmware if !target => {
+            State::Rejected | State::OtherImage(_) | State::NoFirmware if !keep => {
                 self.state = State::Off;
             }
             State::Rejected | State::OtherImage(_) | State::NoFirmware => {}
-            _ if !target => self.state = State::Off,
+            _ if !keep => self.state = State::Off,
             _ => {}
         }
     }
@@ -208,9 +240,10 @@ impl PortFsm {
         self.reevaluate(now_ms);
     }
 
-    /// Battery gate ([`crate::power::wifi_gate`]).
-    pub fn set_battery_ok(&mut self, ok: bool, now_ms: u64) {
-        self.battery_ok = ok;
+    /// Battery gate ([`crate::power::wifi_gate`]): switching on needs more
+    /// than staying on, also after an over-current or a restart.
+    pub fn set_battery(&mut self, battery: PortBattery, now_ms: u64) {
+        self.battery = battery;
         self.reevaluate(now_ms);
     }
 
@@ -288,7 +321,7 @@ impl PortFsm {
                 self.fail(now_ms, false);
             }
             State::Cooldown { until, .. } if now_ms >= until => {
-                self.state = if self.target() {
+                self.state = if self.start() {
                     State::PowerOn { since: now_ms }
                 } else {
                     State::Off
@@ -303,6 +336,13 @@ impl PortFsm {
 mod tests {
     use super::*;
 
+    /// Port on a charged cell.
+    fn port() -> PortFsm {
+        let mut f = PortFsm::new();
+        f.set_battery(PortBattery::Good, 0);
+        f
+    }
+
     fn ready(f: &mut PortFsm, t: u64) {
         f.set_wanted(true, t);
         assert!(f.power());
@@ -314,7 +354,7 @@ mod tests {
 
     #[test]
     fn normal_bring_up_and_unplug_hint() {
-        let mut f = PortFsm::new();
+        let mut f = port();
         assert!(!f.power());
         f.set_wanted(true, 0);
         f.on_vbus(true, 20);
@@ -330,7 +370,7 @@ mod tests {
 
     #[test]
     fn over_current_cools_down_then_disables() {
-        let mut f = PortFsm::new();
+        let mut f = port();
         ready(&mut f, 0);
         let mut t = 10_000;
         for i in 1..=MAX_ATTEMPTS {
@@ -353,7 +393,7 @@ mod tests {
 
     #[test]
     fn boost_failure_restarts_quickly() {
-        let mut f = PortFsm::new();
+        let mut f = port();
         f.set_wanted(true, 0);
         f.on_tick(VBUS_TIMEOUT_MS);
         assert!(!f.power());
@@ -364,7 +404,7 @@ mod tests {
 
     #[test]
     fn successful_bring_up_resets_attempts() {
-        let mut f = PortFsm::new();
+        let mut f = port();
         f.set_wanted(true, 0);
         f.on_vbus(true, 10);
         f.on_attach(true, 20);
@@ -382,12 +422,17 @@ mod tests {
 
     #[test]
     fn low_battery_and_loconet_switch_off() {
-        let mut f = PortFsm::new();
+        let mut f = port();
         ready(&mut f, 0);
-        f.set_battery_ok(false, 5_000);
+        f.set_battery(PortBattery::Hold, 4_000);
+        assert!(f.power(), "a running port stays on");
+        f.set_battery(PortBattery::Low, 5_000);
         assert!(!f.power());
         assert_eq!(f.view(5_000), UsbPortState::LowBattery);
-        f.set_battery_ok(true, 6_000);
+        f.set_battery(PortBattery::Hold, 5_500);
+        assert!(!f.power(), "not enough to start");
+        assert_eq!(f.view(5_500), UsbPortState::LowBattery);
+        f.set_battery(PortBattery::Good, 6_000);
         assert!(f.power());
         f.set_wanted(false, 7_000);
         assert_eq!(f.view(7_000), UsbPortState::Off);
@@ -396,7 +441,7 @@ mod tests {
 
     #[test]
     fn rejected_and_missing_firmware_wait_for_demand_change() {
-        let mut f = PortFsm::new();
+        let mut f = port();
         f.set_wanted(true, 0);
         f.on_vbus(true, 10);
         f.on_attach(true, 20);
@@ -425,11 +470,37 @@ mod tests {
 
     #[test]
     fn stuck_bring_up_times_out() {
-        let mut f = PortFsm::new();
+        let mut f = port();
         f.set_wanted(true, 0);
         f.on_vbus(true, 10);
         f.on_attach(true, 20);
         f.on_tick(20 + BRING_UP_TIMEOUT_MS);
         assert!(!f.power());
+    }
+
+    #[test]
+    fn waits_for_the_first_battery_measurement() {
+        let mut f = PortFsm::new();
+        f.set_wanted(true, 0);
+        assert!(!f.power());
+        assert_eq!(f.view(0), UsbPortState::Starting);
+        f.set_battery(PortBattery::Hold, 600);
+        assert!(!f.power());
+        assert_eq!(f.view(600), UsbPortState::LowBattery);
+        f.set_battery(PortBattery::Good, 1_600);
+        assert!(f.power());
+    }
+
+    #[test]
+    fn no_restart_on_a_weak_cell() {
+        let mut f = port();
+        ready(&mut f, 0);
+        f.set_battery(PortBattery::Hold, 9_000);
+        f.on_over_current(10_000);
+        f.on_tick(10_000 + FAULT_OFF_MS);
+        assert!(!f.power());
+        assert_eq!(f.view(10_000 + FAULT_OFF_MS), UsbPortState::LowBattery);
+        f.set_battery(PortBattery::Good, 20_000);
+        assert!(f.power());
     }
 }

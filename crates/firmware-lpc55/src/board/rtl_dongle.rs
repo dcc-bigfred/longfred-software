@@ -14,7 +14,7 @@ use longfred_80211::stages::Stages;
 use longfred_80211::usb_enum::Function;
 use longfred_app::brief::Brief;
 use longfred_app::storage::ab::NorFlash;
-use longfred_app::usb_port::BringUp;
+use longfred_app::usb_port::{BringUp, PortDemand};
 use longfred_rtl8821a::hci::{self, RegIo};
 use longfred_rtl8821a::phy::{self, Bw, PhyEfuse};
 use longfred_rtl8821a::phy_table::PhyCond;
@@ -104,8 +104,9 @@ pub struct RtlUp {
     up: Up,
 }
 
-/// Runtime until the dongle goes away or Wi-Fi is no longer wanted.
-pub async fn run_session(host: &Usb1Host, s: RtlUp, wanted: &mut impl FnMut() -> (bool, bool)) {
+/// Runtime until the dongle goes away or Wi-Fi is no longer wanted (or the
+/// battery is too low).
+pub async fn run_session(host: &Usb1Host, s: RtlUp, wanted: &mut impl FnMut() -> PortDemand) {
     let RtlUp {
         mut io,
         mut rx,
@@ -113,10 +114,10 @@ pub async fn run_session(host: &Usb1Host, s: RtlUp, wanted: &mut impl FnMut() ->
         up,
     } = s;
     let watch = async {
-        while host.connected() && wanted().0 {
+        while host.connected() && wanted().keep() {
             Timer::after(Duration::from_millis(200)).await;
         }
-        log::info!("rtl: runtime stops (detached or not wanted)");
+        log::info!("rtl: runtime stops (detached, not wanted or battery low)");
     };
     if let embassy_futures::select::Either::Second(e) = embassy_futures::select::select(
         watch,

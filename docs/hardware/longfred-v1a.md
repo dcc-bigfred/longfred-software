@@ -34,7 +34,7 @@ ESP32-C6 QFN-40 handheld throttle. Schematic and PCB:
 | UART0 TX / RX (TP1 / TP2) | 16 / 17 |
 | Display MOSI / SCK / CS / DC / RST / BUSY | 18 / 19 / 20 / 21 / 22 / 23 |
 
-TCA9555 map (`longfred_app::board::surfaces::LONGFRED_TCA9555`, same as v1b):
+TCA9555 map (`longfred_app::board::surfaces::LONGFRED_TCA9555`; v1b is wired differently, see `LONGFRED_V1B_TCA9555`):
 
 | Chip | Port 0 | Port 1 |
 |---|---|---|
