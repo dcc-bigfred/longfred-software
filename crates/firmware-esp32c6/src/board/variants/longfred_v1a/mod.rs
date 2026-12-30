@@ -109,9 +109,11 @@ pub type Cc2AdcPin = GPIO5<'static>;
 /// second, so the line is not used yet.
 pub const CHARGER_INT: Gpio = 10;
 
-/// ADC counts → millivolts. Same divider and ADC calibration as the TinyC6
-/// boards (empirical, not 3.76); calibrate at bring-up (`BATTERY_FACTOR`).
-pub const BATTERY_CONVERSION_FACTOR: f32 = 1.7;
+/// ADC counts → millivolts. Measured on a rev1 board (2026-12-13): raw 1050
+/// at 4.03 V on J2 while charging (divider ratio alone: 3.76). The TinyC6
+/// value 1.7 read ~1.8 V, i.e. 0 % and sleep as soon as USB was unplugged.
+/// Override per board with `BATTERY_FACTOR`.
+pub const BATTERY_CONVERSION_FACTOR: f32 = 3.838;
 
 /// `wifi-tx-limit`: 16 dBm (unit 0.25 dBm). With the 3.3 dBi N2420 antenna the
 /// EIRP stays under 20 dBm (ETSI EN 300 328). [DO WERYFIKACJI z badaniem RED.]
