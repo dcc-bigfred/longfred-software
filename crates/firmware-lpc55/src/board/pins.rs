@@ -17,3 +17,5 @@ pub const USB_A_EN: &str = "PIO1_29";
 pub const ESTOP: &str = "PIO1_4";
 /// Encoder push (WAKEUP pin after the D19 schematic change): `PIO0_28`.
 pub const ENC_SW: &str = "PIO0_28";
+/// Supply of the encoder pull-ups R85 and R86, active high: `PIO0_1` (pin 7).
+pub const ENC_PU: &str = "PIO0_1";

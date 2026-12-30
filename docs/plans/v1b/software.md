@@ -169,7 +169,8 @@ Na podstawie 002 §3.5, 006 §3.3 i schematu z 2026-11-25, **ze zmianą D19** (E
 |---|---|---|---|---|
 | `/SW_ESTOP` → `/ESTOP_MCU` | PIO1_4 | 1 | GPIO, PINT | aktywne niskim, R42 10 k do +3V3; EStop po ≥ 10 ms stabilnego stanu (002 §5.6) |
 | `/ENC_SW_MCU` | **PIO0_28** | **66** | GPIO, PINT, **WAKEUP** | **zmiana z PIO0_1 / pin 7** (§17). Przed DPD funkcja 0 (GPIO) i zewnętrzny pull-up |
-| `/ENC_B_MCU` | PIO0_17 | 8 | GPIO + PINT (SCT0_GPI7 f3) | wewnętrzny pull-up IOCON (brak zewnętrznego) |
+| `/ENC_PU` | PIO0_1 | 7 | GPIO, wyjście | zasila pull-upy styków A i B (R85, R86 2,2 kΩ). Wysoki podczas pracy, w DPD stan Z (D-022) |
+| `/ENC_B_MCU` | PIO0_17 | 8 | GPIO + PINT (SCT0_GPI7 f3) | R86 2,2 kΩ do `/ENC_PU` i wewnętrzny pull-up IOCON |
 | `/ENC_A_MCU` | PIO1_7 | 9 | GPIO + PINT (SCT0_GPI4 f4) | j.w. |
 | SWDIO / SWCLK / SWO | PIO0_12 / PIO0_11 / PIO0_10 | 12 / 13 / 21 | SWD, SWO f6 | TC2030; RTT przez probe-rs |
 | `/CC1_ADC` | PIO0_15 | 22 | ADC0_2 | detekcja prądu USB-C (§6.7) |
@@ -201,7 +202,7 @@ Na podstawie 002 §3.5, 006 §3.3 i schematu z 2026-11-25, **ze zmianą D19** (E
 | `/U0RXD` / `/U0TXD` | PIO0_29 / PIO0_30 | 92 / 94 | FC0 USART f1 | konsola serwisowa 115200 (opcjonalnie log) |
 | USB0 D+ / D− | USB0 | 97 / 98 | USB0 FS device | CDC-ACM (§9.2), ROM ISP |
 
-**PINT (8 kanałów):** EStop, ENC_SW, ENC_A, ENC_B, CHG_INT, MCP_INTA — razem 6. Dwa wolne. Detekcja kabla LocoNet nie potrzebuje PINT, bo idzie odczytem poziomu (§6.11). `USB_A_OC` ma wejście sprzętowe. Pin 7 (PIO0_1) zwalnia się po zmianie D19.
+**PINT (8 kanałów):** EStop, ENC_SW, ENC_A, ENC_B, CHG_INT, MCP_INTA — razem 6. Dwa wolne. Detekcja kabla LocoNet nie potrzebuje PINT, bo idzie odczytem poziomu (§6.11). `USB_A_OC` ma wejście sprzętowe. Pin 7 (PIO0_1) zwolnił się po zmianie D19; od 2026-12-30 zasila pull-upy enkodera (`/ENC_PU`, D-022).
 
 **Ekspandery TCA9555** (netlista schematu v1b z 2026-12-29; inna niż w v1a). W kodzie: `app::board::surfaces::LONGFRED_V1B_TCA9555`.
 
@@ -426,7 +427,7 @@ Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wy
   7. IOCON PIO0_28 na funkcję 0, wybudzenie zboczem opadającym;
   8. wejście w DPD (procedura z UM11126 albo `libpower`, O5).
 - **Wybudzenie** przyciskiem enkodera to **reset**, jak deep sleep ESP. Pilot startuje od zera; tryb wybiera kabel (D7). Loki są odtwarzane z NVS dzisiejszym `restore_locos`.
-- **Pobór** [ANALIZA]: MCU ~0,6 µA. Reszta płytki zostaje na +3V3: TCA9555 2 × ~1 µA, dzielnik VBAT ~6,8 µA, Vref LocoNet ~28 µA + U11 5 µA (006 §2), ładowarka ~20 µA, LDO. Razem rzędu 60–80 µA. Do zmierzenia na J12.
+- **Pobór** [ANALIZA]: MCU ~0,6 µA. Reszta płytki zostaje na +3V3: TCA9555 2 × ~1 µA, dzielnik VBAT ~6,8 µA, Vref LocoNet ~28 µA + U11 5 µA (006 §2), ładowarka ~20 µA, LDO. Razem rzędu 60–80 µA. Do zmierzenia na J12. Pull-upy enkodera R85 i R86 nie wchodzą do sumy, bo `/ENC_PU` jest w DPD w stanie Z (D-022). **W każdym innym trybie uśpienia firmware musi ustawić PIO0_1 nisko**, inaczej na co drugim zatrzasku płynie 3 mA.
 
 ### 6.11 LocoNet — warstwa magistrali (D9, 006 §9)
 
@@ -1039,7 +1040,7 @@ Po etapie R obraz i zachowanie v1 i markwtech jak przed refaktorem: ten sam wygl
 ## 17. Wymagania wobec sprzętu (do przeniesienia do 002/006)
 
 1. **ENC_SW → PIO0_28 (pin 66, WAKEUP)** zamiast PIO0_1 (pin 7), D19. Linia przechodzi przez lewy bok obudowy (002 §3.5, akapit „Koszt”).
-2. **Zewnętrzny pull-up 100 kΩ do +3V3 na ENC_SW przy U1.** Karta LPC55S6x Rev 2.5 (opis pinów WAKEUP przy tab. 3; to samo w AN13033): pin WAKEUP musi być „pulled HIGH externally” przed DPD, a w DPD piny są w stanie Z (§7.23.4). Filtr R35 1 kΩ / C20 10 nF zostaje. Akapit „Koszt” w 002 §3.5 do usunięcia, PINT bez zmian, pin 7 wolny.
+2. **Zewnętrzny pull-up 100 kΩ do +3V3 na ENC_SW przy U1.** Karta LPC55S6x Rev 2.5 (opis pinów WAKEUP przy tab. 3; to samo w AN13033): pin WAKEUP musi być „pulled HIGH externally” przed DPD, a w DPD piny są w stanie Z (§7.23.4). Filtr R35 1 kΩ / C20 10 nF zostaje. Akapit „Koszt” w 002 §3.5 do usunięcia, PINT bez zmian, pin 7 wolny (od 2026-12-30 zajęty przez `/ENC_PU`, D-022).
 3. Rewizja krzemu 1B (errata GPIO.1: szpilka 200 µs na PIO0_28 przy starcie w 0A).
 4. `/EPD_BUSY` bez rezystora — firmware włącza wewnętrzny pull-down. Opisy J5 (`Description`/`Wiring`) w `oled.kicad_sch` są nieaktualne.
 5. `.kicad_pcb` nie ma jeszcze sieci LocoNet (piny 74/76/77) — zsynchronizować przed bramką 006 §7.

@@ -382,9 +382,15 @@ async fn main(spawner: Spawner) {
         "display"
     );
     spawn_or_reset!(spawner, bridge_task(), "bridge");
+    // `ENC_PU` (PIO0_1) feeds the 2.2 k pull-ups of the encoder contacts.
+    let enc_pu = Output::new(p.PIO0_1, Level::High);
     let enc_a = Input::new(p.PIO1_7, Pull::Up);
     let enc_b = Input::new(p.PIO0_17, Pull::Up);
-    spawn_or_reset!(spawner, controls::encoder_task(enc_a, enc_b), "encoder");
+    spawn_or_reset!(
+        spawner,
+        controls::encoder_task(enc_pu, enc_a, enc_b),
+        "encoder"
+    );
     let enc_sw = Input::new(p.PIO0_28, Pull::Up);
     spawn_or_reset!(spawner, controls::encoder_button_task(enc_sw), "encoder-sw");
     let estop = Input::new(p.PIO1_4, Pull::Up);

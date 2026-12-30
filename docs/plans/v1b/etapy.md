@@ -119,6 +119,7 @@ Legenda: `[x]` zrobione, `[~]` w toku, `[ ]` do zrobienia. Odwołania `§n` i `D
 - [x] Makefile: `build-v1b`, `build-v1b-release`, `flash-v1b` (probe-rs), `size-v1b`, `clippy-v1b`; `lint` sprawdza też format v1b. `scripts/check-lpc55-size.sh`. CI: zadanie `v1b` (fmt, clippy `-D warnings`, budżet, artefakt ELF). Strażnik cech wariantów obejmuje `crates/firmware-lpc55`.
 - [x] **Rozmiar (release, domena + UI + proto + LocoNet): 205,6 KiB flash (36 % budżetu 560 KiB), 63,1 KiB RAM statycznego (28 % z 224 KiB).**
 - [ ] **Zegary:** `embassy-nxp` nie konfiguruje zegara rdzenia — po resecie FRO 12 MHz. Do zrobienia na płytce: FRO_HF 96 MHz + napięcie DC-DC dla tej częstotliwości (O5), kondensatory kwarcu 16 MHz dla PLL PHY USB1, WWDT, BOD, odczyt rewizji krzemu.
+- [ ] **Tryb samego ładowania przy wpiętym USB-C** (wariant A, D-021): tylko ekran ładowania (animacja baterii, procent) i aktualizacja firmware; bez sterowania, LocoNet stoi, port USB-A i boost wyłączone. Opis: `context/plans/v1b/014-review-5.md` §7.1.
 - [ ] Na sprzęcie: start, log RTT przez TC2030, ROM ISP przez USB0.
 
 ### Tor B — płytka
