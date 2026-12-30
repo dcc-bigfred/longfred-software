@@ -263,11 +263,38 @@ pub async fn verify<I: I2c>(i2c: &mut I, c: &[Field; 13]) -> Result<(), ChargerE
 /// # Errors
 /// I²C failure.
 pub async fn status<I: I2c>(i2c: &mut I) -> Result<ChargerStatus, ChargerError<I::Error>> {
-    let mut v = [0u8; 2];
+    status_raw(i2c).await.map(|(s, _)| s)
+}
+
+/// [`status`] plus the raw REG08, REG09 and REG0A bytes (for the log).
+///
+/// # Errors
+/// I²C failure.
+pub async fn status_raw<I: I2c>(
+    i2c: &mut I,
+) -> Result<(ChargerStatus, [u8; 3]), ChargerError<I::Error>> {
+    let mut v = [0u8; 3];
     i2c.write_read(ADDR, &[0x08], &mut v)
         .await
         .map_err(ChargerError::I2c)?;
-    Ok(ChargerStatus::decode(v[0], v[1]))
+    Ok((ChargerStatus::decode(v[0], v[1]), v))
+}
+
+/// Log the status registers when they change: charge state, thermal
+/// regulation (REG08 bit 1), faults and NTC zone (REG09), VINDPM / IINDPM
+/// limiting (REG0A bits 6 / 5). Lets a slow charge be told apart on the bench.
+fn log_status(raw: [u8; 3]) {
+    let [r08, r09, r0a] = raw;
+    log::info!(
+        "charger: REG08={r08:#04x} REG09={r09:#04x} REG0A={r0a:#04x} chrg={} pg={} therm={} ntc={} chrg_fault={} vindpm={} iindpm={}",
+        (r08 >> 3) & 0x03,
+        (r08 >> 2) & 1,
+        (r08 >> 1) & 1,
+        r09 & 0x07,
+        (r09 >> 4) & 0x03,
+        (r0a >> 6) & 1,
+        (r0a >> 5) & 1,
+    );
 }
 
 #[cfg(test)]
@@ -448,6 +475,7 @@ pub fn usb_present() -> bool {
 /// re-applies the contract.
 pub async fn run<I: I2c>(mut i2c: I, pack_mah: u16, charge_c: f32) -> ! {
     let mut applied: Option<u16> = None;
+    let mut last_raw: Option<[u8; 3]> = None;
     let mut ticks: u32 = 0;
     loop {
         let limit = INPUT_LIMIT_MA
@@ -469,8 +497,12 @@ pub async fn run<I: I2c>(mut i2c: I, pack_mah: u16, charge_c: f32) -> ! {
                 }
             }
         }
-        match status(&mut i2c).await {
-            Ok(s) => {
+        match status_raw(&mut i2c).await {
+            Ok((s, raw)) => {
+                if last_raw != Some(raw) {
+                    log_status(raw);
+                    last_raw = Some(raw);
+                }
                 if s.watchdog_fault {
                     log::warn!("charger: watchdog fault, re-applying contract");
                     applied = None;
