@@ -796,3 +796,19 @@ RAM statyczny się nie zmienił (189,8 / 188,7 / 198,7 KiB), nakładka zmalała 
 - Strona trybu programowania z `Content-Encoding: gzip` działa w przeglądarkach telefonów, także w oknie „captive portal” iOS i Androida.
 - AX: `ht_caps` po starcie dongla bierze `rx_nss` z chipa (przed startem 0 jest czytane jako 1).
 
+## 11. LocoNet — 2027-01-01 [POMIAR]
+
+Obrazy `origin/main` i gałęzi zbudowane w tym samym katalogu, Rust 1.101.
+
+| | AIC | RTL | AX |
+|---|---|---|---|
+| RAM statyczny przed, B | 176 828 | 176 268 | 186 492 |
+| RAM statyczny po, B | 176 188 | 175 628 | 185 860 |
+| Zmiana RAM | **−640** | **−640** | **−632** |
+| Zmiana flasha, B | −88 | −92 | −64 |
+
+- **Adapter LocoNet poza sesją IP:** `net::session::task::POOL` 3280 → 2632 B. Enum `Adapter` miał 672 B przez wariant, którego sesja IP nigdy nie tworzy.
+- **Odbiór na przerwaniu FC7:** +12 B na `RX_WAKER`, bez bufora w RAM. Znika odpytywanie UART-u co 100 µs, także w trybie Wi-Fi bez kabla.
+- **Nie robione:** LocoNet jako moduł ładowany z U2. Kod (ok. 10,5 KiB) działa z flasha i nie zajmuje RAM, a jego zmienne to ok. 2 KiB. Moduł uzależniłby LocoNet od U2.
+
+Do weryfikacji na płytce: obciążenie procesora przed i po (odpytywanie: szacunek 8–70 % przy 12 MHz), odbiór przy dużym ruchu na magistrali, przejęcie loka i F9+ z prawdziwą centralą.

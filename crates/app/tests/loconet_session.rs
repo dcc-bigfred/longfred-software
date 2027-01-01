@@ -101,6 +101,8 @@ struct Bus {
     sending: Vec<u8>,
     station: Station,
     breaks: u32,
+    reads: u32,
+    level_samples: u32,
     waker: Option<Waker>,
 }
 
@@ -126,6 +128,8 @@ impl SimUart {
             sending: Vec::new(),
             station: Station::new(),
             breaks: 0,
+            reads: 0,
+            level_samples: 0,
             waker: None,
         })))
     }
@@ -133,6 +137,7 @@ impl SimUart {
 
 impl LnUart for SimUart {
     async fn read_byte(&mut self) -> u8 {
+        self.0.borrow_mut().reads += 1;
         loop {
             let next = self.0.borrow().rx.front().copied();
             match next {
@@ -155,6 +160,10 @@ impl LnUart for SimUart {
                 }
             }
         }
+    }
+
+    fn clear_rx(&mut self) {
+        self.0.borrow_mut().rx.clear();
     }
 
     async fn write_byte(&mut self, byte: u8) {
@@ -180,7 +189,9 @@ impl LnUart for SimUart {
     }
 
     fn line_high(&mut self) -> bool {
-        self.0.borrow().plugged
+        let mut bus = self.0.borrow_mut();
+        bus.level_samples += 1;
+        bus.plugged
     }
 }
 
@@ -300,5 +311,45 @@ fn a_replugged_cable_keeps_slot_speed_direction_and_functions() {
             .count(|m| matches!(m, LnMsg::LocoAdr { .. }));
         assert_eq!(asked, 1, "the slot was asked for once");
         assert_eq!(bus.borrow().breaks, 0);
+    });
+}
+
+#[test]
+fn without_a_cable_the_session_only_looks_at_the_line_level() {
+    let _turn = take_turn(LinkMode::Wifi);
+    let uart = SimUart::new(false);
+    play(&uart, async {
+        Timer::after_millis(500).await;
+    });
+    let bus = uart.0.borrow();
+    assert_eq!(bus.reads, 0, "the receiver is not read");
+    assert!(
+        bus.level_samples <= 55,
+        "{} samples in 500 ms",
+        bus.level_samples
+    );
+}
+
+#[test]
+fn bytes_from_before_the_cable_was_plugged_are_dropped() {
+    let _turn = take_turn(LinkMode::LocoNet);
+    let uart = SimUart::new(false);
+    for byte in LnMsg::Idle.encode() {
+        uart.0.borrow_mut().put(byte);
+    }
+    play(&uart, async {
+        Timer::after_millis(20).await;
+        uart.0.borrow_mut().plugged = true;
+        wait_until("session up", || {
+            CONN.try_get() == Some(ConnState::Connected)
+        })
+        .await;
+        Timer::after_millis(20).await;
+        assert_eq!(events(), [], "a stale stop is not a stop");
+        for byte in LnMsg::Idle.encode() {
+            uart.0.borrow_mut().put(byte);
+        }
+        Timer::after_millis(20).await;
+        assert_ne!(events(), [], "a new one is");
     });
 }

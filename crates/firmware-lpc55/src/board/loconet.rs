@@ -2,24 +2,42 @@
 //! inverted for the open-collector Q8), RX on `FC7` (`PIO0_20`), line level read
 //! through the GPIO PIN register for cable detection.
 //!
-//! RX is polled from the FIFO every 100 µs: a byte stays in the hardware FIFO
-//! until it is returned, so [`LnUart::read_byte`] is cancel-safe (the async DMA
-//! read of `embassy-nxp` is not). 16 666 baud = 600 µs per byte.
+//! The `FC7` interrupt wakes the session when the RX FIFO gets a byte. The byte
+//! stays in the hardware FIFO until it is returned, so [`LnUart::read_byte`] is
+//! cancel-safe (the async DMA read of `embassy-nxp` is not). 16 666 baud =
+//! 600 µs per byte, and the FIFO holds 16 of them.
 
+use core::future::poll_fn;
+use core::task::Poll;
+
+use embassy_nxp::interrupt::typelevel::{self, Binding, Handler, Interrupt};
 use embassy_nxp::pac;
 use embassy_nxp::pac::iocon::vals::{PioDigimode, PioFunc, PioMode};
 use embassy_nxp::pac::usart::vals::Txbrken;
 use embassy_nxp::peripherals::{PIO0_20, PIO0_27, PIO1_25, USART2, USART7};
 use embassy_nxp::usart::{Config, UsartRx, UsartTx};
 use embassy_nxp::{Blocking, Peri};
+use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Timer};
 use longfred_app::loconet::LnUart;
 use longfred_proto::loconet::{BAUD, BIT_TIME_US, BREAK_BITS};
 
 use super::pins;
 
-/// FIFO polling period while waiting for a byte.
-const RX_POLL: Duration = Duration::from_micros(100);
+/// The session waiting for a byte.
+static RX_WAKER: AtomicWaker = AtomicWaker::new();
+
+/// `FC7` interrupt: the RX FIFO is not empty. It stays pending until the byte is
+/// read, so it is switched off here and on again by the next wait.
+pub struct InterruptHandler;
+
+#[allow(unsafe_code)]
+impl Handler<typelevel::FLEXCOMM7> for InterruptHandler {
+    unsafe fn on_interrupt() {
+        pac::USART7.fifointenclr().write(|w| w.set_rxlvl(true));
+        RX_WAKER.wake();
+    }
+}
 
 /// LocoNet bus UART.
 pub struct LpcLnUart {
@@ -46,6 +64,7 @@ impl LpcLnUart {
         scratch_tx: Peri<'static, PIO0_27>,
         usart7: Peri<'static, USART7>,
         rx_pin: Peri<'static, PIO0_20>,
+        _irq: impl Binding<typelevel::FLEXCOMM7, InterruptHandler>,
     ) -> Self {
         let mut tx_cfg = Config::default();
         tx_cfg.baudrate = BAUD;
@@ -62,28 +81,52 @@ impl LpcLnUart {
             w.set_func(PioFunc::Alt0);
             w.set_mode(PioMode::PullDown);
         });
-        Self {
-            tx,
-            _rx: UsartRx::new_blocking(usart7, rx_pin, rx_cfg),
+        let rx = UsartRx::new_blocking(usart7, rx_pin, rx_cfg);
+        // The driver leaves the error interrupt on; the handler would not clear it.
+        pac::USART7.fifointenclr().write(|w| w.set_rxerr(true));
+        pac::USART7.fifotrig().modify(|w| {
+            w.set_rxlvl(0);
+            w.set_rxlvlena(true);
+        });
+        typelevel::FLEXCOMM7::unpend();
+        // SAFETY: the handler is bound (`_irq`) and only wakes `RX_WAKER`.
+        #[allow(unsafe_code)]
+        unsafe {
+            typelevel::FLEXCOMM7::enable();
         }
+        Self { tx, _rx: rx }
+    }
+
+    /// Next byte of the RX FIFO.
+    fn take_byte() -> Option<u8> {
+        let st = pac::USART7.fifostat().read();
+        if st.rxerr() {
+            // Overrun: clear and continue; the framer resynchronises.
+            pac::USART7.fifostat().write(|w| w.set_rxerr(true));
+        }
+        // Framing errors still deliver the byte: the LocoNet framer drops
+        // the broken message (checksum / resync on the next opcode).
+        st.rxnotempty()
+            .then(|| (pac::USART7.fiford().read().rxdata() & 0xFF) as u8)
     }
 }
 
 impl LnUart for LpcLnUart {
     async fn read_byte(&mut self) -> u8 {
-        loop {
-            let st = pac::USART7.fifostat().read();
-            if st.rxerr() {
-                // Overrun: clear and continue; the framer resynchronises.
-                pac::USART7.fifostat().write(|w| w.set_rxerr(true));
+        poll_fn(|cx| {
+            if let Some(b) = Self::take_byte() {
+                return Poll::Ready(b);
             }
-            if st.rxnotempty() {
-                // Framing errors still deliver the byte: the LocoNet framer drops
-                // the broken message (checksum / resync on the next opcode).
-                return (pac::USART7.fiford().read().rxdata() & 0xFF) as u8;
-            }
-            Timer::after(RX_POLL).await;
-        }
+            RX_WAKER.register(cx.waker());
+            pac::USART7.fifointenset().write(|w| w.set_rxlvl(true));
+            // A byte may have come before the interrupt was on.
+            Self::take_byte().map_or(Poll::Pending, Poll::Ready)
+        })
+        .await
+    }
+
+    fn clear_rx(&mut self) {
+        while Self::take_byte().is_some() {}
     }
 
     async fn write_byte(&mut self, b: u8) {

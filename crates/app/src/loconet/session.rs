@@ -18,12 +18,15 @@ use crate::net::{ACTIVE_PROTOCOL, CONN, ConnState, DEVICE, PROTO_COMMANDS, PROTO
 /// LocoNet UART (16 666 baud 8N1, TX inverted in hardware, plan §6.11).
 #[allow(async_fn_in_trait)]
 pub trait LnUart {
-    /// Receive one byte (also our own echo).
+    /// Receive one byte (also our own echo). Should wait without polling: the
+    /// session calls it whenever the cable is plugged.
     ///
     /// Must be cancel-safe: the session drops this future on every timer or
     /// command wake-up, so a byte must stay in the driver's FIFO/ring until a
     /// later call returns it.
     async fn read_byte(&mut self) -> u8;
+    /// Drop the bytes and errors received so far.
+    fn clear_rx(&mut self);
     /// Queue one byte for transmission.
     async fn write_byte(&mut self, b: u8);
     /// Drive a 15-bit BREAK after a collision (must not exceed ~1 ms).
@@ -67,8 +70,8 @@ fn enqueue(queue: &mut Queue, out: &WireBuf) {
 }
 
 /// Session task body. Runs for the whole uptime on boards with a LocoNet port:
-/// cable detection always, the drive session only while [`LINK`] is LocoNet
-/// and the cable is plugged.
+/// cable detection always, the receiver only while the cable is plugged, the
+/// drive session only while [`LINK`] is also LocoNet.
 // One select loop over bus, commands, link and ticks; splitting it would
 // scatter the shared adapter/bus state across helpers.
 #[allow(clippy::too_many_lines)]
@@ -100,6 +103,12 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                 "loconet: cable {}",
                 if present { "plugged" } else { "unplugged" }
             );
+            if present {
+                // Nobody listened until now: what was received is stale, and a
+                // message may be on the line.
+                uart.clear_rx();
+                timing.on_byte(now_us);
+            }
             cable_tx.send(present);
         }
 
@@ -149,17 +158,27 @@ pub async fn run(mut uart: impl LnUart) -> ! {
 
         // Stuck transmission (no echo): treat as a collision.
         if let Some(t) = &tx
-            && now_us.saturating_sub(t.written_us) > ECHO_TIMEOUT_US
+            && now_us.saturating_sub(t.written_us) >= ECHO_TIMEOUT_US
         {
             warn!("loconet: no echo, retrying");
             let retry = tx.take();
             collision(&mut uart, &mut timing, &mut queue, retry, now_us).await;
         }
 
-        let wake = if tx.is_some() || !queue.is_empty() {
+        let wake = if let Some(t) = &tx {
+            Duration::from_micros((t.written_us + ECHO_TIMEOUT_US).saturating_sub(now_us))
+        } else if !queue.is_empty() {
             Duration::from_micros(timing.wait_us(now_us).max(200))
         } else {
             CABLE_POLL
+        };
+        let plugged = cable.present();
+        let byte = async {
+            if plugged {
+                uart.read_byte().await
+            } else {
+                core::future::pending().await
+            }
         };
         let cmd = async {
             if active {
@@ -168,7 +187,7 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                 core::future::pending().await
             }
         };
-        match select3(uart.read_byte(), cmd, Timer::after(wake)).await {
+        match select3(byte, cmd, Timer::after(wake)).await {
             Either3::First(b) => {
                 let at = Instant::now().as_micros();
                 timing.on_byte(at);

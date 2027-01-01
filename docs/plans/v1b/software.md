@@ -441,7 +441,8 @@ Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wy
   FC7 z RXPOL = 0. [DO WERYFIKACJI w UM11126: bity TXPOL/RXPOL i TXBRKEN w USART CFG/CTL.]
 
 **RX:**
-- Przerwanie FIFO FC7 (albo DMA w pierścień), każdy bajt ze znacznikiem `Instant`. Bajty trafiają do bufora ramek `proto::loconet::framer`.
+- Przerwanie poziomu FIFO FC7 (od 2027-01-01, wcześniej odpytywanie co 100 µs). Przerwanie tylko budzi sesję i się wyłącza, a bajt czeka w sprzętowym FIFO (16 bajtów, 9,6 ms), więc nie ma bufora w RAM. Bajty trafiają do bufora ramek `proto::loconet::framer`.
+- Bez kabla sesja nie słucha odbiornika, tylko co 10 ms patrzy na poziom linii. Po wpięciu odrzuca to, co było w FIFO, i czeka na ciszę na linii.
 - Błąd ramki → resynchronizacja na najbliższym bajcie z bitem 7. Przepełnienie → odrzucenie bieżącej wiadomości.
 
 **Wykrywanie kabla:**
@@ -463,8 +464,8 @@ Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wy
 - Parser odporny na złośliwe ramki (CRA): ograniczone długości, suma kontrolna, fuzz na hoście.
 
 **Trait `LnUart`** (`app::hal`):
-- `async fn recv() -> (u8, Instant)`;
-- `fn send(u8) -> Result<(), LnTxErr>`;
+- `async fn read_byte() -> u8` (można przerwać, bajt nie ginie) i `fn clear_rx()`;
+- `async fn write_byte(u8)`;
 - `async fn send_break()`;
 - `fn line_high() -> bool`.
 
