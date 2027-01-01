@@ -5,7 +5,7 @@
 use embassy_futures::select::{Either3, select3};
 use embassy_time::{Duration, Instant, Timer};
 use log::{info, warn};
-use longfred_proto::adapter::{Adapter, WireBuf};
+use longfred_proto::adapter::WireBuf;
 use longfred_proto::command::Protocol;
 use longfred_proto::events::ServerEvent;
 use longfred_proto::loconet::{LnAdapter, LnBytes, split_messages};
@@ -75,7 +75,7 @@ pub async fn run(mut uart: impl LnUart) -> ! {
     // Created on the first activation, after NVS published the device id
     // (throttle id in owned slots). Kept afterwards so a re-plugged cable resumes
     // the same slot (D12).
-    let mut adapter: Option<Adapter> = None;
+    let mut adapter: Option<LnAdapter> = None;
     let mut cable = CableDetector::new();
     let mut timing = BusTiming::new();
     let mut queue: Queue = Queue::new();
@@ -114,7 +114,7 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                 info!("loconet: session up");
                 let adapter = adapter.get_or_insert_with(|| {
                     let throttle_id = DEVICE.try_get().unwrap_or_default().uuid.loconet_id();
-                    Adapter::LocoNet(LnAdapter::new(throttle_id))
+                    LnAdapter::new(throttle_id)
                 });
                 adapter.on_connect(&mut out, &mut emit);
                 enqueue(&mut queue, &out);

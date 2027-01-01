@@ -542,7 +542,7 @@ Bez nakładek i komunikatów.
 - `msg.rs` — typ `LnMsg` dla używanych kodów, `encode(&self, &mut WireBuf)`, suma kontrolna (XOR wszystkich bajtów = 0xFF). Długość z kodu: 0x80–0x9F → 2 B, 0xA0–0xBF → 4 B, 0xC0–0xDF → 6 B, 0xE0–0xFF → bajt długości.
 - `framer.rs` — strumień bajtów → `LnMsg` z resynchronizacją. Odrzuca błędne sumy i nieznane długości. Bez paniki na żadnym wejściu.
 - `slot.rs` — dane slotu z `OPC_SL_RD_DATA`: slot, STAT1, ADR, SPD, DIRF, TRK, SS2, ADR2, SND, ID1, ID2.
-- `adapter.rs` — `LnAdapter`. Implementuje to samo API co `WtAdapter`/`Z21Adapter` (`on_connect`, `on_disconnect`, `encode`, `decode`, `poll`, `on_tick`) i staje się wariantem `Adapter::LocoNet`.
+- `adapter.rs` — `LnAdapter`. Implementuje to samo API co `WtAdapter`/`Z21Adapter` (`on_connect`, `on_disconnect`, `encode`, `decode`, `poll`, `on_tick`). Należy do sesji LocoNet; enum `Adapter` ma tylko protokoły IP (od 2027-01-01, sesja IP nie rezerwuje na niego 648 B).
 
 **`ProtocolSpec` dla LocoNet:**
 - `display_name: "LocoNet"`, `glyph: 'L'`;
@@ -552,7 +552,7 @@ Bez nakładek i komunikatów.
 Skutki dla kodu:
 - `Protocol::from_u8(3)`;
 - `Protocol::ALL` ma 4 elementy;
-- trzeba uzupełnić dopasowania tożsamości wymienione w ARCHITECTURE: `make_adapter` (sesja IP dostaje gałąź błędu dla `LocoNetBus`), `layout_protocol_mark`, `server_entry`.
+- trzeba uzupełnić dopasowania tożsamości wymienione w ARCHITECTURE: `make_adapter` (sesja IP: `None` dla LocoNet), `layout_protocol_mark`, `server_entry`.
 
 ### 8.2 Mapowanie komend (Digitrax, D9–D10)
 
