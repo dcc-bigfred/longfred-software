@@ -1,0 +1,304 @@
+//! The `LocoNet` session on a simulated bus: every byte takes 600 µs, the
+//! throttle hears its own echo and a command station with one slot answers.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::poll_fn;
+use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
+
+use embassy_futures::block_on;
+use embassy_futures::select::{Either, select};
+use embassy_time::{Duration, Instant, Timer};
+use longfred_app::link::{LINK, LN_CABLE};
+use longfred_app::loconet::{LnUart, run};
+use longfred_app::net::{CONN, ConnState, PROTO_COMMANDS, PROTO_EVENTS};
+use longfred_proto::command::{ClientCommand, LocoId};
+use longfred_proto::events::ServerEvent;
+use longfred_proto::loconet::{LnMsg, SlotData, SlotStatus, SpeedSteps, split_messages};
+use longfred_proto::model::{Direction, ShortText};
+use longfred_ui::{LinkMode, LinkView};
+
+/// Start, 8 data and stop bits of 60 µs.
+const BYTE: Duration = Duration::from_micros(600);
+const SLOT: u8 = 5;
+
+/// A command station with one slot.
+struct Station {
+    slot: SlotData,
+    received: Vec<LnMsg>,
+}
+
+impl Station {
+    fn new() -> Self {
+        Self {
+            slot: SlotData {
+                slot: SLOT,
+                status: SlotStatus::Free,
+                steps: SpeedSteps::S28,
+                stat1_extra: 0,
+                addr: 0,
+                spd: 0,
+                dirf: 0,
+                trk: 0,
+                ss2: 0,
+                snd: 0,
+                id: 0,
+            },
+            received: Vec::new(),
+        }
+    }
+
+    fn answer(&mut self, msg: LnMsg) -> Option<LnMsg> {
+        self.received.push(msg.clone());
+        match msg {
+            LnMsg::LocoAdr { addr } => self.slot.addr = addr,
+            LnMsg::MoveSlots { .. } => self.slot.status = SlotStatus::InUse,
+            LnMsg::RqSlData { .. } => {}
+            LnMsg::WrSlData(slot) => {
+                self.slot = slot;
+                return Some(LnMsg::LongAck {
+                    lopc: 0x6F,
+                    ack1: 0x7F,
+                });
+            }
+            LnMsg::ImmPacket(_) => {
+                return Some(LnMsg::LongAck {
+                    lopc: 0x6D,
+                    ack1: 0x7F,
+                });
+            }
+            LnMsg::LocoSpd { spd, .. } => {
+                self.slot.spd = spd;
+                return None;
+            }
+            LnMsg::LocoDirf { dirf, .. } => {
+                self.slot.dirf = dirf;
+                return None;
+            }
+            LnMsg::LocoSnd { snd, .. } => {
+                self.slot.snd = snd;
+                return None;
+            }
+            _ => return None,
+        }
+        Some(LnMsg::SlRdData(self.slot))
+    }
+
+    fn count(&self, wanted: impl Fn(&LnMsg) -> bool) -> usize {
+        self.received.iter().filter(|m| wanted(m)).count()
+    }
+}
+
+/// The line, the receiver of the throttle and the command station.
+struct Bus {
+    plugged: bool,
+    /// Received bytes and when they are complete.
+    rx: VecDeque<(Instant, u8)>,
+    /// End of the last byte on the line.
+    busy_until: Instant,
+    sending: Vec<u8>,
+    station: Station,
+    breaks: u32,
+    waker: Option<Waker>,
+}
+
+impl Bus {
+    fn put(&mut self, byte: u8) {
+        self.busy_until = self.busy_until.max(Instant::now()) + BYTE;
+        self.rx.push_back((self.busy_until, byte));
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SimUart(Rc<RefCell<Bus>>);
+
+impl SimUart {
+    fn new(plugged: bool) -> Self {
+        Self(Rc::new(RefCell::new(Bus {
+            plugged,
+            rx: VecDeque::new(),
+            busy_until: Instant::now(),
+            sending: Vec::new(),
+            station: Station::new(),
+            breaks: 0,
+            waker: None,
+        })))
+    }
+}
+
+impl LnUart for SimUart {
+    async fn read_byte(&mut self) -> u8 {
+        loop {
+            let next = self.0.borrow().rx.front().copied();
+            match next {
+                Some((at, byte)) if at <= Instant::now() => {
+                    self.0.borrow_mut().rx.pop_front();
+                    return byte;
+                }
+                Some((at, _)) => Timer::at(at).await,
+                None => {
+                    poll_fn(|cx| {
+                        let mut bus = self.0.borrow_mut();
+                        if bus.rx.is_empty() {
+                            bus.waker = Some(cx.waker().clone());
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn write_byte(&mut self, byte: u8) {
+        let mut bus = self.0.borrow_mut();
+        bus.put(byte);
+        bus.sending.push(byte);
+        let Some(msg) = split_messages(&bus.sending).next().and_then(LnMsg::decode) else {
+            return;
+        };
+        bus.sending.clear();
+        if let Some(answer) = bus.station.answer(msg) {
+            bus.busy_until += BYTE;
+            for byte in answer.encode() {
+                bus.put(byte);
+            }
+        }
+    }
+
+    async fn send_break(&mut self) {
+        let mut bus = self.0.borrow_mut();
+        bus.breaks += 1;
+        bus.sending.clear();
+    }
+
+    fn line_high(&mut self) -> bool {
+        self.0.borrow().plugged
+    }
+}
+
+/// The session talks through statics, so the tests take turns.
+fn take_turn(mode: LinkMode) -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    PROTO_COMMANDS.clear();
+    PROTO_EVENTS.clear();
+    LN_CABLE.sender().send(false);
+    CONN.sender().send(ConnState::Disconnected);
+    LINK.sender().send(LinkView {
+        mode,
+        cable_present: mode == LinkMode::LocoNet,
+    });
+    turn
+}
+
+fn play(uart: &SimUart, script: impl Future<Output = ()>) {
+    if let Either::First(never) = block_on(select(run(uart.clone()), script)) {
+        never
+    }
+}
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(3), "timeout: {what}");
+        Timer::after_millis(5).await;
+    }
+}
+
+fn events() -> Vec<ServerEvent> {
+    std::iter::from_fn(|| PROTO_EVENTS.try_receive().ok()).collect()
+}
+
+fn function(func: u8) -> ClientCommand {
+    ClientCommand::SetFunction {
+        throttle: 0,
+        func,
+        on: true,
+        all: true,
+    }
+}
+
+#[test]
+fn a_replugged_cable_keeps_slot_speed_direction_and_functions() {
+    let _turn = take_turn(LinkMode::LocoNet);
+    let uart = SimUart::new(true);
+    play(&uart, async {
+        let bus = &uart.0;
+        wait_until("session up", || {
+            CONN.try_get() == Some(ConnState::Connected)
+        })
+        .await;
+        PROTO_COMMANDS
+            .send(ClientCommand::AddLoco {
+                throttle: 0,
+                loco: LocoId::parse("S3").unwrap(),
+                name: ShortText::new(),
+            })
+            .await;
+        wait_until("slot claimed", || bus.borrow().station.slot.id != 0).await;
+        PROTO_COMMANDS
+            .send(ClientCommand::SetSpeed {
+                throttle: 0,
+                speed: 40,
+            })
+            .await;
+        PROTO_COMMANDS
+            .send(ClientCommand::SetDirection {
+                throttle: 0,
+                loco: None,
+                dir: Direction::Reverse,
+            })
+            .await;
+        for func in [3, 6, 12] {
+            PROTO_COMMANDS.send(function(func)).await;
+        }
+        wait_until("F12 sent", || {
+            bus.borrow()
+                .station
+                .count(|m| matches!(m, LnMsg::ImmPacket(_)))
+                > 0
+        })
+        .await;
+        Timer::after_millis(50).await;
+        let before = bus.borrow().station.slot;
+        assert_eq!((before.spd, before.dirf, before.snd), (41, 0x24, 0x02));
+        assert_eq!(bus.borrow().breaks, 0, "no collision on a quiet line");
+        events();
+
+        bus.borrow_mut().plugged = false;
+        wait_until("unplugged", || LN_CABLE.try_get() == Some(false)).await;
+        bus.borrow_mut().plugged = true;
+        wait_until("slot asked for again", || {
+            bus.borrow()
+                .station
+                .count(|m| matches!(m, LnMsg::RqSlData { slot: SLOT }))
+                > 0
+        })
+        .await;
+        Timer::after_millis(50).await;
+        assert_eq!(bus.borrow().station.slot, before);
+        assert_eq!(events(), [], "nothing changed for the operator");
+
+        PROTO_COMMANDS
+            .send(ClientCommand::SetSpeed {
+                throttle: 0,
+                speed: 50,
+            })
+            .await;
+        wait_until("drives on", || bus.borrow().station.slot.spd == 51).await;
+        let asked = bus
+            .borrow()
+            .station
+            .count(|m| matches!(m, LnMsg::LocoAdr { .. }));
+        assert_eq!(asked, 1, "the slot was asked for once");
+        assert_eq!(bus.borrow().breaks, 0);
+    });
+}

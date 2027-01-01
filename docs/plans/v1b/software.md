@@ -453,6 +453,8 @@ Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wy
 - Nadawanie dopiero po ciszy na linii przez **CD backoff 20 bitów (1,2 ms) + master delay 6 bitów (360 µs) + opóźnienie priorytetowe** (startowo 20 bitów, malejące z każdą nieudaną próbą). Ciszę liczymy od końca ostatniego odebranego bajtu, czyli od jego znacznika czasu plus bit stopu.
 - Nadawanie bajt po bajcie z porównaniem echa z FC7. **Różnica albo błąd ramki w trakcie własnego TX = kolizja** → **BREAK 15 bitów (900 µs)** przez TXBRKEN → przerwanie wiadomości → ponowna próba.
 - Limit: **≥ 25 prób i ≥ 15 ms na próbę**, potem błąd zgłaszany jako `Alert` (kod i18n).
+- Brak echa to 5 ms od zapisania bajtu, a nie od początku wiadomości: 14 bajtów trwa 8,4 ms (poprawione 2027-01-01, `OPC_WR_SL_DATA` nigdy nie dochodził do końca).
+- Limity odpowiedzi centrali liczy tylko tick sesji (250 ms, `LnAdapter::poll`). Po odebranych bajtach sesja woła `take_queued` (poprawione 2027-01-01, każdy bajt liczył się jak tick i przejęcie loka kończyło się po ok. 15 ms komunikatem „no answer”).
 - **Własne echo** jest zjadane przez warstwę magistrali. Do adaptera trafiają tylko cudze wiadomości i odpowiedzi centrali.
 
 **Bezpieczeństwo linii (006 §3.2, §8):**

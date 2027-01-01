@@ -41,12 +41,13 @@ type Queue = heapless::Deque<(LnBytes, u32), TX_QUEUE>;
 const CABLE_POLL: Duration = Duration::from_millis(10);
 /// Adapter poll period (request timeouts, queued replies).
 const POLL_PERIOD_MS: u64 = 250;
-/// Echo of a started message must finish within this time.
+/// Echo of a byte must be back within this time (a byte takes 600 µs).
 const ECHO_TIMEOUT_US: u64 = 5_000;
 
 struct Tx {
     echo: EchoCheck,
-    started_us: u64,
+    /// When the byte whose echo is awaited was written.
+    written_us: u64,
     attempts: u32,
 }
 
@@ -141,14 +142,14 @@ pub async fn run(mut uart: impl LnUart) -> ! {
             }
             tx = Some(Tx {
                 echo,
-                started_us: now_us,
+                written_us: now_us,
                 attempts: spent + 1,
             });
         }
 
         // Stuck transmission (no echo): treat as a collision.
         if let Some(t) = &tx
-            && now_us.saturating_sub(t.started_us) > ECHO_TIMEOUT_US
+            && now_us.saturating_sub(t.written_us) > ECHO_TIMEOUT_US
         {
             warn!("loconet: no echo, retrying");
             let retry = tx.take();
@@ -176,6 +177,7 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                         Echo::Pending => {
                             if let Some(next) = t.echo.next_tx() {
                                 uart.write_byte(next).await;
+                                t.written_us = at;
                             }
                             tx = Some(t);
                         }
@@ -188,7 +190,7 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                 if active && let Some(adapter) = adapter.as_mut() {
                     adapter.decode(&[b], &mut emit);
                     out.clear();
-                    adapter.poll(&mut out, &mut emit);
+                    adapter.take_queued(&mut out);
                     enqueue(&mut queue, &out);
                 }
             }

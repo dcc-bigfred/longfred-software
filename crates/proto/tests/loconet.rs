@@ -630,3 +630,19 @@ fn speed_and_direction_requested_during_acquire_are_applied() {
     });
     assert_eq!(last_speed, Some(0));
 }
+
+#[test]
+fn bus_traffic_does_not_count_as_waiting_for_an_answer() {
+    let mut ad = LnAdapter::new(OUR_ID);
+    let mut out = WireBuf::new();
+    ad.encode(&add("S3"), &mut out, &mut |_| {});
+    let request = out.clone();
+    for _ in 0..500 {
+        out.clear();
+        ad.decode(&LnMsg::Busy.encode(), &mut |e| panic!("{e:?}"));
+        assert!(!ad.take_queued(&mut out), "nothing to repeat yet");
+    }
+    let repeated_after = (1..=20).find(|_| ad.poll(&mut out, &mut |e| panic!("{e:?}")));
+    assert_eq!(repeated_after, Some(8), "two seconds of ticks");
+    assert_eq!(out, request);
+}
