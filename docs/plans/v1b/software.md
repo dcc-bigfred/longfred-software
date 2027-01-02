@@ -140,7 +140,7 @@ Wi-Fi i LocoNet to dwa łącza, a nie dwa „serwery”. `Protocol` zostaje jęz
 - `Transport::LocoNetBus` w `caps.rs` (obok `Tcp`, `Udp`);
 - w `app`: **`LinkMode { Wifi, LocoNet }`** i zadanie `link` (FSM z §7). Zadanie publikuje `LINK: Watch<LinkState>`, gdzie `LinkState { mode, cable_present }`.
 
-Sesja IP (`net/session.rs`) pracuje tylko przy `LINK.mode == Wifi`. Sesja LocoNet (`app::loconet::session`) pracuje tylko przy `LINK.mode == LocoNet`. Obie używają tej samej pętli `run_session` z prywatnym traitem `Transport`, który `app` udostępni crate'owi. `PROTO_COMMANDS` w danej chwili czyta tylko jedna z nich. Przy przełączeniu kanał jest najpierw opróżniany (§7.3).
+Sesja IP (`net/session.rs`) pracuje tylko przy `LINK.mode == Wifi`. Sesja LocoNet (`app::loconet::session`) pracuje tylko przy `LINK.mode == LocoNet`. Obie używają tej samej pętli `run_session` z prywatnym traitem `Transport`, który `app` udostępni crate'owi. `PROTO_COMMANDS` w danej chwili czyta tylko jedna z nich (sesja LocoNet pilnuje tego od 2027-01-02, wcześniej kasowała komendy także w trybie Wi-Fi, w tym EStop). Przy przełączeniu kanał jest najpierw opróżniany (§7.3).
 
 Nowy `ACTIVE_PROTOCOL: Watch<Option<Protocol>>` publikuje aktywna sesja przy `Connected`. Domena bierze z niego `caps()`, a nie z `SERVER.protocol`. `SERVER` i `last_server` zostają wyłącznie po stronie IP. LocoNet **nie nadpisuje** zapisanego serwera Wi-Fi (`persist_last_server` tylko przy `mode == Wifi`).
 
@@ -456,7 +456,8 @@ Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wy
 - Limit: **≥ 25 prób i ≥ 15 ms na próbę**, potem błąd zgłaszany jako `Alert` (kod i18n).
 - Brak echa to 5 ms od zapisania bajtu, a nie od początku wiadomości: 14 bajtów trwa 8,4 ms (poprawione 2027-01-01, `OPC_WR_SL_DATA` nigdy nie dochodził do końca).
 - Limity odpowiedzi centrali liczy tylko tick sesji (250 ms, `LnAdapter::poll`). Po odebranych bajtach sesja woła `take_queued` (poprawione 2027-01-01, każdy bajt liczył się jak tick i przejęcie loka kończyło się po ok. 15 ms komunikatem „no answer”).
-- **Własne echo** jest zjadane przez warstwę magistrali. Do adaptera trafiają tylko cudze wiadomości i odpowiedzi centrali.
+- **Własne echo** jest zjadane przez warstwę magistrali. Do adaptera trafiają tylko cudze wiadomości i odpowiedzi centrali. (Kod robi tak od 2027-01-02. Wcześniej spóźnione echo starszej prędkości wyglądało jak zmiana z innego manipulatora.)
+- **Pełna kolejka nadawcza** (16 wiadomości, np. zablokowana magistrala) gubi najstarszą wiadomość, nie najnowszą, bo najnowsza może być zatrzymaniem (2027-01-02).
 
 **Bezpieczeństwo linii (006 §3.2, §8):**
 - `send_break` ma długość ograniczoną konstrukcyjnie (≤ 1 ms). Żaden kod nie trzyma TX w stanie aktywnym dłużej.

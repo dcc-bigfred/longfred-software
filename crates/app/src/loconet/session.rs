@@ -63,9 +63,15 @@ fn emit(ev: ServerEvent) {
 fn enqueue(queue: &mut Queue, out: &WireBuf) {
     for m in split_messages(out) {
         let mut b = LnBytes::new();
-        if b.extend_from_slice(m).is_err() || queue.push_back((b, 0)).is_err() {
-            warn!("loconet: tx queue full, message dropped");
+        if b.extend_from_slice(m).is_err() {
+            warn!("loconet: message too long");
+            continue;
         }
+        // The newest command counts most: it may be the stop.
+        if queue.is_full() && queue.pop_front().is_some() {
+            warn!("loconet: tx queue full, oldest message dropped");
+        }
+        let _ = queue.push_back((b, 0));
     }
 }
 
@@ -191,8 +197,11 @@ pub async fn run(mut uart: impl LnUart) -> ! {
             Either3::First(b) => {
                 let at = Instant::now().as_micros();
                 timing.on_byte(at);
+                let mut own_echo = false;
                 if let Some(mut t) = tx.take() {
-                    match t.echo.on_rx(b) {
+                    let echo = t.echo.on_rx(b);
+                    own_echo = echo != Echo::Collision;
+                    match echo {
                         Echo::Pending => {
                             if let Some(next) = t.echo.next_tx() {
                                 uart.write_byte(next).await;
@@ -206,7 +215,12 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                         }
                     }
                 }
-                if active && let Some(adapter) = adapter.as_mut() {
+                // Our own messages are no news: a late echo of an older speed would
+                // look like another throttle (plan v1b §6.11).
+                if active
+                    && !own_echo
+                    && let Some(adapter) = adapter.as_mut()
+                {
                     adapter.decode(&[b], &mut emit);
                     out.clear();
                     adapter.take_queued(&mut out);
@@ -239,8 +253,10 @@ pub async fn run(mut uart: impl LnUart) -> ! {
             }
         }
         // Commands while the session is down are dropped: the adapter re-syncs
-        // from the command station when the cable comes back (D12).
-        if !active {
+        // from the command station when the cable comes back (D12). On Wi-Fi the
+        // queue belongs to the IP session: taking from it would lose its commands,
+        // the stop included.
+        if !active && crate::link::current().is_loconet() {
             while cmd_rx.try_receive().is_ok() {}
         }
     }

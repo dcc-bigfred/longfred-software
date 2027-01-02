@@ -101,6 +101,8 @@ struct Bus {
     sending: Vec<u8>,
     station: Station,
     breaks: u32,
+    /// Something holds the line: nothing we send comes back.
+    jammed: bool,
     reads: u32,
     level_samples: u32,
     waker: Option<Waker>,
@@ -128,6 +130,7 @@ impl SimUart {
             sending: Vec::new(),
             station: Station::new(),
             breaks: 0,
+            jammed: false,
             reads: 0,
             level_samples: 0,
             waker: None,
@@ -168,6 +171,9 @@ impl LnUart for SimUart {
 
     async fn write_byte(&mut self, byte: u8) {
         let mut bus = self.0.borrow_mut();
+        if bus.jammed {
+            return;
+        }
         bus.put(byte);
         bus.sending.push(byte);
         let Some(msg) = split_messages(&bus.sending).next().and_then(LnMsg::decode) else {
@@ -228,6 +234,25 @@ fn events() -> Vec<ServerEvent> {
     std::iter::from_fn(|| PROTO_EVENTS.try_receive().ok()).collect()
 }
 
+async fn acquire(uart: &SimUart) {
+    wait_until("session up", || {
+        CONN.try_get() == Some(ConnState::Connected)
+    })
+    .await;
+    PROTO_COMMANDS
+        .send(ClientCommand::AddLoco {
+            throttle: 0,
+            loco: LocoId::parse("S3").unwrap(),
+            name: ShortText::new(),
+        })
+        .await;
+    wait_until("slot claimed", || uart.0.borrow().station.slot.id != 0).await;
+}
+
+fn speed(speed: u8) -> ClientCommand {
+    ClientCommand::SetSpeed { throttle: 0, speed }
+}
+
 fn function(func: u8) -> ClientCommand {
     ClientCommand::SetFunction {
         throttle: 0,
@@ -243,24 +268,8 @@ fn a_replugged_cable_keeps_slot_speed_direction_and_functions() {
     let uart = SimUart::new(true);
     play(&uart, async {
         let bus = &uart.0;
-        wait_until("session up", || {
-            CONN.try_get() == Some(ConnState::Connected)
-        })
-        .await;
-        PROTO_COMMANDS
-            .send(ClientCommand::AddLoco {
-                throttle: 0,
-                loco: LocoId::parse("S3").unwrap(),
-                name: ShortText::new(),
-            })
-            .await;
-        wait_until("slot claimed", || bus.borrow().station.slot.id != 0).await;
-        PROTO_COMMANDS
-            .send(ClientCommand::SetSpeed {
-                throttle: 0,
-                speed: 40,
-            })
-            .await;
+        acquire(&uart).await;
+        PROTO_COMMANDS.send(speed(40)).await;
         PROTO_COMMANDS
             .send(ClientCommand::SetDirection {
                 throttle: 0,
@@ -298,12 +307,7 @@ fn a_replugged_cable_keeps_slot_speed_direction_and_functions() {
         assert_eq!(bus.borrow().station.slot, before);
         assert_eq!(events(), [], "nothing changed for the operator");
 
-        PROTO_COMMANDS
-            .send(ClientCommand::SetSpeed {
-                throttle: 0,
-                speed: 50,
-            })
-            .await;
+        PROTO_COMMANDS.send(speed(50)).await;
         wait_until("drives on", || bus.borrow().station.slot.spd == 51).await;
         let asked = bus
             .borrow()
@@ -351,5 +355,71 @@ fn bytes_from_before_the_cable_was_plugged_are_dropped() {
         }
         Timer::after_millis(20).await;
         assert_ne!(events(), [], "a new one is");
+    });
+}
+
+#[test]
+fn commands_for_the_wifi_session_are_left_alone() {
+    for plugged in [false, true] {
+        let _turn = take_turn(LinkMode::Wifi);
+        let uart = SimUart::new(plugged);
+        play(&uart, async {
+            Timer::after_millis(300).await;
+            let estop = ClientCommand::EStop { throttle: 0 };
+            PROTO_COMMANDS.send(estop.clone()).await;
+            Timer::after_millis(50).await;
+            assert_eq!(PROTO_COMMANDS.try_receive(), Ok(estop), "cable: {plugged}");
+        });
+    }
+}
+
+#[test]
+fn commands_for_an_unplugged_bus_are_dropped() {
+    let _turn = take_turn(LinkMode::LocoNet);
+    let uart = SimUart::new(false);
+    play(&uart, async {
+        PROTO_COMMANDS.send(speed(40)).await;
+        Timer::after_millis(50).await;
+        assert!(PROTO_COMMANDS.is_empty());
+    });
+}
+
+#[test]
+fn own_echo_is_not_news_for_the_operator() {
+    let _turn = take_turn(LinkMode::LocoNet);
+    let uart = SimUart::new(true);
+    play(&uart, async {
+        acquire(&uart).await;
+        Timer::after_millis(50).await;
+        events();
+        for step in 1..=10 {
+            PROTO_COMMANDS.send(speed(step)).await;
+        }
+        wait_until("last speed", || uart.0.borrow().station.slot.spd == 11).await;
+        Timer::after_millis(50).await;
+        assert_eq!(events(), []);
+    });
+}
+
+#[test]
+fn a_full_queue_keeps_the_newest_command() {
+    let _turn = take_turn(LinkMode::LocoNet);
+    let uart = SimUart::new(true);
+    play(&uart, async {
+        let bus = &uart.0;
+        acquire(&uart).await;
+        PROTO_COMMANDS.send(speed(40)).await;
+        wait_until("driving", || bus.borrow().station.slot.spd == 41).await;
+        bus.borrow_mut().jammed = true;
+        for _ in 0..10 {
+            PROTO_COMMANDS.send(function(0)).await;
+            PROTO_COMMANDS.send(function(5)).await;
+        }
+        PROTO_COMMANDS
+            .send(ClientCommand::EStop { throttle: 0 })
+            .await;
+        wait_until("queued", || PROTO_COMMANDS.is_empty()).await;
+        bus.borrow_mut().jammed = false;
+        wait_until("emergency stop", || bus.borrow().station.slot.spd == 1).await;
     });
 }
