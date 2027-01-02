@@ -11,7 +11,6 @@ use longfred_proto::bigfred::BigFredAdapter;
 use longfred_proto::caps::Transport as WireTransport;
 use longfred_proto::command::Protocol;
 use longfred_proto::events::ServerEvent;
-use longfred_proto::loconet::LnAdapter;
 use longfred_proto::persist::DeviceIdentity;
 use longfred_proto::withrottle::{WtAdapter, protocol};
 use longfred_proto::z21::Z21Adapter;
@@ -156,14 +155,15 @@ async fn classify_endpoint(
     ep
 }
 
-fn make_adapter(ep: ServerEndpoint) -> Adapter {
+/// `None` for LocoNet: a wired bus with a session of its own (plan v1b §3.3).
+fn make_adapter(ep: ServerEndpoint) -> Option<Adapter> {
     let dev = DEVICE
         .sender()
         .try_get()
         .unwrap_or_else(DeviceIdentity::empty);
     let id = dev.uuid.to_text();
     let dead_man = DEAD_MAN.sender().try_get().unwrap_or(true);
-    match ep.protocol {
+    Some(match ep.protocol {
         Protocol::WiThrottle => Adapter::Wt(WtAdapter::new(
             dev.name.as_str(),
             id.as_str(),
@@ -179,10 +179,8 @@ fn make_adapter(ep: ServerEndpoint) -> Adapter {
             dead_man,
         )),
         Protocol::Z21 => Adapter::Z21(Z21Adapter::new()),
-        // The IP session never selects LocoNet (wired bus, own session; plan §3.3).
-        // Throttle id = persisted device id, so a restarted handset owns its slots.
-        Protocol::LocoNet => Adapter::LocoNet(LnAdapter::new(dev.uuid.loconet_id())),
-    }
+        Protocol::LocoNet => return None,
+    })
 }
 
 async fn run_session<T: Transport>(mut tr: T, mut adapter: Adapter) -> bool {
@@ -260,18 +258,11 @@ async fn run_session<T: Transport>(mut tr: T, mut adapter: Adapter) -> bool {
                 }
             }
             Either4::Third(_) => {
-                if last_inbound.elapsed() > rx_watchdog {
+                let stalled = last_inbound.elapsed() > rx_watchdog;
+                if stalled {
                     warn!("proto watchdog: no inbound data, reconnect");
-                    false
-                } else {
-                    let mut out = WireBuf::new();
-                    let polled = adapter.poll(&mut out, &mut |ev| emit_event(ev));
-                    if polled && !out.is_empty() && !tr.send(&out).await {
-                        false
-                    } else {
-                        true
-                    }
                 }
+                !stalled
             }
             Either4::Fourth(embassy_futures::select::Either::First(())) => {
                 unpair = SERVER.sender().try_get().flatten().is_none();
@@ -331,6 +322,9 @@ async fn run_tcp_session(
         );
         return false;
     }
+    let Some(adapter) = make_adapter(ep) else {
+        return false;
+    };
     info!(
         "wit connected to {}.{}.{}.{}:{}",
         ep.ip[0], ep.ip[1], ep.ip[2], ep.ip[3], ep.port
@@ -338,7 +332,6 @@ async fn run_tcp_session(
     ACTIVE_PROTOCOL.sender().send(Some(ep.protocol));
     CONN.sender().send(ConnState::Connected);
 
-    let adapter = make_adapter(ep);
     let tr = TcpTransport { sock };
     run_session(tr, adapter).await;
     true
@@ -362,6 +355,9 @@ async fn run_udp_session(
         IpAddress::v4(ep.ip[0], ep.ip[1], ep.ip[2], ep.ip[3]),
         ep.port,
     );
+    let Some(adapter) = make_adapter(ep) else {
+        return false;
+    };
     info!(
         "z21 session to {}.{}.{}.{}:{}",
         ep.ip[0], ep.ip[1], ep.ip[2], ep.ip[3], ep.port
@@ -369,7 +365,6 @@ async fn run_udp_session(
     ACTIVE_PROTOCOL.sender().send(Some(ep.protocol));
     CONN.sender().send(ConnState::Connected);
 
-    let adapter = make_adapter(ep);
     let tr = UdpTransport { sock, remote };
     run_session(tr, adapter).await
 }

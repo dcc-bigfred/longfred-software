@@ -5,7 +5,7 @@
 use embassy_futures::select::{Either3, select3};
 use embassy_time::{Duration, Instant, Timer};
 use log::{info, warn};
-use longfred_proto::adapter::{Adapter, WireBuf};
+use longfred_proto::adapter::WireBuf;
 use longfred_proto::command::Protocol;
 use longfred_proto::events::ServerEvent;
 use longfred_proto::loconet::{LnAdapter, LnBytes, split_messages};
@@ -18,12 +18,15 @@ use crate::net::{ACTIVE_PROTOCOL, CONN, ConnState, DEVICE, PROTO_COMMANDS, PROTO
 /// LocoNet UART (16 666 baud 8N1, TX inverted in hardware, plan §6.11).
 #[allow(async_fn_in_trait)]
 pub trait LnUart {
-    /// Receive one byte (also our own echo).
+    /// Receive one byte (also our own echo). Should wait without polling: the
+    /// session calls it whenever the cable is plugged.
     ///
     /// Must be cancel-safe: the session drops this future on every timer or
     /// command wake-up, so a byte must stay in the driver's FIFO/ring until a
     /// later call returns it.
     async fn read_byte(&mut self) -> u8;
+    /// Drop the bytes and errors received so far.
+    fn clear_rx(&mut self);
     /// Queue one byte for transmission.
     async fn write_byte(&mut self, b: u8);
     /// Drive a 15-bit BREAK after a collision (must not exceed ~1 ms).
@@ -41,12 +44,13 @@ type Queue = heapless::Deque<(LnBytes, u32), TX_QUEUE>;
 const CABLE_POLL: Duration = Duration::from_millis(10);
 /// Adapter poll period (request timeouts, queued replies).
 const POLL_PERIOD_MS: u64 = 250;
-/// Echo of a started message must finish within this time.
+/// Echo of a byte must be back within this time (a byte takes 600 µs).
 const ECHO_TIMEOUT_US: u64 = 5_000;
 
 struct Tx {
     echo: EchoCheck,
-    started_us: u64,
+    /// When the byte whose echo is awaited was written.
+    written_us: u64,
     attempts: u32,
 }
 
@@ -59,15 +63,21 @@ fn emit(ev: ServerEvent) {
 fn enqueue(queue: &mut Queue, out: &WireBuf) {
     for m in split_messages(out) {
         let mut b = LnBytes::new();
-        if b.extend_from_slice(m).is_err() || queue.push_back((b, 0)).is_err() {
-            warn!("loconet: tx queue full, message dropped");
+        if b.extend_from_slice(m).is_err() {
+            warn!("loconet: message too long");
+            continue;
         }
+        // The newest command counts most: it may be the stop.
+        if queue.is_full() && queue.pop_front().is_some() {
+            warn!("loconet: tx queue full, oldest message dropped");
+        }
+        let _ = queue.push_back((b, 0));
     }
 }
 
 /// Session task body. Runs for the whole uptime on boards with a LocoNet port:
-/// cable detection always, the drive session only while [`LINK`] is LocoNet
-/// and the cable is plugged.
+/// cable detection always, the receiver only while the cable is plugged, the
+/// drive session only while [`LINK`] is also LocoNet.
 // One select loop over bus, commands, link and ticks; splitting it would
 // scatter the shared adapter/bus state across helpers.
 #[allow(clippy::too_many_lines)]
@@ -75,7 +85,7 @@ pub async fn run(mut uart: impl LnUart) -> ! {
     // Created on the first activation, after NVS published the device id
     // (throttle id in owned slots). Kept afterwards so a re-plugged cable resumes
     // the same slot (D12).
-    let mut adapter: Option<Adapter> = None;
+    let mut adapter: Option<LnAdapter> = None;
     let mut cable = CableDetector::new();
     let mut timing = BusTiming::new();
     let mut queue: Queue = Queue::new();
@@ -99,6 +109,12 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                 "loconet: cable {}",
                 if present { "plugged" } else { "unplugged" }
             );
+            if present {
+                // Nobody listened until now: what was received is stale, and a
+                // message may be on the line.
+                uart.clear_rx();
+                timing.on_byte(now_us);
+            }
             cable_tx.send(present);
         }
 
@@ -114,7 +130,7 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                 info!("loconet: session up");
                 let adapter = adapter.get_or_insert_with(|| {
                     let throttle_id = DEVICE.try_get().unwrap_or_default().uuid.loconet_id();
-                    Adapter::LocoNet(LnAdapter::new(throttle_id))
+                    LnAdapter::new(throttle_id)
                 });
                 adapter.on_connect(&mut out, &mut emit);
                 enqueue(&mut queue, &out);
@@ -141,24 +157,34 @@ pub async fn run(mut uart: impl LnUart) -> ! {
             }
             tx = Some(Tx {
                 echo,
-                started_us: now_us,
+                written_us: now_us,
                 attempts: spent + 1,
             });
         }
 
         // Stuck transmission (no echo): treat as a collision.
         if let Some(t) = &tx
-            && now_us.saturating_sub(t.started_us) > ECHO_TIMEOUT_US
+            && now_us.saturating_sub(t.written_us) >= ECHO_TIMEOUT_US
         {
             warn!("loconet: no echo, retrying");
             let retry = tx.take();
             collision(&mut uart, &mut timing, &mut queue, retry, now_us).await;
         }
 
-        let wake = if tx.is_some() || !queue.is_empty() {
+        let wake = if let Some(t) = &tx {
+            Duration::from_micros((t.written_us + ECHO_TIMEOUT_US).saturating_sub(now_us))
+        } else if !queue.is_empty() {
             Duration::from_micros(timing.wait_us(now_us).max(200))
         } else {
             CABLE_POLL
+        };
+        let plugged = cable.present();
+        let byte = async {
+            if plugged {
+                uart.read_byte().await
+            } else {
+                core::future::pending().await
+            }
         };
         let cmd = async {
             if active {
@@ -167,15 +193,19 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                 core::future::pending().await
             }
         };
-        match select3(uart.read_byte(), cmd, Timer::after(wake)).await {
+        match select3(byte, cmd, Timer::after(wake)).await {
             Either3::First(b) => {
                 let at = Instant::now().as_micros();
                 timing.on_byte(at);
+                let mut own_echo = false;
                 if let Some(mut t) = tx.take() {
-                    match t.echo.on_rx(b) {
+                    let echo = t.echo.on_rx(b);
+                    own_echo = echo != Echo::Collision;
+                    match echo {
                         Echo::Pending => {
                             if let Some(next) = t.echo.next_tx() {
                                 uart.write_byte(next).await;
+                                t.written_us = at;
                             }
                             tx = Some(t);
                         }
@@ -185,10 +215,15 @@ pub async fn run(mut uart: impl LnUart) -> ! {
                         }
                     }
                 }
-                if active && let Some(adapter) = adapter.as_mut() {
+                // Our own messages are no news: a late echo of an older speed would
+                // look like another throttle (plan v1b §6.11).
+                if active
+                    && !own_echo
+                    && let Some(adapter) = adapter.as_mut()
+                {
                     adapter.decode(&[b], &mut emit);
                     out.clear();
-                    adapter.poll(&mut out, &mut emit);
+                    adapter.take_queued(&mut out);
                     enqueue(&mut queue, &out);
                 }
             }
@@ -218,8 +253,10 @@ pub async fn run(mut uart: impl LnUart) -> ! {
             }
         }
         // Commands while the session is down are dropped: the adapter re-syncs
-        // from the command station when the cable comes back (D12).
-        if !active {
+        // from the command station when the cable comes back (D12). On Wi-Fi the
+        // queue belongs to the IP session: taking from it would lose its commands,
+        // the stop included.
+        if !active && crate::link::current().is_loconet() {
             while cmd_rx.try_receive().is_ok() {}
         }
     }

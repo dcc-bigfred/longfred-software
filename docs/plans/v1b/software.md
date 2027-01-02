@@ -140,7 +140,7 @@ Wi-Fi i LocoNet to dwa łącza, a nie dwa „serwery”. `Protocol` zostaje jęz
 - `Transport::LocoNetBus` w `caps.rs` (obok `Tcp`, `Udp`);
 - w `app`: **`LinkMode { Wifi, LocoNet }`** i zadanie `link` (FSM z §7). Zadanie publikuje `LINK: Watch<LinkState>`, gdzie `LinkState { mode, cable_present }`.
 
-Sesja IP (`net/session.rs`) pracuje tylko przy `LINK.mode == Wifi`. Sesja LocoNet (`app::loconet::session`) pracuje tylko przy `LINK.mode == LocoNet`. Obie używają tej samej pętli `run_session` z prywatnym traitem `Transport`, który `app` udostępni crate'owi. `PROTO_COMMANDS` w danej chwili czyta tylko jedna z nich. Przy przełączeniu kanał jest najpierw opróżniany (§7.3).
+Sesja IP (`net/session.rs`) pracuje tylko przy `LINK.mode == Wifi`. Sesja LocoNet (`app::loconet::session`) pracuje tylko przy `LINK.mode == LocoNet`. Obie używają tej samej pętli `run_session` z prywatnym traitem `Transport`, który `app` udostępni crate'owi. `PROTO_COMMANDS` w danej chwili czyta tylko jedna z nich (sesja LocoNet pilnuje tego od 2027-01-02, wcześniej kasowała komendy także w trybie Wi-Fi, w tym EStop). Przy przełączeniu kanał jest najpierw opróżniany (§7.3).
 
 Nowy `ACTIVE_PROTOCOL: Watch<Option<Protocol>>` publikuje aktywna sesja przy `Connected`. Domena bierze z niego `caps()`, a nie z `SERVER.protocol`. `SERVER` i `last_server` zostają wyłącznie po stronie IP. LocoNet **nie nadpisuje** zapisanego serwera Wi-Fi (`persist_last_server` tylko przy `mode == Wifi`).
 
@@ -441,7 +441,8 @@ Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wy
   FC7 z RXPOL = 0. [DO WERYFIKACJI w UM11126: bity TXPOL/RXPOL i TXBRKEN w USART CFG/CTL.]
 
 **RX:**
-- Przerwanie FIFO FC7 (albo DMA w pierścień), każdy bajt ze znacznikiem `Instant`. Bajty trafiają do bufora ramek `proto::loconet::framer`.
+- Przerwanie poziomu FIFO FC7 (od 2027-01-01, wcześniej odpytywanie co 100 µs). Przerwanie tylko budzi sesję i się wyłącza, a bajt czeka w sprzętowym FIFO (16 bajtów, 9,6 ms), więc nie ma bufora w RAM. Bajty trafiają do bufora ramek `proto::loconet::framer`.
+- Bez kabla sesja nie słucha odbiornika, tylko co 10 ms patrzy na poziom linii. Po wpięciu odrzuca to, co było w FIFO, i czeka na ciszę na linii.
 - Błąd ramki → resynchronizacja na najbliższym bajcie z bitem 7. Przepełnienie → odrzucenie bieżącej wiadomości.
 
 **Wykrywanie kabla:**
@@ -453,7 +454,10 @@ Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wy
 - Nadawanie dopiero po ciszy na linii przez **CD backoff 20 bitów (1,2 ms) + master delay 6 bitów (360 µs) + opóźnienie priorytetowe** (startowo 20 bitów, malejące z każdą nieudaną próbą). Ciszę liczymy od końca ostatniego odebranego bajtu, czyli od jego znacznika czasu plus bit stopu.
 - Nadawanie bajt po bajcie z porównaniem echa z FC7. **Różnica albo błąd ramki w trakcie własnego TX = kolizja** → **BREAK 15 bitów (900 µs)** przez TXBRKEN → przerwanie wiadomości → ponowna próba.
 - Limit: **≥ 25 prób i ≥ 15 ms na próbę**, potem błąd zgłaszany jako `Alert` (kod i18n).
-- **Własne echo** jest zjadane przez warstwę magistrali. Do adaptera trafiają tylko cudze wiadomości i odpowiedzi centrali.
+- Brak echa to 5 ms od zapisania bajtu, a nie od początku wiadomości: 14 bajtów trwa 8,4 ms (poprawione 2027-01-01, `OPC_WR_SL_DATA` nigdy nie dochodził do końca).
+- Limity odpowiedzi centrali liczy tylko tick sesji (250 ms, `LnAdapter::poll`). Po odebranych bajtach sesja woła `take_queued` (poprawione 2027-01-01, każdy bajt liczył się jak tick i przejęcie loka kończyło się po ok. 15 ms komunikatem „no answer”).
+- **Własne echo** jest zjadane przez warstwę magistrali. Do adaptera trafiają tylko cudze wiadomości i odpowiedzi centrali. (Kod robi tak od 2027-01-02. Wcześniej spóźnione echo starszej prędkości wyglądało jak zmiana z innego manipulatora.)
+- **Pełna kolejka nadawcza** (16 wiadomości, np. zablokowana magistrala) gubi najstarszą wiadomość, nie najnowszą, bo najnowsza może być zatrzymaniem (2027-01-02).
 
 **Bezpieczeństwo linii (006 §3.2, §8):**
 - `send_break` ma długość ograniczoną konstrukcyjnie (≤ 1 ms). Żaden kod nie trzyma TX w stanie aktywnym dłużej.
@@ -461,8 +465,8 @@ Odczyt firmware RTL8852B (~0,8 MB z tablicami) przy każdym włożeniu dongla wy
 - Parser odporny na złośliwe ramki (CRA): ograniczone długości, suma kontrolna, fuzz na hoście.
 
 **Trait `LnUart`** (`app::hal`):
-- `async fn recv() -> (u8, Instant)`;
-- `fn send(u8) -> Result<(), LnTxErr>`;
+- `async fn read_byte() -> u8` (można przerwać, bajt nie ginie) i `fn clear_rx()`;
+- `async fn write_byte(u8)`;
 - `async fn send_break()`;
 - `fn line_high() -> bool`.
 
@@ -542,7 +546,7 @@ Bez nakładek i komunikatów.
 - `msg.rs` — typ `LnMsg` dla używanych kodów, `encode(&self, &mut WireBuf)`, suma kontrolna (XOR wszystkich bajtów = 0xFF). Długość z kodu: 0x80–0x9F → 2 B, 0xA0–0xBF → 4 B, 0xC0–0xDF → 6 B, 0xE0–0xFF → bajt długości.
 - `framer.rs` — strumień bajtów → `LnMsg` z resynchronizacją. Odrzuca błędne sumy i nieznane długości. Bez paniki na żadnym wejściu.
 - `slot.rs` — dane slotu z `OPC_SL_RD_DATA`: slot, STAT1, ADR, SPD, DIRF, TRK, SS2, ADR2, SND, ID1, ID2.
-- `adapter.rs` — `LnAdapter`. Implementuje to samo API co `WtAdapter`/`Z21Adapter` (`on_connect`, `on_disconnect`, `encode`, `decode`, `poll`, `on_tick`) i staje się wariantem `Adapter::LocoNet`.
+- `adapter.rs` — `LnAdapter`. Implementuje to samo API co `WtAdapter`/`Z21Adapter` (`on_connect`, `on_disconnect`, `encode`, `decode`, `poll`, `on_tick`). Należy do sesji LocoNet; enum `Adapter` ma tylko protokoły IP (od 2027-01-01, sesja IP nie rezerwuje na niego 648 B).
 
 **`ProtocolSpec` dla LocoNet:**
 - `display_name: "LocoNet"`, `glyph: 'L'`;
@@ -552,7 +556,7 @@ Bez nakładek i komunikatów.
 Skutki dla kodu:
 - `Protocol::from_u8(3)`;
 - `Protocol::ALL` ma 4 elementy;
-- trzeba uzupełnić dopasowania tożsamości wymienione w ARCHITECTURE: `make_adapter` (sesja IP dostaje gałąź błędu dla `LocoNetBus`), `layout_protocol_mark`, `server_entry`.
+- trzeba uzupełnić dopasowania tożsamości wymienione w ARCHITECTURE: `make_adapter` (sesja IP: `None` dla LocoNet), `layout_protocol_mark`, `server_entry`.
 
 ### 8.2 Mapowanie komend (Digitrax, D9–D10)
 

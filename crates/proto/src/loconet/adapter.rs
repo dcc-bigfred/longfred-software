@@ -13,8 +13,9 @@
 //! ```
 //!
 //! Replies that need a transmission (NULL MOVE, ID write, retries) are queued while
-//! decoding and handed out by [`LnAdapter::poll`]; the LocoNet session calls `poll`
-//! after every decoded message and on its periodic tick.
+//! decoding. The LocoNet session takes them with [`LnAdapter::take_queued`] after
+//! received bytes and with [`LnAdapter::poll`] on its periodic tick, which also
+//! repeats requests without an answer.
 //!
 //! Wire bytes in `out` are whole LocoNet messages back to back; the bus layer
 //! splits them by opcode length and sends each with carrier-detect backoff.
@@ -355,9 +356,15 @@ impl LnAdapter {
         }
     }
 
-    /// Hand out queued transmissions and run request timeouts. Call after every
-    /// decoded message and on the session's periodic tick (250 ms).
+    /// The session's periodic tick (250 ms): [`Self::take_queued`] and the request
+    /// timeouts. They count these calls, so received bytes must not cause one.
     pub fn poll(&mut self, out: &mut WireBuf, emit: &mut dyn FnMut(ServerEvent)) -> bool {
+        let wrote = self.take_queued(out);
+        self.run_timeouts(out, emit) || wrote
+    }
+
+    /// Hand out the transmissions queued while decoding.
+    pub fn take_queued(&mut self, out: &mut WireBuf) -> bool {
         let mut wrote = false;
         for m in self.tx.iter() {
             if out.extend_from_slice(m).is_ok() {
@@ -372,7 +379,6 @@ impl LnAdapter {
                 wrote = true;
             }
         }
-        wrote |= self.run_timeouts(out, emit);
         wrote
     }
 

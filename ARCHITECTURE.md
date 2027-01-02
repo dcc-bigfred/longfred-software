@@ -52,7 +52,9 @@ historical designs in [`docs/plans/`](docs/plans/).
    `longfred-app`, generic over embedded-hal.
 7. **Closed protocol set, enum dispatch.** WiThrottle, Z21, BigFred and
    LocoNet are known at compile time. `Adapter` is an enum; no `dyn`, no `Box`
-   ([CODING-GUIDELINES.md](CODING-GUIDELINES.md) §8.2).
+   ([CODING-GUIDELINES.md](CODING-GUIDELINES.md) §8.2). It holds the protocols of
+   the IP session; the LocoNet session owns its `LnAdapter`, so neither session
+   keeps room for the other one's state.
 8. **Host-testable core.** `longfred-proto`, `longfred-ui` and
    `longfred-build-support` run unit and integration tests on
    `x86_64-unknown-linux-gnu`. `longfred-app` and the chip crates are

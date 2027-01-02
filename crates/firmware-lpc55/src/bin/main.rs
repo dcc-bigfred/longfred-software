@@ -69,6 +69,7 @@ bind_interrupts!(struct Irqs {
     ADC0 => embassy_nxp::adc::InterruptHandler<peripherals::ADC0>;
     USB0 => board::usb0::InterruptHandler;
     USB1 => board::usb1_host::InterruptHandler;
+    FLEXCOMM7 => board::loconet::InterruptHandler;
 });
 
 /// Shared I²C bus (FC1, 400 kHz): TCA9555 x2, SGM41511 (B3), OLED in I²C mode (B2).
@@ -299,7 +300,7 @@ async fn main(spawner: Spawner) {
         i2c::Config::new(400_000),
     )));
 
-    let ln = LpcLnUart::new(p.USART2, p.PIO1_25, p.PIO0_27, p.USART7, p.PIO0_20);
+    let ln = LpcLnUart::new(p.USART2, p.PIO1_25, p.PIO0_27, p.USART7, p.PIO0_20, Irqs);
 
     // U2 on the HS_SPI pins, bit-banged until a Flexcomm 8 driver exists (B4).
     let flash_spi = BitBangSpi::new(
